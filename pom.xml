@@ -417,7 +417,7 @@
         <plugin>
           <groupId>org.codehaus.mojo</groupId>
           <artifactId>build-helper-maven-plugin</artifactId>
-          <version>3.8.0</version>
+          <version>3.9.0</version>
         </plugin>
         <!-- The release workflow stamps the tag's version into every POM with versions:set. By
              default that also resets project.build.outputTimestamp to the current time, so the
