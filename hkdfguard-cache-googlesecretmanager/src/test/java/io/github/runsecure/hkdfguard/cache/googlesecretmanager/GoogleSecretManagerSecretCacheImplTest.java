@@ -219,15 +219,20 @@ class GoogleSecretManagerSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         var cache = create();
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         google.set("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, google.accesses.size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, google.accesses.size());
+        assertEquals(2, google.accesses.size());
     }
 
     @Test

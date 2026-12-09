@@ -8,6 +8,7 @@ import com.azure.security.keyvault.secrets.SecretClientBuilder;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheCollectionImpl;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
+import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
 import java.util.Objects;
@@ -90,7 +91,20 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
      * @throws IllegalStateException the builder has no vault URL or credential
      */
     public AzureKeyVaultSecretCacheImpl(SecretClientBuilder builder, KeyRing keyRing, Logger logger) {
-        super(keyRing, SecretNameMatching.IGNORE_ASCII_CASE, logger);
+        this(builder, keyRing, logger, null);
+    }
+
+    /**
+     * As {@link #AzureKeyVaultSecretCacheImpl(SecretClientBuilder, KeyRing, Logger)}, with the
+     * cache's options.
+     *
+     * @param options how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException  builder or keyRing is null
+     * @throws IllegalStateException the builder has no vault URL or credential
+     */
+    public AzureKeyVaultSecretCacheImpl(SecretClientBuilder builder, KeyRing keyRing, Logger logger, RemoteSecretCacheOptions options) {
+        super(keyRing, SecretNameMatching.IGNORE_ASCII_CASE, logger, options);
         Objects.requireNonNull(builder, "builder");
 
         client = builder.pipeline(null)

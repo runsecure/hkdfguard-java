@@ -434,13 +434,13 @@ class WindowsNativeLibraryLoaderTest {
     // --- Version floor --------------------------------------------------------------------------
 
     @ParameterizedTest
-    @CsvSource({"0,9,0", "0,9,1", "0,10,0", "1,0,0"})
+    @CsvSource({"0,9,2", "0,9,3", "0,10,0", "1,0,0"})
     void verifyMinimumVersion_TheMinimumOrLater_Passes(int major, int minor, int patch) {
         assertDoesNotThrow(() -> WindowsNativeLibraryLoader.verifyMinimumVersion("test", new int[] {major, minor, patch}));
     }
 
     @ParameterizedTest
-    @CsvSource({"0,8,9", "0,8,65535", "0,0,0"})
+    @CsvSource({"0,9,1", "0,9,0", "0,8,9", "0,8,65535", "0,0,0"})
     void verifyMinimumVersion_AnOlderVersion_IsRefused(int major, int minor, int patch) {
         var e = assertThrows(SecurityException.class,
                 () -> WindowsNativeLibraryLoader.verifyMinimumVersion("test", new int[] {major, minor, patch}));

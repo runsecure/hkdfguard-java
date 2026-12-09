@@ -89,8 +89,9 @@ class SecretKeysTest {
     }
 
     @Test
-    void aKeyTheSecretDoesntHold_IsMissing_AndFetchesAgain_WithoutReplacingWhatIsCached() {
-        var cache = create();
+    void aKeyTheSecretDoesntHold_IsMissing_AndFetchesAgain_ReplacingEverythingCachedForTheSecret() {
+        var cache = new FakeRemoteSecretCache(ring, SecretNameMatching.EXACT, null,
+                RemoteSecretCacheOptions.defaults().withMissRetention(java.time.Duration.ZERO));
         cache.onFetch = (name, sink) -> setJson(sink, "{\"a\":\"first\"}");
         assertEquals("first", decryptString(cache, "s#a"));
 
@@ -98,7 +99,7 @@ class SecretKeysTest {
 
         cache.onFetch = (name, sink) -> setJson(sink, "{\"a\":\"second\",\"b\":\"added\"}");
         assertEquals("added", decryptString(cache, "s#b"));
-        assertEquals("first", decryptString(cache, "s#a"));
+        assertEquals("second", decryptString(cache, "s#a"));
         assertEquals(3, cache.fetches.size());
     }
 

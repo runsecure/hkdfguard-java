@@ -142,7 +142,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
      */
     public HashiCorpVaultSecretCacheImpl(URI address, VaultTokenProvider tokenProvider, DataProtector tokenProtector, KeyRing keyRing,
             HashiCorpVaultSecretCacheOptions options, Logger logger) {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        super(keyRing, SecretNameMatching.EXACT, logger, options == null ? null : options.cache());
         this.tokenProvider = Objects.requireNonNull(tokenProvider, "tokenProvider");
         this.tokenProtector = Objects.requireNonNull(tokenProtector, "tokenProtector");
         if (options == null)

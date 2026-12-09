@@ -126,6 +126,18 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
         }
     }
 
+    /**
+     * Whether the entry stored under name should be populated again before it is used: decrypt and
+     * findMaxDecryptedLength then call {@link #tryPopulate} (or {@link #tryPopulateAsync}) as they
+     * do for a name that isn't stored, and use whatever is stored afterwards. If that call returns
+     * false the name is reported missing, so an override that returns true must also replace or
+     * remove the entry when it populates. The default implementation returns false: an entry is
+     * used for as long as it is stored.
+     */
+    protected boolean isStale(String name, KeyTrackingValue entry) {
+        return false;
+    }
+
     /** Stores an entry from {@link #encrypt}/{@link #encryptChars} for this same name, replacing any. */
     protected final void putEntry(String name, KeyTrackingValue entry) {
         data.put(canonicalName(name), Objects.requireNonNull(entry, "entry"));
@@ -253,7 +265,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
 
     private KeyTrackingValue findEntry(String name) {
         var entry = getEntry(name);
-        if (entry != null)
+        if (entry != null && !isStale(name, entry))
             return entry;
 
         return tryPopulate(name) ? getEntry(name) : null;
@@ -264,7 +276,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
         CompletableFuture<Boolean> population;
         try {
             var entry = getEntry(name);
-            if (entry != null)
+            if (entry != null && !isStale(name, entry))
                 return CompletableFuture.completedFuture(entry);
 
             population = Objects.requireNonNull(tryPopulateAsync(name), "tryPopulateAsync returned null");

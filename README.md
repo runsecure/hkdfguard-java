@@ -1080,9 +1080,38 @@ Four caches read secrets from a remote store on demand: `AwsSecretsManagerSecret
 the first `decrypt` or `findMaxDecryptedLength` for a name reads that one secret, encrypts it under
 the ring's current key bound to its name, and caches only the ciphertext; later lookups never call
 the store. None of them ever lists secrets, so the application needs only read access to the
-secrets it uses. A cached value isn't refreshed: a new secret version is picked up by a new cache.
+secrets it uses.
 
-A secret that doesn't exist, or is empty, returns 0 and is looked up again next time; any other
+**How long a secret is cached.** By default a fetched secret is served for the life of the cache.
+Three things fetch it again, and each fetch replaces everything cached for that secret - its whole
+value and every key - so the keys of one secret always come from one read of it:
+
+- `secrets.invalidate("prod/Db-Password")` forgets the secret; the next lookup fetches it. Call it
+  after rotating or revoking a secret in the store.
+- `RemoteSecretCacheOptions.maxAge` (off by default) fetches a secret again once it is older than
+  that. If that fetch fails, the lookup fails: the old value is not served in its place.
+- The ring dropping the key a value was encrypted under. A ring's ephemeral keys rotate, and a
+  superseded one is removed after its retention, so the cache fetches the secret again under the
+  current key rather than failing.
+
+A fetch that finds the secret gone removes what was cached for it.
+
+```java
+var options = RemoteSecretCacheOptions.defaults()
+        .withMaxAge(Duration.ofHours(1))          // default: null, never expires
+        .withMissRetention(Duration.ofSeconds(5)) // the default; Duration.ZERO to fetch on every miss
+        .withFetchTimeout(Duration.ofSeconds(30)); // default: null, the SDK client's own timeouts
+var secrets = new AwsSecretsManagerSecretCacheImpl(client, ring, null, options);
+```
+
+The AWS, Azure and Google caches take the options as a last constructor argument; the Vault cache
+takes them through `HashiCorpVaultSecretCacheOptions.builder().cache(options)`. With a fetch
+timeout, a fetch that runs longer is cancelled and every lookup waiting on it fails with a
+`TimeoutException` (wrapped in a `CompletionException`).
+
+A secret that doesn't exist, or is empty, returns 0, and so does a key a secret doesn't hold. The
+miss is remembered for the miss retention (5 seconds by default), during which the name returns 0
+without another call to the store; after that it is looked up again. Any other
 failure (access denied, the store unreachable) throws the SDK's exception. A name the store can't
 hold, such as the configuration path `ConnectionStrings:Admin`, returns 0 without a call, so a
 cache can go last in a `ProtectedCacheCollectionImpl` behind other sources.

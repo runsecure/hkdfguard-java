@@ -239,15 +239,20 @@ class AzureKeyVaultSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         var cache = create();
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         vault.set("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, vault.gets.size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, vault.gets.size());
+        assertEquals(2, vault.gets.size());
     }
 
     @Test

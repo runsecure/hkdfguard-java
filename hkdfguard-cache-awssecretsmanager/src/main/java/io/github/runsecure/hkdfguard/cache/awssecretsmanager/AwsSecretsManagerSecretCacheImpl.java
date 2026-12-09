@@ -5,6 +5,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
+import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
 import java.util.Objects;
@@ -77,7 +78,20 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
      * @throws NullPointerException client or keyRing is null
      */
     public AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient client, KeyRing keyRing, Logger logger) {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        this(client, keyRing, logger, null);
+    }
+
+    /**
+     * As {@link #AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient, KeyRing, Logger)}, with
+     * the cache's options.
+     *
+     * @param options how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException client or keyRing is null
+     */
+    public AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient client, KeyRing keyRing, Logger logger,
+            RemoteSecretCacheOptions options) {
+        super(keyRing, SecretNameMatching.EXACT, logger, options);
         this.client = Objects.requireNonNull(client, "client");
     }
 

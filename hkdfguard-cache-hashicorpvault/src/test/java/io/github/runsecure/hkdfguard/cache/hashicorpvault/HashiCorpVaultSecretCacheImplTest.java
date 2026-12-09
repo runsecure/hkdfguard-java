@@ -204,9 +204,10 @@ class HashiCorpVaultSecretCacheImplTest {
         assertEquals("s3cret", new String(chars, 0, await(cache.decryptAsync("myapp/db#password", chars))));
         assertEquals("default", new String(chars, 0, await(cache.decryptAsync("myapp/db", chars))));
         assertEquals(0, await(cache.decryptAsync("missing", new byte[16])));
+        // The miss is remembered, so the second lookup doesn't read Vault again.
         assertTrue(await(cache.findMaxDecryptedLengthAsync("missing")).isEmpty());
 
-        assertEquals(List.of("myapp/db", "missing", "missing"), vault.reads());
+        assertEquals(List.of("myapp/db", "missing"), vault.reads());
     }
 
     @Test
@@ -674,15 +675,20 @@ class HashiCorpVaultSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         var cache = create();
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         vault.set("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, vault.reads().size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, vault.reads().size());
+        assertEquals(2, vault.reads().size());
     }
 
     // A KV version 2 engine read as version 1: Vault answers 404 with no errors and a warning, as

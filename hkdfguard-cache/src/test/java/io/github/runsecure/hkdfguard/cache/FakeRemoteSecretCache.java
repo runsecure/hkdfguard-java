@@ -39,7 +39,11 @@ final class FakeRemoteSecretCache extends RemoteSecretCache {
     }
 
     FakeRemoteSecretCache(KeyRing keyRing, SecretNameMatching matching, Logger logger) {
-        super(keyRing, matching, logger);
+        this(keyRing, matching, logger, null);
+    }
+
+    FakeRemoteSecretCache(KeyRing keyRing, SecretNameMatching matching, Logger logger, RemoteSecretCacheOptions options) {
+        super(keyRing, matching, logger, options);
         this.matching = matching;
     }
 

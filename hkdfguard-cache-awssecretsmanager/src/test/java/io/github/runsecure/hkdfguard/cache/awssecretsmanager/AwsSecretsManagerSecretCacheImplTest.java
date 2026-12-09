@@ -272,13 +272,18 @@ class AwsSecretsManagerSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         aws.setString("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, aws.gets.size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, aws.gets.size());
+        assertEquals(2, aws.gets.size());
     }
 
     @Test

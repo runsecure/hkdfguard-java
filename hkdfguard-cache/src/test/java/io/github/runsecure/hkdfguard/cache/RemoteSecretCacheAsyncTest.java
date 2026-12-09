@@ -132,14 +132,20 @@ class RemoteSecretCacheAsyncTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsFetchedAgain() {
+    void aMissingSecret_ReturnsZero_AndIsFetchedAgainOnceTheMissIsForgotten() {
         var cache = create();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        cache.nanoTime = now::get;
 
         assertEquals(0, Futures.await(cache.decryptAsync("later", new byte[16])));
         assertEquals(OptionalInt.empty(), Futures.await(cache.findMaxDecryptedLengthAsync("later")));
         cache.set("later", "now here");
+        assertEquals(0, Futures.await(cache.decryptAsync("later", new byte[16])));
+        assertEquals(1, cache.asyncFetches.size());
+
+        now.addAndGet(RemoteSecretCacheOptions.DEFAULT_MISS_RETENTION.toNanos());
         assertEquals("now here", decryptAsync(cache, "later").text());
-        assertEquals(3, cache.asyncFetches.size());
+        assertEquals(2, cache.asyncFetches.size());
     }
 
     @ParameterizedTest

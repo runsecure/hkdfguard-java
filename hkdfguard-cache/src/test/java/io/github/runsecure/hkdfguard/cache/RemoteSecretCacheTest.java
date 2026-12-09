@@ -137,11 +137,17 @@ class RemoteSecretCacheTest {
     }
 
     @Test
-    void aFetchThatSetsNothing_IsMissing_AndIsFetchedAgainNextTime() {
+    void aFetchThatSetsNothing_IsMissing_AndIsFetchedAgainOnceTheMissIsForgotten() {
         var cache = create();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        cache.nanoTime = now::get;
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         cache.set("later", "now here");
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, cache.fetches.size());
+
+        now.addAndGet(RemoteSecretCacheOptions.DEFAULT_MISS_RETENTION.toNanos());
         assertEquals("now here", decryptString(cache, "later"));
         assertEquals(2, cache.fetches.size());
     }
@@ -209,6 +215,7 @@ class RemoteSecretCacheTest {
             kept[0] = sink;
             throw new Unreachable("unreachable");
         };
+        cache.invalidate("item"); // forgets the miss, so the next lookup fetches
         assertThrows(Unreachable.class, () -> cache.decrypt("item", new byte[16]));
         assertThrows(IllegalStateException.class, () -> kept[0].setText("late"));
     }

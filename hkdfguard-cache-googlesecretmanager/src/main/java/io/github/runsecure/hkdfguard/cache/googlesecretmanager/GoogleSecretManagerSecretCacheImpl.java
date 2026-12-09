@@ -18,6 +18,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
+import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
 import io.grpc.ManagedChannelBuilder;
@@ -94,7 +95,23 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      */
     public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger)
             throws IOException {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        this(settings, projectId, keyRing, logger, null);
+    }
+
+    /**
+     * As {@link #GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings, String, KeyRing, Logger)},
+     * with the cache's options.
+     *
+     * @param options how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException     settings, projectId or keyRing is null
+     * @throws IllegalArgumentException projectId isn't a project ID or number, or the settings'
+     *                                  transport isn't an InstantiatingGrpcChannelProvider
+     * @throws IOException              the client could not be created, e.g. no credentials were found
+     */
+    public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger,
+            RemoteSecretCacheOptions options) throws IOException {
+        super(keyRing, SecretNameMatching.EXACT, logger, options);
         Objects.requireNonNull(settings, "settings");
         this.projectId = checkProjectId(projectId);
         this.client = SecretManagerServiceClient.create(withScrubber(settings));
