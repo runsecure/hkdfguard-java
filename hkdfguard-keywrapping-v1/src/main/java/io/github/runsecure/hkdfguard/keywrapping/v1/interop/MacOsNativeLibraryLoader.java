@@ -72,9 +72,9 @@ final class MacOsNativeLibraryLoader {
 
     /**
      * The oldest library release this package loads, as Mach-O packs a version: major &lt;&lt; 16 |
-     * minor &lt;&lt; 8 | patch (0.9.0). Raise it when a release fixes a security issue in an older one.
+     * minor &lt;&lt; 8 | patch (0.9.2). Raise it when a release fixes a security issue in an older one.
      */
-    static final int MINIMUM_LIBRARY_VERSION = 0x0000_0900;
+    static final int MINIMUM_LIBRARY_VERSION = 0x0000_0902;
 
     /** How much of the file is read to find its version: the header and load commands. */
     static final int VERSION_READ_LIMIT = 64 * 1024;

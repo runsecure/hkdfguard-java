@@ -19,7 +19,7 @@ other API client.
 <dependency>
   <groupId>io.github.runsecure</groupId>
   <artifactId>hkdfguard-integration-hashicorpvault</artifactId>
-  <version>0.9.1</version>
+  <version>0.9.2</version>
 </dependency>
 ```
 

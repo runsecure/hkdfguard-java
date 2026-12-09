@@ -258,29 +258,29 @@ class MacOsNativeLibraryLoaderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0x0000_0900, 0x0000_0901, 0x0001_0000}) // the minimum (0.9.0), 0.9.1, 1.0.0
+    @ValueSource(ints = {0x0000_0902, 0x0000_0903, 0x0001_0000}) // the minimum (0.9.2), 0.9.3, 1.0.0
     void verifyVersion_AcceptsTheMinimumAndNewer(int version) {
         assertEquals(version, MacOsNativeLibraryLoader.readLibraryVersion(dylib(version)));
         assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyVersion("/x.dylib", dylib(version)));
     }
 
     @ParameterizedTest
-    @CsvSource({"0x0800,0.8.0", "0x08FF,0.8.255", "0x0000,0.0.0"})
+    @CsvSource({"0x0901,0.9.1", "0x0900,0.9.0", "0x0800,0.8.0", "0x08FF,0.8.255", "0x0000,0.0.0"})
     void verifyVersion_RefusesAnOlderRelease_NamingBothVersions(String hex, String shown) {
         var version = Integer.decode(hex);
         var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyVersion("/x.dylib", dylib(version)));
 
         assertTrue(ex.getMessage().contains("version " + shown), ex.getMessage());
-        assertTrue(ex.getMessage().contains("(0.9.0)"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("(0.9.2)"), ex.getMessage());
     }
 
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> unreadableLibraries() {
-        var good = dylib(0x0900);
+        var good = dylib(0x0902);
         return java.util.stream.Stream.of(
                 org.junit.jupiter.params.provider.Arguments.of("empty", new byte[0]),
                 org.junit.jupiter.params.provider.Arguments.of("truncated header", java.util.Arrays.copyOf(good, 20)),
                 org.junit.jupiter.params.provider.Arguments.of("wrong magic", patch(good, 0, 0x464C457F)),
-                org.junit.jupiter.params.provider.Arguments.of("x86_64 only", dylib(0x0900, X86_64)),
+                org.junit.jupiter.params.provider.Arguments.of("x86_64 only", dylib(0x0902, X86_64)),
                 org.junit.jupiter.params.provider.Arguments.of("no LC_ID_DYLIB", machO(ARM64, new Command(0x19, 72, null), new Command(0x32, 32, null))),
                 org.junit.jupiter.params.provider.Arguments.of("LC_ID_DYLIB too short", machO(ARM64, new Command(0xD, 16, null))),
                 org.junit.jupiter.params.provider.Arguments.of("cmdsize zero", patch(good, 36, 0)),
@@ -288,7 +288,7 @@ class MacOsNativeLibraryLoaderTest {
                 org.junit.jupiter.params.provider.Arguments.of("cmdsize past the commands", patch(good, 36, 0x7FFF_FFF8)),
                 org.junit.jupiter.params.provider.Arguments.of("sizeofcmds past the data", patch(good, 20, 0x7FFF_FFF8)),
                 org.junit.jupiter.params.provider.Arguments.of("ncmds larger than sizeofcmds allows", patch(good, 16, 1000)),
-                org.junit.jupiter.params.provider.Arguments.of("fat without an arm64 slice", fat(new int[] {X86_64}, dylib(0x0900, X86_64))),
+                org.junit.jupiter.params.provider.Arguments.of("fat without an arm64 slice", fat(new int[] {X86_64}, dylib(0x0902, X86_64))),
                 org.junit.jupiter.params.provider.Arguments.of("fat with an arm64 slice outside the data",
                         patch(fat(new int[] {ARM64}, good), 16, 0x0100_0000, java.nio.ByteOrder.BIG_ENDIAN)),
                 org.junit.jupiter.params.provider.Arguments.of("fat claiming more slices than fit",

@@ -146,10 +146,10 @@ final class WindowsNativeLibraryLoader {
     }
 
     /**
-     * The oldest Windows native library release this package loads, {major, minor, patch}: 0.9.0,
-     * the first to carry a version resource. Raise it when a release fixes a security issue.
+     * The oldest Windows native library release this package loads, {major, minor, patch}: 0.9.2.
+     * (0.9.0 was the first to carry a version resource.) Raise it when a release fixes a security issue.
      */
-    static final int[] MINIMUM_LIBRARY_VERSION = {0, 9, 0};
+    static final int[] MINIMUM_LIBRARY_VERSION = {0, 9, 2};
 
     /**
      * Refuses a library whose file version - {major, minor, patch} from its signed version

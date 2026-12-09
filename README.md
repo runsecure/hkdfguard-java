@@ -367,9 +367,9 @@ could point anywhere; with no usable entry, only the system install is considere
 location and ownership checks - which read each component's extended ACL too, so an allow entry
 letting anyone but its trusted owners modify it fails, as group write would - and the Developer ID
 signature, the library's own version - its `LC_ID_DYLIB` current version, in the Mach-O header
-the signature covers - must be at least `MINIMUM_LIBRARY_VERSION` (0.9.0), so an older release,
+the signature covers - must be at least `MINIMUM_LIBRARY_VERSION` (0.9.2), so an older release,
 though genuinely signed, is refused. On
-Windows the same 0.9.0 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
+Windows the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
 is refused.
 
 Certificate revocation is not checked on macOS. Apple's code-signing check can be told to require
