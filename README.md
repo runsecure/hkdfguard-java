@@ -740,18 +740,24 @@ var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(
 - The key is pinned by its path, and a ciphertext carries only its key version, so a key file
   wrapped under another key is refused. Vault's key rotation keeps the name: key files keep revealing
   while their version is at or above the key's `min_decryption_version`. Use a non-derived AEAD key,
-  such as the default `aes256-gcm96`.
+  such as the default `aes256-gcm96`. Every wrapped DEK is checked to be 28 or 40 bytes longer than
+  its key, as an AEAD key's is, so an RSA or managed key is refused: anyone holding an RSA key's
+  public half could wrap a DEK of their own choosing.
 - The optional context is bound into every wrapped DEK as Vault's `associated_data`, and must be
-  given again, exactly, to reveal it. An answer whose warnings say Vault ignored a parameter (a Vault
-  too old for `associated_data`) is refused, so a context is never silently dropped. It isn't
-  secret.
+  given again, exactly, to reveal it. An answer whose warnings say Vault ignored a parameter is
+  refused, and before a wrapper reveals its first DEK it asks Vault to decrypt it under a context one
+  bit off, which Vault must refuse: a Vault too old for `associated_data` (before 1.9) ignores it
+  without a word, and fails every unwrap here instead. That is one extra decrypt request per wrapper,
+  which Vault's audit log shows refused. The context isn't secret.
 - A wrapped DEK is Vault's ciphertext as it returns it, `vault:v{n}:{base64}`, in ASCII, byte for
   byte the .NET `HashiCorpVaultTransitKeyWrapper`'s, so a key file made by either is read by the
   other, given the same key and context. It is about 89 bytes.
 - The token comes from a `VaultTokenSource`, which copies it into a `char[]` the wrapper owns and
   zeroes; logging in and renewing are the source's job. `StaticVaultTokenSource` holds one you
   already have.
-- The address must be https, except on loopback. The wrapper's own `HttpClient` follows no
+- The address must be https. Plain http is accepted only when the options set `allowLoopbackHttp`,
+  and then only to a loopback IP address (`127.0.0.1`, `[::1]`), never a name such as `localhost`:
+  for a local Vault Agent or dev server. The wrapper's own `HttpClient` follows no
   redirects, and a supplied one that does is refused unless `allowRedirects` is set. A request that
   gets no answer, loses its connection, times out, or is answered 429 or a 5xx other than 501 is
   retried (3-10 times, 200 ms doubling, plus jitter); options set the mount, a Vault Enterprise
@@ -1201,8 +1207,9 @@ and renew however it likes; it hands the token over encrypted by the token prote
 given anything else fails with `IllegalStateException` without calling Vault. The token is
 decrypted into a `char[]` that is zeroed, but `java.net.http` takes a header only as a `String`,
 which Java can't zero: one is made for each request and dropped once it is sent. The address must
-be https except on loopback, and the cache's own client follows no redirects, which would carry the
-token elsewhere; a client you supply that follows redirects is refused unless `allowRedirects` is
+be https - plain http is accepted only when the options set `allowLoopbackHttp`, and then only to a
+loopback IP address such as `127.0.0.1`, never a name such as `localhost` - and the cache's own
+client follows no redirects, which would carry the token elsewhere; a client you supply that follows redirects is refused unless `allowRedirects` is
 set. A private CA or a client certificate is set with `tls`, the same `VaultTlsOptions` the
 transit key wrapper takes. A failure that isn't "not found" throws `VaultRequestException` with Vault's status and
 errors, never the token. Transient failures (no answer, a timed-out attempt, 429, a 5xx other than

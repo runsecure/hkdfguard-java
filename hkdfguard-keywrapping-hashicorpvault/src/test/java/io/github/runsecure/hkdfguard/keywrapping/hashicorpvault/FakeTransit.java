@@ -28,7 +28,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * A transit secrets engine behind Vault's HTTP API, served over plain http on 127.0.0.1 (which the
- * wrapper allows on loopback). A POST to encrypt, decrypt or datakey/wrapped for a key it holds,
+ * wrapper allows with allowLoopbackHttp). A POST to encrypt, decrypt or datakey/wrapped for a key it holds,
  * with the expected token, is answered as Vault 1.19 answers it: the ciphertext is
  * "vault:v{version}:" and base64 of AES-GCM under that key version's own local key, with
  * associated_data as the AAD, so decrypt fails unless the key, its version and the context all
@@ -99,6 +99,9 @@ final class FakeTransit implements AutoCloseable {
 
     /** Answers as a Vault too old for associated_data would: ignoring it, with a warning. */
     volatile boolean ignoresAssociatedData;
+
+    /** Answers as a Vault before 1.9 does: ignoring associated_data and saying nothing of it. */
+    volatile boolean dropsAssociatedDataSilently;
 
     FakeTransit() {
         this("transit", "");
@@ -234,7 +237,7 @@ final class FakeTransit implements AutoCloseable {
                 ignored.add(name);
         }
 
-        var aad = ignored.contains("associated_data") || json.get("associated_data") == null
+        var aad = ignored.contains("associated_data") || dropsAssociatedDataSilently || json.get("associated_data") == null
                 ? new byte[0]
                 : Base64.getDecoder().decode(json.get("associated_data"));
         var warnings = ignored.isEmpty() ? null : List.<Object>of("Endpoint ignored these unrecognized parameters: [" + String.join(" ", ignored) + "]");

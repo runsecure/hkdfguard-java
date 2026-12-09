@@ -68,6 +68,12 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
 
     private static final String KEY_NAME = FakeTransit.KEY_NAME;
 
+    // An address a wrapper is constructed with when it calls nothing.
+    private static final URI HTTPS = URI.create("https://vault.example.com:8200");
+
+    // A ciphertext as long as an AES-GCM key's for a 32-byte DEK: base64 of 60 bytes.
+    private static final String SEALED = "vault:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
     private final List<AutoCloseable> closeables = new ArrayList<>();
     private final FakeTransit vault = track(new FakeTransit());
 
@@ -105,7 +111,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     // 0-100 ms of jitter, so a test that meets a 5xx stays quick.
     private HashiCorpVaultTransitKeyWrapperImpl create(URI address, String keyName, String context, VaultTokenSource tokens,
             KeyFileTrust keyFileTrust, Consumer<HashiCorpVaultTransitKeyWrapperOptions.Builder> options) {
-        var builder = HashiCorpVaultTransitKeyWrapperOptions.builder().retryDelay(Duration.ZERO);
+        var builder = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).retryDelay(Duration.ZERO);
         options.accept(builder);
         return track(new HashiCorpVaultTransitKeyWrapperImpl(address, keyName, tokens, context, keyFileTrust, builder.build()));
     }
@@ -152,7 +158,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     @Test
     void theConstructor_RejectsMissingArguments() {
         var tokens = new FakeTokenSource();
-        var address = vault.address();
+        var address = HTTPS;
 
         assertThrows(NullPointerException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(null, KEY_NAME, tokens));
         assertThrows(NullPointerException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(address, null, tokens));
@@ -162,14 +168,14 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     @ParameterizedTest
     @ValueSource(strings = {"", ".", "..", "team/kek", "my kek", "kek?x=1", "kék", "kek#1", "kek%2F"})
     void theConstructor_RejectsAKeyNameThatIsNotOne(String keyName) {
-        var address = vault.address();
+        var address = HTTPS;
 
         assertThrows(IllegalArgumentException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(address, keyName, new FakeTokenSource()));
     }
 
     @Test
     void theConstructor_AcceptsTheLongestKeyName_AndRejectsOneOverIt() {
-        var address = vault.address();
+        var address = HTTPS;
         var longest = "k".repeat(HashiCorpVaultTransitKeyWrapperImpl.MAX_KEY_NAME_LENGTH);
 
         new HashiCorpVaultTransitKeyWrapperImpl(address, longest, new FakeTokenSource()).close();
@@ -188,12 +194,33 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"http://127.0.0.1:8200", "http://localhost:8200", "http://[::1]:8200", "http://127.1.2.3",
-            "https://vault.example.com:8200", "HTTPS://vault.example.com/prefix/"})
-    void theConstructor_AcceptsHttpsAnywhere_AndHttpOnlyOnLoopback(String address) {
+    @ValueSource(strings = {"https://vault.example.com:8200", "HTTPS://vault.example.com/prefix/", "https://127.0.0.1:8200"})
+    void theConstructor_AcceptsHttpsAnywhere(String address) {
         var uri = URI.create(address);
 
         assertDoesNotThrow(() -> new HashiCorpVaultTransitKeyWrapperImpl(uri, KEY_NAME, new FakeTokenSource()).close());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:8200", "http://[::1]:8200", "http://127.1.2.3"})
+    void theConstructor_AcceptsHttpOnALoopbackIpAddress_OnlyWhenAllowed(String address) {
+        var uri = URI.create(address);
+        var allowed = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).build();
+
+        assertDoesNotThrow(() -> new HashiCorpVaultTransitKeyWrapperImpl(uri, KEY_NAME, new FakeTokenSource(), null, null, allowed).close());
+        assertTrue(allowed.toBuilder().build().allowLoopbackHttp());
+        var e = assertThrows(IllegalArgumentException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(uri, KEY_NAME, new FakeTokenSource()));
+        assertTrue(e.getMessage().contains("allowLoopbackHttp"), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://localhost:8200", "http://vault.example.com:8200", "http://10.0.0.1:8200"})
+    void theConstructor_AllowsHttpToNoName_AndNoOtherAddress(String address) {
+        var uri = URI.create(address);
+        var allowed = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).build();
+
+        assertThrows(IllegalArgumentException.class,
+                () -> new HashiCorpVaultTransitKeyWrapperImpl(uri, KEY_NAME, new FakeTokenSource(), null, null, allowed));
     }
 
     @Test
@@ -204,7 +231,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
         assertEquals(32, await(wrapper.unwrapAsync(wrap(wrapper, dek), revealed)));
         assertArrayEquals(dek, revealed);
 
-        var address = vault.address();
+        var address = HTTPS;
         // 1024 bytes in UTF-8 is the limit, whatever the characters: 513 two-byte ones are over it.
         assertThrows(IllegalArgumentException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(address, KEY_NAME, new FakeTokenSource(),
                 "c".repeat(HashiCorpVaultTransitKeyWrapperImpl.MAX_CONTEXT_LENGTH + 1)));
@@ -214,7 +241,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
 
     @Test
     void theConstructor_RejectsAContextWithAnUnpairedSurrogate() {
-        var address = vault.address();
+        var address = HTTPS;
 
         assertThrows(IllegalArgumentException.class, () -> new HashiCorpVaultTransitKeyWrapperImpl(address, KEY_NAME, new FakeTokenSource(), "a\uD800b"));
     }
@@ -241,26 +268,26 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
                 options -> options.retryDelay(Duration.ofMillis(-1)),
                 options -> options.retryDelay(HashiCorpVaultTransitKeyWrapperOptions.MAX_RETRY_DELAY.plusNanos(1)));
         for (var change : invalid) {
-            var builder = HashiCorpVaultTransitKeyWrapperOptions.builder();
+            var builder = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true);
             change.accept(builder);
             var options = builder.build();
             assertThrows(IllegalArgumentException.class, () -> construct(address, KEY_NAME, null, options));
         }
 
-        assertThrows(NullPointerException.class, () -> HashiCorpVaultTransitKeyWrapperOptions.builder().timeout(null));
-        assertThrows(NullPointerException.class, () -> HashiCorpVaultTransitKeyWrapperOptions.builder().retryDelay(null));
+        assertThrows(NullPointerException.class, () -> HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).timeout(null));
+        assertThrows(NullPointerException.class, () -> HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).retryDelay(null));
 
-        nothing.accept(HashiCorpVaultTransitKeyWrapperOptions.builder());
-        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder()
+        nothing.accept(HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true));
+        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true)
                 .retryCount(HashiCorpVaultTransitKeyWrapperOptions.MIN_RETRY_COUNT).retryDelay(Duration.ZERO).build()).close();
-        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder()
+        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true)
                 .retryCount(HashiCorpVaultTransitKeyWrapperOptions.MAX_RETRY_COUNT)
                 .retryDelay(HashiCorpVaultTransitKeyWrapperOptions.MAX_RETRY_DELAY).build()).close();
     }
 
     @Test
     void theDefaults_AreVaultsOwn() {
-        var options = HashiCorpVaultTransitKeyWrapperOptions.builder().build();
+        var options = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).build();
 
         assertEquals("transit", options.mountPath());
         assertNull(options.namespace());
@@ -285,10 +312,10 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
         var address = vault.address();
 
         var e = assertThrows(IllegalArgumentException.class,
-                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().httpClient(client).build()));
+                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).httpClient(client).build()));
         assertTrue(e.getMessage().contains("allowRedirects"));
 
-        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().httpClient(client).allowRedirects(true).build()).close();
+        construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).httpClient(client).allowRedirects(true).build()).close();
     }
 
     @Test
@@ -298,14 +325,14 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
         var client = track(HttpClient.newBuilder().build());
 
         var e = assertThrows(IllegalArgumentException.class,
-                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().httpClient(client).tls(tls).build()));
+                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).httpClient(client).tls(tls).build()));
         assertTrue(e.getMessage().contains("SSLContext"), e.getMessage());
         var unreadable = io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTlsOptions.builder()
                 .trustStoreFile(java.nio.file.Path.of("no-such-trust-store.p12")).build();
         assertThrows(IllegalArgumentException.class,
-                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().tls(unreadable).build()));
+                () -> construct(address, KEY_NAME, null, HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).tls(unreadable).build()));
 
-        var options = HashiCorpVaultTransitKeyWrapperOptions.builder().tls(tls).build();
+        var options = HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true).tls(tls).build();
         assertSame(tls, options.toBuilder().build().tls());
         construct(address, KEY_NAME, null, options).close();
     }
@@ -313,7 +340,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     @Test
     void theConstructor_MakesNoCall() {
         create();
-        new HashiCorpVaultTransitKeyWrapperImpl(vault.address(), KEY_NAME, new FakeTokenSource()).close();
+        new HashiCorpVaultTransitKeyWrapperImpl(HTTPS, KEY_NAME, new FakeTokenSource()).close();
 
         assertEquals(List.of(), vault.requests());
     }
@@ -526,9 +553,11 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
                 e.getMessage());
         assertEquals(400, assertInstanceOf(VaultRequestException.class, e.getCause()).statusCode());
         assertTrue(ArrayUtility.isNullOrEmpty(result));
-        assertEquals(2, vault.requests().size());
+        // The wrap, then the context check and the unwrap itself, both refused.
+        assertEquals(3, vault.requests().size());
         assertEquals("other-kek", vault.requests().get(0).key());
         assertEquals(KEY_NAME, vault.requests().get(1).key());
+        assertEquals(KEY_NAME, vault.requests().get(2).key());
     }
 
     @Test
@@ -671,11 +700,11 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
             "no ciphertext|{\"data\":{\"key_version\":1}}",
             "ciphertext not a string|{\"data\":{\"ciphertext\":7}}",
             "ciphertext empty|{\"data\":{\"ciphertext\":\"\"}}",
-            "ciphertext twice|{\"data\":{\"ciphertext\":\"vault:v1:AAAA\",\"ciphertext\":\"vault:v1:BBBB\"}}",
+            "ciphertext twice|{\"data\":{\"ciphertext\":\"" + SEALED + "\",\"ciphertext\":\"vault:v1:BBBB\"}}",
             "not a ciphertext|{\"data\":{\"ciphertext\":\"AAAA\"}}",
-            "trailing data|{\"data\":{\"ciphertext\":\"vault:v1:AAAA\"}} {}",
-            "truncated|{\"data\":{\"ciphertext\":\"vault:v1:AAAA\"}",
-            "a parameter ignored|{\"data\":{\"ciphertext\":\"vault:v1:AAAA\"},\"warnings\":[\"Endpoint ignored these unrecognized parameters: [associated_data]\"]}",
+            "trailing data|{\"data\":{\"ciphertext\":\"" + SEALED + "\"}} {}",
+            "truncated|{\"data\":{\"ciphertext\":\"" + SEALED + "\"}",
+            "a parameter ignored|{\"data\":{\"ciphertext\":\"" + SEALED + "\"},\"warnings\":[\"Endpoint ignored these unrecognized parameters: [associated_data]\"]}",
     })
     void wrapAsync_RefusesAnAnswerThatIsNotACiphertext(String because, String body) {
         vault.answer = (request, count) -> new Answer(200, body);
@@ -711,19 +740,19 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
     @Test
     void anEscapedAnswer_IsUnescaped() {
         // vault:v1:AB+/ with '+' as a \\u escape and '/' as \/, as a proxy re-encoding the answer might write it.
-        vault.answer = (request, count) -> new Answer(200, "{\"data\":{\"ciphertext\":\"vault:v1:AB\\u002B\\/\"}}");
+        vault.answer = (request, count) -> new Answer(200, "{\"data\":{\"ciphertext\":\"vault:v1:AB\\u002B\\/" + "A".repeat(76) + "\"}}");
         var wrapper = create();
 
-        assertArrayEquals(ascii("vault:v1:AB+/"), wrap(wrapper, new byte[32]));
+        assertArrayEquals(ascii("vault:v1:AB+/" + "A".repeat(76)), wrap(wrapper, new byte[32]));
     }
 
     @Test
     void anAnswerWithOtherWarnings_IsAccepted() {
         vault.answer = (request, count) -> new Answer(200,
-                "{\"data\":{\"ciphertext\":\"vault:v1:AAAA\"},\"warnings\":[7,{\"unrecognized parameters\":1},\"some other warning\"]}");
+                "{\"data\":{\"ciphertext\":\"" + SEALED + "\"},\"warnings\":[7,{\"unrecognized parameters\":1},\"some other warning\"]}");
         var wrapper = create();
 
-        assertArrayEquals(ascii("vault:v1:AAAA"), wrap(wrapper, new byte[32]));
+        assertArrayEquals(ascii(SEALED), wrap(wrapper, new byte[32]));
     }
 
     @Test
@@ -743,17 +772,19 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
             "{\"data\":{\"plaintext\":\"AAAA\"},\"warnings\":[\"Endpoint ignored these unrecognized parameters: [associated_data]\"]}"})
     void unwrapAsync_RefusesAnAnswerThatIsNotAPlaintext_AndZeroesTheResult(String body) {
         vault.answer = (request, count) -> new Answer(200, body);
-        var wrapper = create();
+        // No context, so the answer read is the unwrap's own rather than the context check's.
+        var wrapper = create(null);
 
         var result = filled(32, 0xAA);
-        assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(ascii("vault:v1:AAAA"), result));
+        assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(ascii(SEALED), result));
+        assertEquals(1, vault.requests().size());
 
         assertTrue(ArrayUtility.isNullOrEmpty(result));
     }
 
     @Test
     void anAnswerOverTheResponseLimit_IsRefused_AndNotRetried() {
-        var huge = FakeTransit.envelope(FakeTransit.Json.object("ciphertext", "vault:v1:AAAA",
+        var huge = FakeTransit.envelope(FakeTransit.Json.object("ciphertext", SEALED,
                 "padding", "x".repeat(HashiCorpVaultTransitKeyWrapperImpl.MAX_RESPONSE_LENGTH)));
         vault.answer = (request, count) -> new Answer(200, huge);
         var wrapper = create();
@@ -766,13 +797,165 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
 
     @Test
     void anAnswerOfExactlyTheResponseLimit_IsRead() {
-        var body = FakeTransit.envelope(FakeTransit.Json.object("ciphertext", "vault:v1:AAAA", "padding", ""));
+        var body = FakeTransit.envelope(FakeTransit.Json.object("ciphertext", SEALED, "padding", ""));
         var exact = body.replace("\"padding\":\"\"", "\"padding\":\"" + "x".repeat(HashiCorpVaultTransitKeyWrapperImpl.MAX_RESPONSE_LENGTH - body.length()) + "\"");
         assertEquals(HashiCorpVaultTransitKeyWrapperImpl.MAX_RESPONSE_LENGTH, exact.length());
         vault.answer = (request, count) -> new Answer(200, exact);
         var wrapper = create();
 
-        assertArrayEquals(ascii("vault:v1:AAAA"), wrap(wrapper, new byte[32]));
+        assertArrayEquals(ascii(SEALED), wrap(wrapper, new byte[32]));
+    }
+
+    // --- The key's type, and the context's binding -------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(ints = {256, 384, 61, 59, 3})
+    void wrapAsync_RefusesACiphertextNoAeadKeyGives_AsAnRsaKeyDoes(int payloadLength) {
+        var ciphertext = "vault:v1:" + Base64.getEncoder().encodeToString(new byte[payloadLength]);
+        vault.answer = (request, count) -> new Answer(200, FakeTransit.envelope(FakeTransit.Json.object("ciphertext", ciphertext)));
+        var wrapper = create();
+
+        var e = assertFailsWith(CryptographicException.class, wrapper.wrapAsync(new byte[32], new byte[2 * WrappedKeyLimits.MAX_BYTES]));
+
+        assertTrue(e.getMessage().contains("not an RSA or managed key") || e.getMessage().contains("a wrapped DEK is at most"), e.getMessage());
+        assertFailsWith(CryptographicException.class, create(null).generateAndWrapAsync(new byte[2 * WrappedKeyLimits.MAX_BYTES]));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"32,60", "32,72", "16,44", "1,29", "256,284", "256,296"})
+    void wrapAsync_AcceptsACiphertextAsLongAsAnAeadKeys(int keyLength, int payloadLength) {
+        var ciphertext = "vault:v1:" + Base64.getEncoder().encodeToString(new byte[payloadLength]);
+        vault.answer = (request, count) -> new Answer(200, FakeTransit.envelope(FakeTransit.Json.object("ciphertext", ciphertext)));
+        var wrapper = create();
+
+        assertArrayEquals(ascii(ciphertext), wrap(wrapper, new byte[keyLength]));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"vault:v1:AAA", "vault:v1:AAAAA", "vault:v1:A=AA", "vault:v1:AAAAAAA=AAAA", "vault:v1:====", "vault:v1:A==="})
+    void payloadLength_IsOnlyOfPaddedBase64(String ciphertext) {
+        var bytes = ascii(ciphertext);
+        assertTrue(HashiCorpVaultTransitKeyWrapperImpl.isVaultCiphertext(bytes, bytes.length));
+
+        assertTrue(HashiCorpVaultTransitKeyWrapperImpl.payloadLength(bytes, bytes.length) < HashiCorpVaultTransitKeyWrapperImpl.AEAD_OVERHEAD);
+    }
+
+    @Test
+    void payloadLength_IsTheBytesTheBase64Holds() {
+        for (var length = 1; length <= 64; length++) {
+            var bytes = ascii("vault:v12:" + Base64.getEncoder().encodeToString(new byte[length]));
+
+            assertEquals(length, HashiCorpVaultTransitKeyWrapperImpl.payloadLength(bytes, bytes.length));
+        }
+    }
+
+    @Test
+    void unwrapAsync_OfACiphertextTooShortForAnAeadKey_FailsWithoutCallingVault() {
+        var wrapper = create();
+
+        assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(ascii("vault:v1:" + "A".repeat(36)), new byte[32]));
+        assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(ascii("vault:v1:" + "A".repeat(39)), new byte[32]));
+
+        assertEquals(List.of(), vault.requests());
+    }
+
+    @Test
+    void unwrapAsync_RefusesAKeyNoAeadKeyWrappedThatWay_AndZeroesTheResult() {
+        // As an RSA-2048 key answers: 256 bytes of ciphertext for a 32-byte key.
+        var wrapped = ascii("vault:v1:" + Base64.getEncoder().encodeToString(new byte[256]));
+        vault.answer = (request, count) -> new Answer(200,
+                FakeTransit.envelope(FakeTransit.Json.object("plaintext", Base64.getEncoder().encodeToString(filled(32, 0x11)))));
+        var wrapper = create(null);
+
+        var result = filled(32, 0xAA);
+        var e = assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(wrapped, result));
+
+        assertTrue(e.getMessage().contains("not an RSA or managed key"), e.getMessage());
+        assertTrue(ArrayUtility.isNullOrEmpty(result));
+    }
+
+    @Test
+    void theFirstUnwrap_ChecksThatVaultRefusesAnotherContext_AndLaterOnesDont() {
+        var wrapper = create();
+        var dek = random(32);
+        var wrapped = wrap(wrapper, dek);
+
+        var revealed = new byte[32];
+        assertEquals(32, await(wrapper.unwrapAsync(wrapped, revealed)));
+        assertArrayEquals(dek, revealed);
+
+        // The wrap, the check and the unwrap.
+        var requests = vault.requests();
+        assertEquals(3, requests.size());
+        assertEquals("decrypt", requests.get(1).operation());
+        assertEquals(new String(wrapped, StandardCharsets.US_ASCII), requests.get(1).field("ciphertext"));
+        var other = Base64.getDecoder().decode(requests.get(1).field("associated_data"));
+        var context = CONTEXT.getBytes(StandardCharsets.UTF_8);
+        assertEquals(context.length, other.length);
+        assertFalse(Arrays.equals(context, other));
+        assertEquals(CONTEXT_BASE64, requests.get(2).field("associated_data"));
+
+        assertEquals(32, await(wrapper.unwrapAsync(wrapped, new byte[32])));
+        assertEquals(4, vault.requests().size());
+        assertEquals(CONTEXT_BASE64, vault.requests().get(3).field("associated_data"));
+    }
+
+    @Test
+    void withoutAContext_NoUnwrapChecksOne() {
+        var wrapper = create(null);
+        var wrapped = wrap(wrapper, random(32));
+
+        assertEquals(32, await(wrapper.unwrapAsync(wrapped, new byte[32])));
+
+        assertEquals(2, vault.requests().size());
+    }
+
+    @Test
+    void aVaultThatDropsTheContextSilently_RevealsNothing() {
+        vault.dropsAssociatedDataSilently = true;
+        var wrapper = create();
+        // Nothing in Vault's answer says the DEK went unbound.
+        var wrapped = wrap(wrapper, random(32));
+
+        for (var attempt = 0; attempt < 2; attempt++) {
+            var result = filled(32, 0xAA);
+            var e = assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(wrapped, result));
+
+            assertTrue(e.getMessage().contains("under a context other than the one configured"), e.getMessage());
+            assertTrue(ArrayUtility.isNullOrEmpty(result));
+        }
+        // The wrap, and each unwrap's check: the DEK was never asked for under the real context.
+        assertEquals(3, vault.requests().size());
+    }
+
+    @Test
+    void aRefusalThatProvesNothing_LeavesTheContextUnchecked() {
+        var wrapper = create();
+        var wrapped = wrap(wrapper, random(32));
+        vault.addKey("other-kek");
+        var foreign = wrap(create(vault.address(), "other-kek", CONTEXT, new FakeTokenSource(), null, options -> {
+        }), random(32));
+
+        // Refused under either context, so it shows nothing of how Vault treats one.
+        assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(foreign, new byte[32]));
+        var before = vault.requests().size();
+        assertEquals(32, await(wrapper.unwrapAsync(wrapped, new byte[32])));
+
+        assertEquals(before + 2, vault.requests().size());
+    }
+
+    @Test
+    void aContextCheckVaultDoesntAnswer_FailsTheUnwrap() {
+        var wrapper = create();
+        var wrapped = wrap(wrapper, random(32));
+        vault.answer = (request, count) -> new Answer(403, "{\"errors\":[\"permission denied\"]}");
+
+        var result = filled(32, 0xAA);
+        var e = assertFailsWith(CryptographicException.class, wrapper.unwrapAsync(wrapped, result));
+
+        assertEquals(403, assertInstanceOf(VaultRequestException.class, e.getCause()).statusCode());
+        assertTrue(ArrayUtility.isNullOrEmpty(result));
+        assertEquals(2, vault.requests().size());
     }
 
     // --- Failures --------------------------------------------------------------------------------
@@ -1303,7 +1486,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
         var temp = System.getProperty("java.io.tmpdir");
         Assumptions.assumeFalse(isMac() && temp.startsWith("/var/folders/"), "macOS's per-user temp folder is private to its user.");
 
-        var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(vault.address(), KEY_NAME, new FakeTokenSource(), null, null);
+        var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(HTTPS, KEY_NAME, new FakeTokenSource(), null, null);
         track(wrapper);
         var dir = Files.createTempDirectory("hkdfguard-keys-");
         var path = Files.write(dir.resolve("v1.key"), ascii("vault:v1:AAAA"));

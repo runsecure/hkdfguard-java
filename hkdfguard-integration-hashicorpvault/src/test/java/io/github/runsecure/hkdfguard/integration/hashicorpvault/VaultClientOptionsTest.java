@@ -27,10 +27,26 @@ class VaultClientOptionsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"https://vault.example.com:8200", "http://127.0.0.1:8200", "http://localhost:8200", "http://[::1]:8200",
-        "https://vault.example.com/proxy/"})
+    @ValueSource(strings = {"https://vault.example.com:8200", "https://127.0.0.1:8200", "https://vault.example.com/proxy/"})
     void anAddressThatKeepsTheTokenPrivate_IsAccepted(String address) {
         create(VaultClientOptions.builder().address(URI.create(address))).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:8200", "http://127.9.9.9", "http://[::1]:8200"})
+    void httpOnALoopbackIpAddress_IsAcceptedOnlyWhenAllowed(String address) {
+        create(VaultClientOptions.builder().address(URI.create(address)).allowLoopbackHttp(true)).close();
+
+        var e = assertThrows(IllegalArgumentException.class, () -> create(VaultClientOptions.builder().address(URI.create(address))));
+        assertTrue(e.getMessage().contains("allowLoopbackHttp"), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://localhost:8200", "http://vault.example.com:8200", "http://10.0.0.1", "http://127.0.0.1.example.com",
+        "http://256.0.0.1"})
+    void allowingLoopbackHttp_AllowsNoName_AndNoOtherAddress(String address) {
+        assertThrows(IllegalArgumentException.class,
+                () -> create(VaultClientOptions.builder().address(URI.create(address)).allowLoopbackHttp(true)));
     }
 
     @ParameterizedTest
@@ -77,7 +93,7 @@ class VaultClientOptionsTest {
         }
 
         try (var vault = new FakeVault(); var supplied = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build()) {
-            var client = create(VaultClientOptions.builder().address(vault.address()).httpClient(supplied));
+            var client = create(VaultClientOptions.builder().allowLoopbackHttp(true).address(vault.address()).httpClient(supplied));
             await(client.readAsync("a"));
             client.close();
 
@@ -105,6 +121,7 @@ class VaultClientOptionsTest {
             assertEquals(Duration.ofMillis(1500), options.retry().retryWaitMax());
             assertFalse(options.followRedirects());
             assertFalse(options.allowUnencryptedHttp());
+            assertFalse(options.allowLoopbackHttp());
             assertNull(options.token());
             assertNull(options.rateLimiter());
             assertTrue(options.tls().isEmpty());
@@ -115,13 +132,14 @@ class VaultClientOptionsTest {
     void toBuilder_KeepsEveryOption() {
         var token = new StaticVaultToken("protected");
         var limiter = new VaultRateLimiter(1, 1);
-        var original = VaultClientOptions.builder().address(URI.create("https://v:1")).allowUnencryptedHttp(true).requestTimeout(Duration.ofSeconds(3))
+        var original = VaultClientOptions.builder().address(URI.create("https://v:1")).allowUnencryptedHttp(true).allowLoopbackHttp(true).requestTimeout(Duration.ofSeconds(3))
                 .rateLimiter(limiter).enforceReadYourWritesConsistency(true).followRedirects(true).token(token).namespace("ns").build();
 
         var copy = original.toBuilder().build();
 
         assertEquals(URI.create("https://v:1"), copy.address());
         assertTrue(copy.allowUnencryptedHttp());
+        assertTrue(copy.allowLoopbackHttp());
         assertEquals(Duration.ofSeconds(3), copy.requestTimeout());
         assertSame(limiter, copy.rateLimiter());
         assertTrue(copy.enforceReadYourWritesConsistency());
@@ -246,7 +264,7 @@ class VaultClientOptionsTest {
         assertNull(VaultClientOptions.fromEnvironment(variables::get, null).token());
         try (var vault = new FakeVault()) {
             var protector = TestRings.protector();
-            var options = VaultClientOptions.fromEnvironment(variables::get, protector).toBuilder().address(vault.address()).build();
+            var options = VaultClientOptions.fromEnvironment(variables::get, protector).toBuilder().address(vault.address()).allowLoopbackHttp(true).build();
             try (var client = new VaultClient(protector, options)) {
                 await(client.readAsync("a"));
             }

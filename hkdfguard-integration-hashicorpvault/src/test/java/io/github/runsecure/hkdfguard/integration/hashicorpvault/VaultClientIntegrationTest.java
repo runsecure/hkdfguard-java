@@ -53,7 +53,7 @@ class VaultClientIntegrationTest {
         var ca = System.getenv("HKDFGUARD_TEST_VAULT_CACERT");
         if (ca != null && !ca.isEmpty())
             tls.serverCertificateFile(Path.of(ca));
-        return new VaultClient(protector, VaultClientOptions.builder()
+        return new VaultClient(protector, VaultClientOptions.builder().allowLoopbackHttp(true)
                 .address(address())
                 .token(StaticVaultToken.protect(protector, System.getenv("HKDFGUARD_TEST_VAULT_TOKEN")))
                 .tls(tls.build())

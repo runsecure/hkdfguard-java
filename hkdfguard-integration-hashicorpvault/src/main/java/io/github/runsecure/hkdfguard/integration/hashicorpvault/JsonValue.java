@@ -58,6 +58,13 @@ public final class JsonValue {
         this.elements = elements;
     }
 
+    /**
+     * The most values - every string, number, true, false, null, array and object counts as one -
+     * that one JSON document is read into. Far more than a Vault response holds: a list of a hundred
+     * thousand keys is a hundred thousand and a few.
+     */
+    public static final int MAX_VALUES = 1_000_000;
+
     /** A string. */
     public static JsonValue of(String value) {
         return new JsonValue(Kind.STRING, Objects.requireNonNull(value, "value"), false, null, null);
@@ -79,7 +86,7 @@ public final class JsonValue {
             var reader = new JsonReader(json, length);
             if (!reader.read())
                 throw new VaultJsonException("Expected JSON, found nothing.");
-            var value = read(reader);
+            var value = read(reader, new Budget());
             if (reader.read())
                 throw new VaultJsonException("Expected one JSON value; more follows it.");
             return value;
@@ -92,10 +99,11 @@ public final class JsonValue {
      * As {@link #read(JsonReader)}, but an object's members named in omitted - at its top level
      * only - are skipped without being read, so a string among them never becomes a String.
      */
-    static JsonValue read(JsonReader reader, java.util.Set<String> omitted) {
+    static JsonValue read(JsonReader reader, java.util.Set<String> omitted, Budget budget) {
         if (omitted.isEmpty() || reader.token() != Token.START_OBJECT)
-            return read(reader);
+            return read(reader, budget);
 
+        budget.take();
         var members = new LinkedHashMap<String, JsonValue>();
         while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
             var name = reader.getString();
@@ -103,13 +111,33 @@ public final class JsonValue {
             if (omitted.contains(name))
                 reader.skip();
             else
-                members.put(name, read(reader));
+                members.put(name, read(reader, budget));
         }
         return new JsonValue(Kind.OBJECT, null, false, Collections.unmodifiableMap(members), null);
     }
 
-    /** The value reader has just read the first token of, leaving the reader at its last token. */
-    static JsonValue read(JsonReader reader) {
+    /**
+     * How many more values one document may be read into: {@link #MAX_VALUES} to begin with. A
+     * document's size bounds its bytes, not what they become - "[0,0,0,...]" is two bytes a value,
+     * each read into objects fifty times that - so the count is bounded too. One Budget is shared by
+     * every read of the same document.
+     */
+    static final class Budget {
+        private int remaining = MAX_VALUES;
+
+        void take() {
+            if (remaining-- <= 0)
+                throw new VaultJsonException("The JSON holds more than " + MAX_VALUES + " values, which is more than is read.");
+        }
+    }
+
+    /**
+     * The value reader has just read the first token of, leaving the reader at its last token.
+     *
+     * @throws VaultJsonException the document holds more values than budget has left
+     */
+    static JsonValue read(JsonReader reader, Budget budget) {
+        budget.take();
         return switch (reader.token()) {
             case NULL -> NULL;
             case TRUE -> TRUE;
@@ -125,14 +153,14 @@ public final class JsonValue {
                 while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
                     var name = reader.getString();
                     reader.read();
-                    members.put(name, read(reader));
+                    members.put(name, read(reader, budget));
                 }
                 yield new JsonValue(Kind.OBJECT, null, false, Collections.unmodifiableMap(members), null);
             }
             case START_ARRAY -> {
                 var elements = new ArrayList<JsonValue>();
                 while (reader.read() && reader.token() != Token.END_ARRAY)
-                    elements.add(read(reader));
+                    elements.add(read(reader, budget));
                 yield new JsonValue(Kind.ARRAY, null, false, null, Collections.unmodifiableList(elements));
             }
             default -> throw new VaultJsonException("Expected a JSON value, not " + reader.token() + ".");

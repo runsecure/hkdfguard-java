@@ -63,9 +63,11 @@ encrypted, by a protector on your key ring created for `VaultTlsOptions.PASSWORD
 (`VaultTlsOptions.protectPassword`), and decrypted only while the store is read. The transit key
 wrapper and the secret cache take the same `VaultTlsOptions` through their own `tls` option.
 
-> **Security:** The address must be `https`. Plain `http` is allowed only on a loopback address (a
-> local Vault Agent or dev server), or when you set `allowUnencryptedHttp`, because every request
-> carries a token.
+> **Security:** The address must be `https`, because every request carries a token. Plain `http`
+> is refused unless you ask for it: `allowLoopbackHttp` accepts it to a loopback IP address
+> (`127.0.0.1` or `[::1]`, for a local Vault Agent or dev server), and `allowUnencryptedHttp`
+> accepts it anywhere. A name is never treated as loopback, `localhost` included, since the hosts
+> file and resolver decide where it leads. Neither option can be set from the environment.
 
 ## 3. Authenticate
 
@@ -195,7 +197,10 @@ try {
 | A token lookup's `data.id` (the token itself) | A string | Left out unread: it's the token the caller already holds |
 | 3xx not followed (303, 304, 308, or any with redirects off) | Success | `VaultResponseException` (or `VaultRedirectException`) |
 | Response body size | Unlimited | At most 32 MiB (`MAX_RESPONSE_LENGTH`) |
-| Address | Any scheme | `https`, or `http` on loopback; any other `http` needs `allowUnencryptedHttp` |
+| Address | Any scheme | `https`; `http` to a loopback IP address needs `allowLoopbackHttp`, and any other `http` needs `allowUnencryptedHttp` |
+| A `.` or `..` segment in a typed method's path parameter or mount path | Sent | `IllegalArgumentException`: a server or proxy that resolves it would send the request to another path |
+| Values in one response's JSON | Unlimited | At most 1,000,000 (`JsonValue.MAX_VALUES`); more is a `VaultJsonException` |
+| `serverName` (`VAULT_TLS_SERVER_NAME`) | Replaces the name checked | The same, and the JDK still applies its TLS algorithm constraints and reads a stapled OCSP response |
 | Unix domain sockets | Yes | No: `java.net.http` can't connect to one |
 | Redirects | Follows one, never `https` to `http` | Refused (`VaultRedirectException`) unless `followRedirects` is set; then one, never `https` to `http`, and only to the address's own origin or one `redirectOrigins` lists (the cluster's other nodes, for raft calls a standby redirects) |
 | Address with a path | Path dropped | Kept as a prefix, for Vault behind a reverse proxy |
@@ -261,7 +266,8 @@ or schema. Extend `VaultClientGenerator` rather than editing its output.
 
 `VaultClientIntegrationTest` writes, reads and deletes secrets under `secret/hkdfguard-client-test/`
 on a Vault dev server, wraps and unwraps a response, and creates and revokes a token. It runs only
-when `HKDFGUARD_TEST_VAULT_TOKEN` is set and `HKDFGUARD_TEST_VAULT_ADDR` is a loopback address.
+when `HKDFGUARD_TEST_VAULT_TOKEN` is set and `HKDFGUARD_TEST_VAULT_ADDR` is a loopback IP address
+(`127.0.0.1`, not `localhost`).
 Otherwise it's reported as skipped.
 
 ```bash

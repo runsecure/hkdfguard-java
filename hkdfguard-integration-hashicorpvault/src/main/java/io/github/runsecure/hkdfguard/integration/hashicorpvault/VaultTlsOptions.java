@@ -37,6 +37,9 @@ import java.util.stream.Stream;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509ExtendedKeyManager;
@@ -686,7 +689,13 @@ public final class VaultTlsOptions {
         }
     }
 
-    /** Trusts what the JDK's trust manager trusts, but checks the name against serverName rather than the address's host. */
+    /**
+     * Trusts what the JDK's trust manager trusts, but checks the name against serverName rather than
+     * the address's host. The JDK's manager is still given the connection, with only its own name
+     * check turned off, so it applies what it takes from one: the TLS algorithm constraints
+     * (jdk.tls.disabledAlgorithms, and the signature algorithms the handshake agreed) and any OCSP
+     * response the server stapled.
+     */
     private static final class ServerNameTrustManager extends X509ExtendedTrustManager {
         private final X509TrustManager trust;
         private final String serverName;
@@ -700,18 +709,29 @@ public final class VaultTlsOptions {
         public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
             // The two-argument check verifies the chain, never a host name.
             trust.checkServerTrusted(chain, authType);
-            if (!matchesHostname(chain[0], serverName))
-                throw new CertificateException("Vault's certificate isn't issued to '" + serverName + "' (VAULT_TLS_SERVER_NAME).");
+            checkName(chain);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            // java.net.http connects through an SSLEngine, never an SSLSocket, so this isn't reached
+            // by the client these options configure: the chain is verified without the connection.
             checkServerTrusted(chain, authType);
         }
 
         @Override
         public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
-            checkServerTrusted(chain, authType);
+            if (engine != null && trust instanceof X509ExtendedTrustManager extended) {
+                extended.checkServerTrusted(chain, authType, new UnnamedEngine(engine));
+                checkName(chain);
+            } else {
+                checkServerTrusted(chain, authType);
+            }
+        }
+
+        private void checkName(X509Certificate[] chain) throws CertificateException {
+            if (chain == null || chain.length == 0 || !matchesHostname(chain[0], serverName))
+                throw new CertificateException("Vault's certificate isn't issued to '" + serverName + "' (VAULT_TLS_SERVER_NAME).");
         }
 
         @Override
@@ -732,6 +752,173 @@ public final class VaultTlsOptions {
         @Override
         public X509Certificate[] getAcceptedIssuers() {
             return trust.getAcceptedIssuers();
+        }
+    }
+
+    /**
+     * A connection's SSLEngine as a trust manager reads it, but asking for no endpoint identification:
+     * what lets the JDK's trust manager check a chain against the connection without checking the
+     * name, which {@link ServerNameTrustManager} does itself. Read-only: nothing that would change or
+     * drive the connection is passed on.
+     */
+    private static final class UnnamedEngine extends SSLEngine {
+        private final SSLEngine engine;
+
+        UnnamedEngine(SSLEngine engine) {
+            super(engine.getPeerHost(), engine.getPeerPort());
+            this.engine = engine;
+        }
+
+        @Override
+        public SSLParameters getSSLParameters() {
+            // A copy, as SSLEngine documents: changing it leaves the connection's own as they are.
+            var parameters = engine.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm(null);
+            return parameters;
+        }
+
+        @Override
+        public SSLSession getHandshakeSession() {
+            return engine.getHandshakeSession();
+        }
+
+        @Override
+        public SSLSession getSession() {
+            return engine.getSession();
+        }
+
+        @Override
+        public String getApplicationProtocol() {
+            return engine.getApplicationProtocol();
+        }
+
+        @Override
+        public String getHandshakeApplicationProtocol() {
+            return engine.getHandshakeApplicationProtocol();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return engine.getSupportedCipherSuites();
+        }
+
+        @Override
+        public String[] getEnabledCipherSuites() {
+            return engine.getEnabledCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedProtocols() {
+            return engine.getSupportedProtocols();
+        }
+
+        @Override
+        public String[] getEnabledProtocols() {
+            return engine.getEnabledProtocols();
+        }
+
+        @Override
+        public SSLEngineResult.HandshakeStatus getHandshakeStatus() {
+            return engine.getHandshakeStatus();
+        }
+
+        @Override
+        public boolean getUseClientMode() {
+            return engine.getUseClientMode();
+        }
+
+        @Override
+        public boolean getNeedClientAuth() {
+            return engine.getNeedClientAuth();
+        }
+
+        @Override
+        public boolean getWantClientAuth() {
+            return engine.getWantClientAuth();
+        }
+
+        @Override
+        public boolean getEnableSessionCreation() {
+            return engine.getEnableSessionCreation();
+        }
+
+        @Override
+        public boolean isInboundDone() {
+            return engine.isInboundDone();
+        }
+
+        @Override
+        public boolean isOutboundDone() {
+            return engine.isOutboundDone();
+        }
+
+        @Override
+        public Runnable getDelegatedTask() {
+            return null;
+        }
+
+        @Override
+        public SSLEngineResult wrap(ByteBuffer[] srcs, int offset, int length, ByteBuffer dst) {
+            throw readOnly();
+        }
+
+        @Override
+        public SSLEngineResult unwrap(ByteBuffer src, ByteBuffer[] dsts, int offset, int length) {
+            throw readOnly();
+        }
+
+        @Override
+        public void closeInbound() {
+            throw readOnly();
+        }
+
+        @Override
+        public void closeOutbound() {
+            throw readOnly();
+        }
+
+        @Override
+        public void beginHandshake() {
+            throw readOnly();
+        }
+
+        @Override
+        public void setEnabledCipherSuites(String[] suites) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setEnabledProtocols(String[] protocols) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setUseClientMode(boolean mode) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setNeedClientAuth(boolean need) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setWantClientAuth(boolean want) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setEnableSessionCreation(boolean flag) {
+            throw readOnly();
+        }
+
+        @Override
+        public void setSSLParameters(SSLParameters parameters) {
+            throw readOnly();
+        }
+
+        private static UnsupportedOperationException readOnly() {
+            return new UnsupportedOperationException("This view of the connection is read-only.");
         }
     }
 

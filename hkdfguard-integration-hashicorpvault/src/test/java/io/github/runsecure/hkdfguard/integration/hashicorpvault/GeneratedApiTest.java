@@ -15,6 +15,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The generated methods, end to end against a fake Vault. */
 class GeneratedApiTest {
@@ -142,6 +143,34 @@ class GeneratedApiTest {
     @Test
     void escapePathSegment_EscapesAllButUnreserved() {
         assertEquals("aZ09-_.~%2F%20%3F%23%25%C3%A9", VaultClient.escapePathSegment("aZ09-_.~/ ?#%é"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".", "..", "../sys/seal", "a/../b", "a/./b", "a/..", "a/.", "./a", "/..", "../"})
+    void escapePathSegment_RefusesADotSegment(String value) {
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClient.escapePathSegment(value));
+
+        assertTrue(e.getMessage().contains("\".\" or \"..\" segment"), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"...", "..a", "a..", ".a", "a.", "a/...", "a..b/c.d", "", "a//b"})
+    void escapePathSegment_KeepsDotsThatAreNoSegment(String value) {
+        assertEquals(value.replace("/", "%2F"), VaultClient.escapePathSegment(value));
+    }
+
+    @Test
+    void aGeneratedMethod_RefusesAPathOrMountThatWouldLeadElsewhere_WithoutCallingVault() {
+        try (var t = TestClient.create()) {
+            assertThrows(IllegalArgumentException.class, () -> t.client().secrets().kvV2ReadAsync(".."));
+            assertThrows(IllegalArgumentException.class, () -> t.client().secrets().kvV2ReadAsync("app/../../../sys/seal"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> t.client().secrets().kvV2ReadAsync("x", VaultRequestOptions.builder().mountPath("kv/../sys").build()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> t.client().secrets().kvV2ReadAsync("x", VaultRequestOptions.builder().mountPath("..").build()));
+
+            assertEquals(List.of(), t.vault().requests());
+        }
     }
 
     @Test

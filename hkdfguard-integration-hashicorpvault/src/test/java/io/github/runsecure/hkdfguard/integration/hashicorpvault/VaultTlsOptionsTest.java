@@ -38,7 +38,7 @@ class VaultTlsOptionsTest {
 
     private static VaultClient client(FakeVault vault, VaultTlsOptions tls, java.util.function.Consumer<VaultClientOptions.Builder> configure) {
         var protector = TestRings.protector();
-        var options = VaultClientOptions.builder()
+        var options = VaultClientOptions.builder().allowLoopbackHttp(true)
                 .address(vault.address())
                 .tls(tls)
                 .token(StaticVaultToken.protect(protector, FakeVault.TOKEN))

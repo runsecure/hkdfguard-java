@@ -45,12 +45,30 @@ class VaultHttpTest {
         "https://vault.example.com:8200,https://vault.example.com:8200/v1/",
         "https://vault.example.com:8200/,https://vault.example.com:8200/v1/",
         "https://vault.example.com/proxy/vault/,https://vault.example.com/proxy/vault/v1/",
-        "HTTPS://vault.example.com,https://vault.example.com/v1/",
-        "http://127.0.0.1:8200,http://127.0.0.1:8200/v1/",
-        "http://localhost:8200,http://localhost:8200/v1/",
-        "http://[::1]:8200,http://[::1]:8200/v1/"})
+        "HTTPS://vault.example.com,https://vault.example.com/v1/"})
     void apiBase_IsV1UnderTheAddress_KeepingAPrefix(String address, String expected) {
         assertEquals(expected, VaultHttp.apiBase(URI.create(address), "a token"));
+        assertEquals(expected, VaultHttp.apiBase(URI.create(address), "a token", true));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "http://127.0.0.1:8200,http://127.0.0.1:8200/v1/",
+        "http://127.8.9.10,http://127.8.9.10/v1/",
+        "http://[::1]:8200,http://[::1]:8200/v1/"})
+    void apiBase_AllowsHttpOnALoopbackIpAddress_OnlyWhenAskedTo(String address, String expected) {
+        assertEquals(expected, VaultHttp.apiBase(URI.create(address), "a token", true));
+
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultHttp.apiBase(URI.create(address), "a token", false));
+        assertTrue(e.getMessage().contains("allowLoopbackHttp"), e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> VaultHttp.apiBase(URI.create(address), "a token"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://localhost:8200", "http://LOCALHOST", "http://vault.example.com:8200", "http://10.0.0.1",
+        "http://127.0.0.1.example.com", "http://256.0.0.1", "http://[::2]", "http://0.0.0.0"})
+    void apiBase_RefusesHttpAnywhereElse_EvenWhenLoopbackIsAllowed(String address) {
+        assertThrows(IllegalArgumentException.class, () -> VaultHttp.apiBase(URI.create(address), "a token", true));
     }
 
     @ParameterizedTest
@@ -70,12 +88,22 @@ class VaultHttpTest {
 
     @Test
     void isLoopback_ParsesOnlyLiterals() {
-        assertTrue(VaultHttp.isLoopback("localhost"));
-        assertTrue(VaultHttp.isLoopback("LOCALHOST"));
         assertTrue(VaultHttp.isLoopback("127.0.0.1"));
         assertTrue(VaultHttp.isLoopback("127.1.2.3"));
         assertTrue(VaultHttp.isLoopback("[::1]"));
+        assertTrue(VaultHttp.isLoopback("[0:0:0:0:0:0:0:1]"));
         assertFalse(VaultHttp.isLoopback("10.0.0.1"));
+        // A name is never loopback: what it resolves to isn't decided here.
+        assertFalse(VaultHttp.isLoopback("localhost"));
+        assertFalse(VaultHttp.isLoopback("LOCALHOST"));
+        // Not literals InetAddress parses, so they'd be looked up as names.
+        assertFalse(VaultHttp.isLoopback("127.0.0.256"));
+        assertFalse(VaultHttp.isLoopback("999.0.0.1"));
+        assertFalse(VaultHttp.isLoopback("127.1"));
+        assertFalse(VaultHttp.isLoopback("[::1%lo0]"));
+        assertFalse(VaultHttp.isLoopback("[::1"));
+        assertFalse(VaultHttp.isLoopback("[not-an-address]"));
+        assertFalse(VaultHttp.isLoopback(""));
         assertFalse(VaultHttp.isLoopback("localhost.example.com"));
         assertFalse(VaultHttp.isLoopback(null));
     }

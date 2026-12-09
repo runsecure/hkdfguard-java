@@ -37,8 +37,8 @@ docker run -d --name hkdfguard-vault --cap-add=IPC_LOCK -p 127.0.0.1:8200:8200 h
 ```
 
 The image's default command is `server -dev`: unsealed, in memory, listening on plain http. Bind it
-to `127.0.0.1` as above, never to every interface. The wrapper allows http only on a loopback
-address.
+to `127.0.0.1` as above, never to every interface. The wrapper allows http only to a loopback IP
+address, and only with `allowLoopbackHttp`, which the tests set; `localhost` is refused.
 
 Read the root token the server printed:
 
@@ -147,7 +147,7 @@ token you gave it (`-e VAULT_DEV_ROOT_TOKEN_ID=...`), and pass the printed token
 | `403 Forbidden` ... `permission denied` | The token expired (24 hours), or the container restarted and the token is gone | Step 2 again, with the new token |
 | `400 Bad Request` ... `encryption key not found` | The container restarted and the keys are gone, or the key name is wrong | Step 2 again |
 | `no answer within`, or `ConnectException` | The container isn't running, or isn't on `127.0.0.1:8200` | `docker ps`; `docker start hkdfguard-vault`, then step 2 |
-| `must be https` | The address isn't loopback and isn't https | Use `127.0.0.1`, or https with `HKDFGUARD_TEST_VAULT_CACERT` |
+| `must be https` | The address isn't a loopback IP address and isn't https | Use `127.0.0.1` (not `localhost`), or https with `HKDFGUARD_TEST_VAULT_CACERT` |
 
 ## When you're done
 

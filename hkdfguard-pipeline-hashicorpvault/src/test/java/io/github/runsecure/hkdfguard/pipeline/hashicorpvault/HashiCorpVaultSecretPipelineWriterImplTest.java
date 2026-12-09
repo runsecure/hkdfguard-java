@@ -73,7 +73,7 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
     private HashiCorpVaultSecretPipelineWriterImpl create(PipelineDataProtector protector, List<String> secretNames,
             HashiCorpVaultPipelineOptions options) {
         return new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), token, protector, secretNames,
-                options != null ? options : HashiCorpVaultPipelineOptions.builder().retryDelay(Duration.ZERO).build());
+                options != null ? options : HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).retryDelay(Duration.ZERO).build());
     }
 
     @Test
@@ -93,7 +93,7 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
     @Test
     void aNamespace_IsSentWithEveryRead() {
         vault.set("item", "s3cret");
-        try (var writer = create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().namespace("team-a/prod").build())) {
+        try (var writer = create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).namespace("team-a/prod").build())) {
             pull(writer);
 
             assertEquals(List.of("team-a/prod"), vault.namespaces());
@@ -115,7 +115,7 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
     @Test
     void theDefaultKey_IsTheOptionsOne() {
         vault.setData("myapp/db", Map.of("password", "s3cret"));
-        try (var writer = create(protector, List.of("myapp/db"), HashiCorpVaultPipelineOptions.builder().defaultKey("password").build())) {
+        try (var writer = create(protector, List.of("myapp/db"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).defaultKey("password").build())) {
             pull(writer);
 
             assertEquals("s3cret", decrypt(writer.getProtectedSecrets().get("myapp__db"), "myapp__db"));
@@ -129,7 +129,7 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         // Served at the version 1 path the writer asks for, with the answer a version 2 engine gives there.
         try (var v1 = new FakeVault("kv", VaultKvVersion.V1, "");
                 var writer = new HashiCorpVaultSecretPipelineWriterImpl(v1.address(), token, protector, List.of("item"),
-                        HashiCorpVaultPipelineOptions.builder().kvVersion(VaultKvVersion.V1).mountPath("kv").retryDelay(Duration.ZERO).build())) {
+                        HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).kvVersion(VaultKvVersion.V1).mountPath("kv").retryDelay(Duration.ZERO).build())) {
             v1.answer = new Answer(404, "{\"request_id\":\"x\",\"data\":null,\"warnings\":[\"Invalid path for a versioned K/V secrets engine. See the API docs for the appropriate API endpoints to use. If using the Vault CLI, use 'vault kv get' for this operation.\"],\"auth\":null}");
             var e = assertPullFails(VaultRequestException.class, writer);
 
@@ -142,7 +142,7 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
     void kvVersion1_IsReadAtTheMountPath() {
         try (var v1 = new FakeVault("kv", VaultKvVersion.V1, "");
                 var writer = new HashiCorpVaultSecretPipelineWriterImpl(v1.address(), token, protector, List.of("item"),
-                        HashiCorpVaultPipelineOptions.builder().kvVersion(VaultKvVersion.V1).mountPath("kv").build())) {
+                        HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).kvVersion(VaultKvVersion.V1).mountPath("kv").build())) {
             v1.set("item", "s3cret");
 
             pull(writer);
@@ -182,7 +182,8 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
     @Test
     void aTokenSourceSupplyingNoToken_FailsThePull() {
         VaultTokenSource empty = destination -> CompletableFuture.completedFuture(0);
-        try (var writer = new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), empty, protector, List.of("item"), null)) {
+        try (var writer = new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), empty, protector, List.of("item"),
+                HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).build())) {
             assertPullFails(IllegalStateException.class, writer);
             assertTrue(vault.reads().isEmpty());
         }
@@ -229,16 +230,23 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
                 () -> new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), null, protector, List.of("item"), null));
         assertThrows(IllegalArgumentException.class,
                 () -> new HashiCorpVaultSecretPipelineWriterImpl(URI.create("http://vault.example.com"), token, protector, List.of("item"), null));
+        // http on loopback only when the options allow it, and never to a name.
+        var loopback = HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).build();
         assertThrows(IllegalArgumentException.class,
-                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().defaultKey("").build()));
+                () -> new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), token, protector, List.of("item"), null));
         assertThrows(IllegalArgumentException.class,
-                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().mountPath("../sys").build()));
+                () -> new HashiCorpVaultSecretPipelineWriterImpl(URI.create("http://localhost:8200"), token, protector, List.of("item"), loopback));
+        assertTrue(loopback.toBuilder().build().allowLoopbackHttp());
         assertThrows(IllegalArgumentException.class,
-                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().timeout(Duration.ZERO).build()));
-        assertThrows(NullPointerException.class, () -> HashiCorpVaultPipelineOptions.builder().kvVersion(null));
+                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).defaultKey("").build()));
+        assertThrows(IllegalArgumentException.class,
+                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("../sys").build()));
+        assertThrows(IllegalArgumentException.class,
+                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).timeout(Duration.ZERO).build()));
+        assertThrows(NullPointerException.class, () -> HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).kvVersion(null));
         assertEquals(VaultHttp.MAX_RETRY_DELAY, HashiCorpVaultPipelineOptions.MAX_RETRY_DELAY);
 
-        try (var defaults = new HashiCorpVaultSecretPipelineWriterImpl(vault.address(), token, protector, List.of("item"), null)) {
+        try (var defaults = new HashiCorpVaultSecretPipelineWriterImpl(URI.create("https://127.0.0.1:8200"), token, protector, List.of("item"), null)) {
             assertTrue(defaults.getProtectedSecrets().isEmpty());
         }
     }

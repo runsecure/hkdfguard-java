@@ -74,7 +74,8 @@ import org.slf4j.Logger;
  * reuses it. So do the request's header buffers inside java.net.http (and, over TLS, its
  * encryption buffers), which this class can't reach.
  * <p>
- * Requests go to /v1/ under Vault's address, which must be https except on loopback. The cache's
+ * Requests go to /v1/ under Vault's address, which must be https - or, with the options'
+ * allowLoopbackHttp, http on a loopback IP address. The cache's
  * own HttpClient follows no redirects, which would carry the token elsewhere. A fetch through
  * decrypt or findMaxDecryptedLength runs on the calling thread, blocking it until Vault answers or
  * {@link HashiCorpVaultSecretCacheOptions#timeout()} passes (per attempt, covering the response's
@@ -120,7 +121,8 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
     /**
      * @param address        Vault's address, e.g. https://vault.example.com:8200 - the same value
-     *                       as VAULT_ADDR. Must be https, except on a loopback address (a local
+     *                       as VAULT_ADDR. Must be https, or - with the options'
+     *                       allowLoopbackHttp - http on a loopback IP address (a local
      *                       Vault Agent or dev server). A path, if any, is kept as a prefix (Vault
      *                       behind a reverse proxy).
      * @param tokenProvider  supplies the token every read is made with, protected by tokenProtector
@@ -132,7 +134,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
      *                       "secret", reading the key "value"
      * @param logger         optional; see {@link RemoteSecretCache}
      * @throws NullPointerException     address, tokenProvider, tokenProtector or keyRing is null
-     * @throws IllegalArgumentException address isn't https (or http on loopback), or holds
+     * @throws IllegalArgumentException address isn't https (or allowed http on loopback), or holds
      *                                  credentials, a query or a fragment; or the mount path,
      *                                  default key or namespace isn't one; or the timeout isn't
      *                                  positive, the retry count isn't 3-10 or the retry delay
@@ -147,7 +149,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         this.tokenProtector = Objects.requireNonNull(tokenProtector, "tokenProtector");
         if (options == null)
             options = HashiCorpVaultSecretCacheOptions.builder().build();
-        var apiBase = VaultHttp.apiBase(address, "a token");
+        var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
         VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         if (!isValidKey(options.defaultKey()))

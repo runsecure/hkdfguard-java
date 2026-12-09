@@ -93,7 +93,7 @@ class HashiCorpVaultSecretCacheImplTest {
     // backoff, only each retry's 0-100 ms of jitter, so a test that meets a 5xx stays quick.
     private HashiCorpVaultSecretCacheImpl create(FakeVault vault, URI address, Consumer<HashiCorpVaultSecretCacheOptions.Builder> options,
             VaultTokenProvider tokens, Logger logger) {
-        var builder = HashiCorpVaultSecretCacheOptions.builder().retryDelay(Duration.ZERO);
+        var builder = HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).retryDelay(Duration.ZERO);
         options.accept(builder);
         var ring = ring();
         var protector = ring.createProtector(TOKEN_PURPOSE);
@@ -115,7 +115,7 @@ class HashiCorpVaultSecretCacheImplTest {
     }
 
     private static HashiCorpVaultSecretCacheOptions.Builder options() {
-        return HashiCorpVaultSecretCacheOptions.builder();
+        return HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true);
     }
 
     private static String decryptString(ProtectedReadOnlyCache cache, String name) {
@@ -406,7 +406,7 @@ class HashiCorpVaultSecretCacheImplTest {
             case A_VERSION_NOT_ON_THE_RING -> track(TestRings.ring(7)).createProtector(TOKEN_PURPOSE);
         };
         var cache = track(new HashiCorpVaultSecretCacheImpl(vault.address(), new StaticVaultToken(foreign.encrypt(FakeVault.TOKEN)), protector, ring,
-                null, null));
+                HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).build(), null));
 
         var e = assertThrows(IllegalStateException.class, () -> cache.decrypt("item", new byte[16]));
 
@@ -836,7 +836,7 @@ class HashiCorpVaultSecretCacheImplTest {
     @Test
     void aCachedSecret_StillDecryptsAfterTheRingRotates() {
         var ring = ring();
-        var cache = newCache(vault.address(), ring, null);
+        var cache = newCache(vault.address(), ring, HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).build());
         vault.set("before", "v1 value");
         vault.set("after", "v2 value");
 
@@ -913,7 +913,7 @@ class HashiCorpVaultSecretCacheImplTest {
 
     @Test
     void theDefaults_MakeNoCallUntilASecretIsRequested() {
-        var cache = newCache(URI.create("http://127.0.0.1:8200"), ring(), null);
+        var cache = newCache(URI.create("https://127.0.0.1:8200"), ring(), null);
 
         assertEquals(0, cache.decrypt("not:a:path", new byte[16]));
     }
@@ -931,7 +931,9 @@ class HashiCorpVaultSecretCacheImplTest {
         assertEquals(Duration.ofMillis(200), defaults.retryDelay());
         assertNull(defaults.httpClient());
         assertFalse(defaults.allowRedirects());
+        assertFalse(defaults.allowLoopbackHttp());
         assertNull(defaults.tls());
+        assertTrue(defaults.toBuilder().allowLoopbackHttp(true).build().toBuilder().build().allowLoopbackHttp());
 
         var changed = defaults.toBuilder().namespace("team-a").build();
         assertEquals("team-a", changed.namespace());
@@ -939,13 +941,33 @@ class HashiCorpVaultSecretCacheImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"http://localhost:8200", "http://127.0.0.1:8200", "http://127.1.2.3", "http://[::1]:8200",
-            "https://vault.example.com:8200", "HTTPS://vault.example.com/prefix/"})
-    void theConstructor_AcceptsHttps_AndHttpOnlyOnLoopback(String address) {
+    @ValueSource(strings = {"https://vault.example.com:8200", "HTTPS://vault.example.com/prefix/", "https://127.0.0.1:8200"})
+    void theConstructor_AcceptsHttps(String address) {
         var uri = URI.create(address);
         var ring = ring();
 
         assertDoesNotThrow(() -> newCache(uri, ring, null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:8200", "http://127.1.2.3", "http://[::1]:8200"})
+    void theConstructor_AcceptsHttpOnALoopbackIpAddress_OnlyWhenAllowed(String address) {
+        var uri = URI.create(address);
+        var ring = ring();
+
+        assertDoesNotThrow(() -> newCache(uri, ring, HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).build()));
+        var e = assertThrows(IllegalArgumentException.class, () -> newCache(uri, ring, null));
+        assertTrue(e.getMessage().contains("allowLoopbackHttp"), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://localhost:8200", "http://vault.example.com:8200", "http://10.0.0.1:8200"})
+    void theConstructor_AllowsHttpToNoName_AndNoOtherAddress(String address) {
+        var uri = URI.create(address);
+        var ring = ring();
+
+        assertThrows(IllegalArgumentException.class,
+                () -> newCache(uri, ring, HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).build()));
     }
 
     @ParameterizedTest

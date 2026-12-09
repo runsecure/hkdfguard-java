@@ -22,6 +22,7 @@ public final class VaultClientOptions {
 
     private final URI address;
     private final boolean allowUnencryptedHttp;
+    private final boolean allowLoopbackHttp;
     private final HttpClient httpClient;
     private final Duration requestTimeout;
     private final VaultTlsOptions tls;
@@ -36,6 +37,7 @@ public final class VaultClientOptions {
     private VaultClientOptions(Builder builder) {
         address = builder.address;
         allowUnencryptedHttp = builder.allowUnencryptedHttp;
+        allowLoopbackHttp = builder.allowLoopbackHttp;
         httpClient = builder.httpClient;
         requestTimeout = builder.requestTimeout;
         tls = builder.tls;
@@ -58,6 +60,7 @@ public final class VaultClientOptions {
         return new Builder()
                 .address(address)
                 .allowUnencryptedHttp(allowUnencryptedHttp)
+                .allowLoopbackHttp(allowLoopbackHttp)
                 .httpClient(httpClient)
                 .requestTimeout(requestTimeout)
                 .tls(tls)
@@ -71,9 +74,9 @@ public final class VaultClientOptions {
     }
 
     /**
-     * Vault's address, scheme://host:port - VAULT_ADDR. https; http only on a loopback address (a
-     * local agent or dev server) unless {@link #allowUnencryptedHttp()} is set, since every request
-     * carries a token. A path, if any, is kept as a prefix (Vault behind a reverse proxy). Unix domain
+     * Vault's address, scheme://host:port - VAULT_ADDR. https; http only on a loopback IP address (a
+     * local agent or dev server) with {@link #allowLoopbackHttp()}, or anywhere with
+     * {@link #allowUnencryptedHttp()}, since every request carries a token. A path, if any, is kept as a prefix (Vault behind a reverse proxy). Unix domain
      * sockets (unix://), which vault-client-go also reaches, aren't: java.net.http can't connect to
      * one. Default {@link #DEFAULT_ADDRESS}.
      */
@@ -81,9 +84,21 @@ public final class VaultClientOptions {
         return address;
     }
 
-    /** Allows an http address that isn't loopback, and redirects to one. Off: the token would cross the network in the clear. */
+    /** Allows an http address anywhere, and redirects to one. Off: the token would cross the network in the clear. */
     public boolean allowUnencryptedHttp() {
         return allowUnencryptedHttp;
+    }
+
+    /**
+     * Allows an http address on a loopback IP address - 127.0.0.1 or [::1], say: a local Vault Agent
+     * or dev server - and redirects to one. Off, so the address must be https: over http the token is
+     * readable by whatever else can listen on, or capture, the machine's loopback interface, and
+     * nothing shows that the listening process is Vault. A name is never loopback, "localhost"
+     * included: what it resolves to is decided by the hosts file and resolver when the connection is
+     * made. Set only in code, never from the environment.
+     */
+    public boolean allowLoopbackHttp() {
+        return allowLoopbackHttp;
     }
 
     /**
@@ -302,6 +317,7 @@ public final class VaultClientOptions {
     public static final class Builder {
         private URI address = DEFAULT_ADDRESS;
         private boolean allowUnencryptedHttp;
+        private boolean allowLoopbackHttp;
         private HttpClient httpClient;
         private Duration requestTimeout = Duration.ofSeconds(60);
         private VaultTlsOptions tls = VaultTlsOptions.builder().build();
@@ -325,6 +341,12 @@ public final class VaultClientOptions {
         /** See {@link VaultClientOptions#allowUnencryptedHttp()}. */
         public Builder allowUnencryptedHttp(boolean allowUnencryptedHttp) {
             this.allowUnencryptedHttp = allowUnencryptedHttp;
+            return this;
+        }
+
+        /** See {@link VaultClientOptions#allowLoopbackHttp()}. */
+        public Builder allowLoopbackHttp(boolean allowLoopbackHttp) {
+            this.allowLoopbackHttp = allowLoopbackHttp;
             return this;
         }
 

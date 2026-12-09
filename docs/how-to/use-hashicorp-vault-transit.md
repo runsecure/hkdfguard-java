@@ -43,7 +43,7 @@ vault write -f transit/keys/myapp-kek type=aes256-gcm96
 
 | Setting | Choose | Why |
 |---|---|---|
-| `type` | `aes256-gcm96` (the default), `aes128-gcm96` or `chacha20-poly1305` | The wrapper needs an AEAD key for its context (associated data) |
+| `type` | `aes256-gcm96` (the default), `aes128-gcm96`, `chacha20-poly1305` or `xchacha20-poly1305` | The wrapper needs an AEAD key for its context (associated data), and refuses any other: a wrapped DEK must be 28 or 40 bytes longer than its key, which rules out an RSA key (anyone with its public half could wrap a DEK of their choosing) and a managed key |
 | `derived` | `false` (the default) | A derived key needs a `context` on every request, which the wrapper doesn't send. Worse, a key that *isn't* derived silently ignores one, so the wrapper binds its context as `associated_data` instead |
 | `exportable` | `false` (the default) | Nothing here needs the key material out of Vault |
 | `deletion_allowed` | `false` (the default) | Deleting the key makes every DEK wrapped under it unreadable, for good |
@@ -152,8 +152,10 @@ var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(
         "com.example.myapp");
 ```
 
-- **The address must be https**, except on a loopback address (a local Vault Agent or dev server):
-  every request carries a token, and wrap and unwrap carry plaintext DEKs. A path is kept as a
+- **The address must be https**: every request carries a token, and wrap and unwrap carry plaintext
+  DEKs. For a local Vault Agent or dev server, set `allowLoopbackHttp(true)` in the options to
+  accept plain http to a loopback IP address (`127.0.0.1` or `[::1]`). A name such as `localhost`
+  is never accepted, since the hosts file and resolver decide where it leads. A path is kept as a
   prefix, for Vault behind a reverse proxy. The wrapper's own `HttpClient` follows no redirects,
   which would carry the token elsewhere; a client you supply in the options that does is refused
   unless you set `allowRedirects`.
@@ -164,8 +166,12 @@ var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(
   `encrypt`, because `datakey/wrapped` ignores `associated_data`. Without one, Vault generates it
   and returns it wrapped only, so the plaintext DEK never leaves Vault on that call. Choose a context
   for the binding, or none for generation in Vault.
-- **Old Vaults are refused, not trusted.** If Vault answers that it ignored a parameter, as one
-  too old for `associated_data` does, the call fails rather than return a DEK bound to no context.
+- **Old Vaults are refused, not trusted.** If Vault answers that it ignored a parameter, the call
+  fails rather than return a DEK bound to no context. A Vault before 1.9 ignores `associated_data`
+  without saying so, so the binding is also tested: before a wrapper with a context reveals its
+  first DEK, it asks Vault to decrypt that DEK under a context one bit away from yours, and Vault
+  must refuse. If Vault decrypts it, every unwrap fails. This costs one extra decrypt request per
+  wrapper, which Vault's audit log records as a refused (400) decrypt; it needs no extra policy.
 - **Each call runs on a virtual thread of its own** and returns a `CompletableFuture` at once.
   Cancelling the future abandons the request.
 - **Close the wrapper** to release its connections, but only once nothing uses it, including a
@@ -320,6 +326,9 @@ future as it is; argument errors throw from the call.
 | `400 Bad Request` ... `missing 'context' for key derivation` | The key is derived | Create a key with `derived=false` and rewrap |
 | `400 Bad Request` ... `disallowed by policy (too old)` | The file's key version is below `min_decryption_version` | Lower it, or rewrap the file under the current version |
 | `ignored a parameter` | This Vault doesn't support `associated_data` | Upgrade Vault (the integration tests run against 1.19) |
+| `under a context other than the one configured` | Vault decrypted a DEK under the wrong context: it is older than 1.9, or the key takes no associated data | Upgrade Vault and use an AEAD key, then wrap the DEK again |
+| `not an RSA or managed key` | The wrapped DEK isn't the length an AEAD key gives | Use an `aes256-gcm96`, `aes128-gcm96`, `chacha20-poly1305` or `xchacha20-poly1305` key and wrap the DEK again |
+| `must be https` for `http://127.0.0.1` or `http://localhost` | Plain http needs `allowLoopbackHttp`, and an IP address | Set `allowLoopbackHttp(true)` and use `127.0.0.1` |
 | `503 Service Unavailable` | Vault is sealed, or electing a leader, beyond the retries | Unseal Vault; check its HA status |
 | `no answer within` | No answer within the timeout, on every attempt | Check the address and network path |
 | `IllegalStateException` ... `token source` | The token source supplied no token, or one with spaces or non-ASCII characters | Check what the source reads |

@@ -85,7 +85,7 @@ final class VaultTransitTestEnvironment {
      */
     static HashiCorpVaultTransitKeyWrapperOptions options(HttpClient client) {
         var mount = read(MOUNT_VARIABLE, settings());
-        return HashiCorpVaultTransitKeyWrapperOptions.builder()
+        return HashiCorpVaultTransitKeyWrapperOptions.builder().allowLoopbackHttp(true)
                 .mountPath(mount != null ? mount : "transit")
                 .httpClient(client)
                 .build();

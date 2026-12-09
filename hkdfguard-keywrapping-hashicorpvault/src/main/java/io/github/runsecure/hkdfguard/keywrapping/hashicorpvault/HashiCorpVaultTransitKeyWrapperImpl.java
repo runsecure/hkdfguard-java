@@ -45,14 +45,23 @@ import java.util.concurrent.TimeoutException;
  * rather than being revealed. Vault's key rotation (transit/keys/{name}/rotate) keeps the name and
  * is transparent here: new DEKs are wrapped under the latest version, and older ones still reveal
  * while their version is at or above the key's min_decryption_version. The key must be an AEAD key
- * that isn't derived - aes256-gcm96 (Vault's default), aes128-gcm96 or chacha20-poly1305.
+ * that isn't derived - aes256-gcm96 (Vault's default), aes128-gcm96, chacha20-poly1305 or
+ * xchacha20-poly1305. That is checked on every call, by the one thing a ciphertext shows of its key's
+ * type: an AEAD key's is the DEK and {@link #AEAD_OVERHEAD} or {@link #XCHACHA_OVERHEAD} bytes more,
+ * which no RSA key's is. An RSA key is refused because anyone holding its public half can wrap a DEK
+ * of their own choosing under it, with no access to Vault at all; so is a managed key, whose
+ * ciphertext says nothing of what made it.
  * <p>
  * The context, if any, is bound into every wrapped DEK as Vault's associated_data (AAD): decrypt
  * fails unless it is presented again exactly. datakey/wrapped ignores associated_data, so with a
  * context {@link #generateAndWrapAsync} generates the DEK here and wraps it with encrypt instead -
  * the plaintext DEK then does cross the network to Vault, as on {@link #wrapAsync}. A response whose
- * warnings say Vault ignored a parameter (a Vault too old for associated_data) is refused, so a
- * context is never silently dropped. Vault's audit log HMACs request fields by default, but the
+ * warnings say Vault ignored a parameter is refused, but a Vault too old for associated_data (before
+ * 1.9) says nothing, so the binding is also tested: before the first DEK is revealed, Vault is asked
+ * to decrypt it under a context that differs from the configured one by one bit, and must refuse.
+ * Only then - and once the real request has succeeded - is the context trusted, for the wrapper's
+ * life; a Vault that decrypts under the wrong context fails every unwrap. That costs one extra
+ * decrypt request per wrapper, which Vault's audit log shows as a refused (400) decrypt. Vault's audit log HMACs request fields by default, but the
  * context isn't a secret and must not hold one.
  * <p>
  * Key files are read only from where an untrusted account can't have written or replaced them (see
@@ -72,7 +81,8 @@ import java.util.concurrent.TimeoutException;
  * is below java.net.http's API: its header buffers, its response stream's buffers, HTTP/2 framing,
  * TLS encryption and decryption, and the socket's reads and writes.
  * <p>
- * Requests go to /v1/ under Vault's address, which must be https except on loopback; the wrapper's
+ * Requests go to /v1/ under Vault's address, which must be https - or, with the options'
+ * allowLoopbackHttp, http on a loopback IP address; the wrapper's
  * own HttpClient follows no redirects, which would carry the token elsewhere. A request that fails
  * transiently - no answer, a connection lost mid-response, a timed-out attempt, 429 or a 5xx other
  * than 501 - is retried (see {@link HashiCorpVaultTransitKeyWrapperOptions#retryCount()}). Each call
@@ -117,6 +127,15 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
 
     private static final byte[] CIPHERTEXT_START = ascii("vault:v");
 
+    /**
+     * How much longer than the DEK a ciphertext is, base64 decoded, under an aes128-gcm96,
+     * aes256-gcm96 or chacha20-poly1305 key: a 12-byte nonce and a 16-byte tag.
+     */
+    public static final int AEAD_OVERHEAD = 28;
+
+    /** As {@link #AEAD_OVERHEAD}, under an xchacha20-poly1305 key: a 24-byte nonce and a 16-byte tag. */
+    public static final int XCHACHA_OVERHEAD = 40;
+
     private final HttpClient http;
     private final boolean ownsHttp;
     private final VaultTokenSource tokenSource;
@@ -128,6 +147,12 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
     // Closes every encrypt and decrypt body: the closing quote of its value, the context if any, and
     // the closing brace.
     private final byte[] bodySuffix;
+    // As bodySuffix, but with a context one bit away from the configured one: what Vault must refuse
+    // to decrypt under. Null without a context.
+    private final byte[] probeSuffix;
+    // Whether Vault has been seen to refuse the wrong context for a DEK it then revealed under the
+    // right one.
+    private volatile boolean contextConfirmed;
     private final String namespace;
     private final Duration timeout;
     private final long timeoutNanos;
@@ -168,7 +193,8 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
 
     /**
      * @param address      Vault's address, e.g. https://vault.example.com:8200 - the same value as
-     *                     VAULT_ADDR. Must be https, except on a loopback address (a local Vault
+     *                     VAULT_ADDR. Must be https, or - with the options'
+     *                     allowLoopbackHttp - http on a loopback IP address (a local Vault
      *                     Agent or dev server). A path, if any, is kept as a prefix (Vault behind a
      *                     reverse proxy).
      * @param keyName      the transit key that wraps every DEK, e.g. "myapp-kek"
@@ -181,7 +207,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
      * @param options      the transit engine called and how to reach it; null for the engine at
      *                     "transit"
      * @throws NullPointerException     address, keyName or tokenSource is null
-     * @throws IllegalArgumentException address isn't https (or http on loopback), or holds
+     * @throws IllegalArgumentException address isn't https (or allowed http on loopback), or holds
      *                                  credentials, a query or a fragment; keyName isn't a key name;
      *                                  the context holds an unpaired surrogate or is over
      *                                  {@link #MAX_CONTEXT_LENGTH} bytes; the mount path or
@@ -196,7 +222,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         this.tokenSource = Objects.requireNonNull(tokenSource, "tokenSource");
         if (options == null)
             options = HashiCorpVaultTransitKeyWrapperOptions.builder().build();
-        var apiBase = VaultHttp.apiBase(address, "a token and DEKs");
+        var apiBase = VaultHttp.apiBase(address, "a token and DEKs", options.allowLoopbackHttp());
 
         if (keyName.length() > MAX_KEY_NAME_LENGTH || !VaultHttp.isValidSegment(keyName, 0, keyName.length()))
             throw new IllegalArgumentException("The key name '" + keyName + "' isn't one: 1-" + MAX_KEY_NAME_LENGTH
@@ -217,15 +243,13 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         // Vault treats an empty associated_data as none, so an empty context is none too.
         this.hasContext = contextBytes.length > 0;
         if (hasContext) {
-            var prefix = ascii("\",\"associated_data\":\"");
-            var suffix = new byte[prefix.length + base64Length(contextBytes.length) + 2];
-            System.arraycopy(prefix, 0, suffix, 0, prefix.length);
-            var length = encodeBase64(contextBytes, contextBytes.length, suffix, prefix.length);
-            suffix[length] = '"';
-            suffix[length + 1] = '}';
-            this.bodySuffix = suffix;
+            this.bodySuffix = contextSuffix(contextBytes);
+            var other = contextBytes.clone();
+            other[0] ^= 1;
+            this.probeSuffix = contextSuffix(other);
         } else {
             this.bodySuffix = ascii("\"}");
+            this.probeSuffix = null;
         }
         this.namespace = options.namespace();
         this.timeout = options.timeout();
@@ -237,6 +261,17 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
         this.ownsHttp = supplied == null;
         this.http = VaultHttp.httpClient(supplied, options.tls());
+    }
+
+    // What closes an encrypt or decrypt body that binds context: ","associated_data":"{base64}"}.
+    private static byte[] contextSuffix(byte[] context) {
+        var prefix = ascii("\",\"associated_data\":\"");
+        var suffix = new byte[prefix.length + base64Length(context.length) + 2];
+        System.arraycopy(prefix, 0, suffix, 0, prefix.length);
+        var length = encodeBase64(context, context.length, suffix, prefix.length);
+        suffix[length] = '"';
+        suffix[length + 1] = '}';
+        return suffix;
     }
 
     /**
@@ -273,10 +308,11 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
 
         // Encoded before this returns, so the caller may zero plaintext at once; the body is zeroed
         // once every attempt is done.
-        var body = writeBody(PLAINTEXT_PREFIX, plaintext, true);
+        var body = writeBody(PLAINTEXT_PREFIX, plaintext, true, bodySuffix);
+        var keyLength = plaintext.length;
         return run(() -> {
             try {
-                return readAnswer(post("wrap", encryptUri, body), "wrap", result, false);
+                return readAnswer(post("wrap", encryptUri, body), "wrap", result, keyLength);
             } finally {
                 ArrayUtility.zeroMemory(body);
             }
@@ -311,8 +347,27 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
             return CompletableFuture.failedFuture(new CryptographicException(
                     "A wrapped DEK is a Vault transit ciphertext, vault:v{version}:{base64}; this isn't one."));
 
-        var body = writeBody(CIPHERTEXT_PREFIX, wrapped, false);
-        return run(() -> readAnswer(post("unwrap", decryptUri, body), "unwrap", result, true), result);
+        var payloadLength = payloadLength(wrapped, wrapped.length);
+        if (payloadLength < AEAD_OVERHEAD)
+            return CompletableFuture.failedFuture(new CryptographicException(
+                    "A wrapped DEK is a Vault transit ciphertext from an AEAD key, which holds padded base64 of at least "
+                    + AEAD_OVERHEAD + " bytes; this doesn't."));
+
+        // Both bodies are written before this returns, so the caller may reuse wrapped at once.
+        var body = writeBody(CIPHERTEXT_PREFIX, wrapped, false, bodySuffix);
+        var probe = hasContext && !contextConfirmed ? writeBody(CIPHERTEXT_PREFIX, wrapped, false, probeSuffix) : null;
+        return run(() -> {
+            if (probe != null)
+                requireWrongContextRefused(probe);
+
+            var length = readAnswer(post("unwrap", decryptUri, body), "unwrap", result, -1);
+            // Failing here zeroes result, as any failure of this work does.
+            checkOverhead("unwrap", payloadLength, length);
+            // Refused under the wrong context and revealed under the right one: Vault binds it.
+            if (probe != null)
+                contextConfirmed = true;
+            return length;
+        }, result);
     }
 
     /**
@@ -333,7 +388,8 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         if (hasContext)
             return LocalKeyGeneration.generateAndWrap(this, GENERATED_KEY_LENGTH, result);
 
-        return run(() -> readAnswer(post("generate-and-wrap", dataKeyUri, DATA_KEY_BODY), "generate-and-wrap", result, false), null);
+        return run(() -> readAnswer(post("generate-and-wrap", dataKeyUri, DATA_KEY_BODY), "generate-and-wrap", result, GENERATED_KEY_LENGTH),
+                null);
     }
 
     /**
@@ -384,6 +440,58 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         return true;
     }
 
+    // How many bytes the base64 after "vault:v{version}:" decodes to; -1 if it isn't padded base64 as
+    // Vault writes it. value[0, length) is a ciphertext by isVaultCiphertext.
+    static int payloadLength(byte[] value, int length) {
+        var start = CIPHERTEXT_START.length;
+        while (value[start] != ':')
+            start++;
+        start++;
+
+        var count = length - start;
+        if (count == 0 || count % 4 != 0)
+            return -1;
+        var padding = 0;
+        while (padding < 2 && value[length - 1 - padding] == '=')
+            padding++;
+        for (var i = start; i < length - padding; i++) {
+            if (value[i] == '=')
+                return -1;
+        }
+        return count / 4 * 3 - padding;
+    }
+
+    // Refuses a ciphertext that isn't as much longer than its DEK as an AEAD key's is: what an RSA or
+    // managed key returns, or anything else that isn't the key this class requires.
+    private void checkOverhead(String operation, int payloadLength, int keyLength) {
+        var overhead = payloadLength - keyLength;
+        if (overhead != AEAD_OVERHEAD && overhead != XCHACHA_OVERHEAD)
+            throw new CryptographicException("Vault transit " + operation + " for key '" + keyName + "' gave a wrapped DEK of "
+                    + (payloadLength < 0 ? "no readable length" : payloadLength + " bytes") + " for a key of " + keyLength
+                    + ", where an AEAD key gives " + AEAD_OVERHEAD + " or " + XCHACHA_OVERHEAD + " more: the transit key must be "
+                    + "aes128-gcm96, aes256-gcm96, chacha20-poly1305 or xchacha20-poly1305, not an RSA or managed key.");
+    }
+
+    // Asks Vault to decrypt under a context that isn't the configured one, which a Vault binding the
+    // context refuses with 400. A Vault that answers with the DEK ignores associated_data - one older
+    // than 1.9, or a key that takes none - so nothing it reveals is bound to the context.
+    private void requireWrongContextRefused(byte[] probe) {
+        Answer answer;
+        try {
+            answer = post("unwrap", decryptUri, probe);
+        } catch (CryptographicException e) {
+            if (e.getCause() instanceof VaultRequestException refused && refused.statusCode() == 400)
+                return;
+            throw e;
+        }
+
+        // Holds the DEK: revealed, but under a context that was never checked.
+        ArrayUtility.zeroMemory(answer.bytes());
+        throw new CryptographicException("Vault transit decrypted a wrapped DEK for key '" + keyName + "' under a context other than "
+                + "the one configured, so it binds no DEK to its context: a context needs Vault 1.9 or later, and an "
+                + "aes128-gcm96, aes256-gcm96, chacha20-poly1305 or xchacha20-poly1305 key.");
+    }
+
     // Runs work on a virtual thread of its own, which cancelling the returned future interrupts.
     // zeroOnFailure, if any, is zeroed when the work fails - or succeeds only after the future was
     // cancelled, when the caller is no longer waiting for what it wrote there.
@@ -394,7 +502,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
 
     // prefix, then value (base64-encoded if encode), then the suffix: a whole encrypt or decrypt
     // body, exactly as long as it needs to be.
-    private byte[] writeBody(byte[] prefix, byte[] value, boolean encode) {
+    private static byte[] writeBody(byte[] prefix, byte[] value, boolean encode, byte[] bodySuffix) {
         var body = new byte[prefix.length + (encode ? base64Length(value.length) : value.length) + bodySuffix.length];
         System.arraycopy(prefix, 0, body, 0, prefix.length);
         int length;
@@ -496,14 +604,16 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         }
     }
 
-    // Takes data.plaintext (decoded) or data.ciphertext out of a successful answer into result, then
-    // zeroes the answer and the copy of the value read out of it.
-    private int readAnswer(Answer answer, String operation, byte[] result, boolean plaintext) {
+    // Takes data.plaintext (decoded) out of a successful answer into result - or, with wrappedKeyLength
+    // 0 or more, data.ciphertext, which must be an AEAD key's for a key that long - then zeroes the
+    // answer and the copy of the value read out of it.
+    private int readAnswer(Answer answer, String operation, byte[] result, int wrappedKeyLength) {
+        var plaintext = wrappedKeyLength < 0;
         // Never longer than the answer it is read out of.
         var value = new byte[answer.length()];
         try {
             var length = readData(answer.bytes(), answer.length(), plaintext ? "plaintext" : "ciphertext", operation, value);
-            return plaintext ? decodePlaintext(value, length, result) : copyCiphertext(value, length, result, operation);
+            return plaintext ? decodePlaintext(value, length, result) : copyCiphertext(value, length, result, operation, wrappedKeyLength);
         } finally {
             ArrayUtility.zeroMemory(value);
             ArrayUtility.zeroMemory(answer.bytes());
@@ -584,7 +694,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         return new CryptographicException("Vault transit " + operation + " for key '" + keyName + "' returned a response that isn't Vault's.");
     }
 
-    private int copyCiphertext(byte[] ciphertext, int length, byte[] result, String operation) {
+    private int copyCiphertext(byte[] ciphertext, int length, byte[] result, String operation, int keyLength) {
         if (!isVaultCiphertext(ciphertext, length))
             throw new CryptographicException("Vault transit " + operation + " for key '" + keyName + "' returned something that isn't a ciphertext.");
 
@@ -592,6 +702,8 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         if (length > WrappedKeyLimits.MAX_BYTES)
             throw new CryptographicException("Vault transit " + operation + " for key '" + keyName + "' returned " + length
                     + " bytes; a wrapped DEK is at most " + WrappedKeyLimits.MAX_BYTES + ".");
+        // Nor one from the wrong kind of key, which wouldn't unwrap.
+        checkOverhead(operation, payloadLength(ciphertext, length), keyLength);
         if (length > result.length)
             throw new IllegalArgumentException("The wrapped DEK is " + length + " bytes; result holds " + result.length + ".");
 

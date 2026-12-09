@@ -42,8 +42,11 @@ import org.slf4j.LoggerFactory;
  * becomes a String. Request and response bodies are held in arrays that are zeroed after use; what a
  * generated model holds, though, is ordinary Strings.
  * <p>
- * Defaults are stricter than vault-client-go's: Vault's address must be https except on loopback,
- * and redirects - which would carry the token wherever they point - fail with
+ * Defaults are stricter than vault-client-go's: Vault's address must be https (http is an option, on
+ * a loopback IP address with {@link VaultClientOptions#allowLoopbackHttp()} or anywhere with
+ * {@link VaultClientOptions#allowUnencryptedHttp()}), a typed method's path parameter or mount path
+ * can't hold a "." or ".." segment, a response is read into at most {@link JsonValue#MAX_VALUES} JSON
+ * values, and redirects - which would carry the token wherever they point - fail with
  * {@link VaultRedirectException} unless {@link VaultClientOptions#followRedirects()} is set.
  * Failures are retried as vault-client-go retries them ({@link VaultRetryOptions}).
  * <p>
@@ -119,8 +122,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * @param logger         where retries and followed redirects are logged (paths only, never a
      *                       query); null for the class's own SLF4J logger
      * @throws NullPointerException     tokenProtector is null
-     * @throws IllegalArgumentException the address isn't https (or http on loopback, or with
-     *                                  allowUnencryptedHttp), or holds credentials, a query or a
+     * @throws IllegalArgumentException the address isn't https (or http allowed by allowLoopbackHttp
+     *                                  or allowUnencryptedHttp), or holds credentials, a query or a
      *                                  fragment; a redirect origin isn't an https (or permitted http)
      *                                  origin; the namespace can't be sent; the request timeout or a
      *                                  retry wait is negative; the HttpClient follows redirects, or is
@@ -520,8 +523,31 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         return start == end ? defaultMountPath : mountPath.substring(start, end);
     }
 
-    /** value as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded as UTF-8, '/' included. */
+    /**
+     * value as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded
+     * as UTF-8, '/' included. Refused if value, read as a '/'-separated path (as a mount path is), has
+     * a "." or ".." segment: '.' isn't encoded, and a server or proxy that resolves dot segments -
+     * some do so even after decoding %2F - would send the request to another path than the one named.
+     *
+     * @throws IllegalArgumentException value has a "." or ".." segment
+     */
     static String escapePathSegment(String value) {
+        var start = 0;
+        while (true) {
+            var end = value.indexOf('/', start);
+            var length = (end < 0 ? value.length() : end) - start;
+            if ((length == 1 || length == 2) && value.charAt(start) == '.' && value.charAt(start + length - 1) == '.')
+                throw new IllegalArgumentException("The path parameter " + VaultResponseException.quote(value, 256)
+                        + " has a \".\" or \"..\" segment, which could lead the request to another path.");
+            if (end < 0)
+                break;
+            start = end + 1;
+        }
+        return escape(value);
+    }
+
+    // value with everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded as UTF-8.
+    private static String escape(String value) {
         var bytes = value.getBytes(StandardCharsets.UTF_8);
         var escaped = new StringBuilder(bytes.length);
         for (var b : bytes) {
@@ -784,7 +810,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var scheme = location.getScheme() == null ? "" : location.getScheme().toLowerCase(Locale.ROOT);
         if (from.getScheme().equalsIgnoreCase("https") && !scheme.equals("https"))
             throw new VaultRedirectException(status, "the redirect would cause a protocol downgrade", location, request.method(), from);
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(location.getHost()) || options.allowUnencryptedHttp())))
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(location.getHost(), options)))
             throw new VaultRedirectException(status, "the redirect would send the token over unencrypted http", location, request.method(), from);
         var target = location;
         if (!sameOrigin(from, location) && options.redirectOrigins().stream().noneMatch(origin -> sameOrigin(origin, target)))
@@ -813,9 +839,14 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var scheme = origin.getScheme() == null ? "" : origin.getScheme().toLowerCase(Locale.ROOT);
         if (!origin.isAbsolute() || origin.isOpaque() || origin.getHost() == null || origin.getRawUserInfo() != null)
             throw new IllegalArgumentException("The redirect origin '" + origin + "' isn't scheme://host[:port], e.g. https://vault-2.example.com:8200.");
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(origin.getHost()) || options.allowUnencryptedHttp())))
-            throw new IllegalArgumentException("The redirect origin '" + origin + "' must be https; http is allowed only on a loopback address, or with"
-                    + " allowUnencryptedHttp, since a redirect carries the token.");
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(origin.getHost(), options)))
+            throw new IllegalArgumentException("The redirect origin '" + origin + "' must be https; http is allowed only with allowLoopbackHttp on"
+                    + " a loopback IP address, or with allowUnencryptedHttp, since a redirect carries the token.");
+    }
+
+    // Whether the options allow plain http to host: anywhere, or on a loopback IP literal.
+    private static boolean httpAllowed(String host, VaultClientOptions options) {
+        return options.allowUnencryptedHttp() || (options.allowLoopbackHttp() && VaultHttp.isLoopback(host));
     }
 
     // One request, sent until it succeeds, fails in a way not worth retrying, or runs out of retries.
@@ -941,7 +972,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         for (var parameter : sorted) {
             if (result.length() > 1)
                 result.append('&');
-            result.append(escapePathSegment(parameter.getKey())).append('=').append(escapePathSegment(parameter.getValue()));
+            result.append(escape(parameter.getKey())).append('=').append(escape(parameter.getValue()));
         }
         return result.toString();
     }
@@ -954,12 +985,13 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var scheme = address.getScheme() == null ? "" : address.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("unix"))
             throw new IllegalArgumentException("Vault's address '" + address + "' is a unix socket, which java.net.http can't connect to: "
-                    + "reach Vault (or its agent) over https, or http on loopback.");
+                    + "reach Vault (or its agent) over https, or http on loopback with allowLoopbackHttp.");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
             throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(address.getHost()) || options.allowUnencryptedHttp())))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only on a loopback address "
-                    + "(a local Vault Agent or dev server), or with allowUnencryptedHttp, since every request carries a token.");
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(address.getHost(), options)))
+            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only with allowLoopbackHttp "
+                    + "on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), or with allowUnencryptedHttp, "
+                    + "since every request carries a token.");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
             throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
 

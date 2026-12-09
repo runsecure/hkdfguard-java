@@ -18,7 +18,7 @@ record TestClient(VaultClient client, FakeVault vault, DataProtector protector) 
     static TestClient create(Consumer<VaultClientOptions.Builder> configure, boolean withToken, Logger logger) {
         var vault = new FakeVault();
         var protector = TestRings.protector();
-        var options = VaultClientOptions.builder()
+        var options = VaultClientOptions.builder().allowLoopbackHttp(true)
                 .address(vault.address())
                 // No waits between retries: tests that meet a 5xx stay quick.
                 .retry(VaultRetryOptions.builder().retryWaitMin(Duration.ZERO).retryWaitMax(Duration.ZERO).build());

@@ -82,18 +82,34 @@ public final class VaultHttp {
      * reverse proxy).
      *
      * @throws NullPointerException     address is null
-     * @throws IllegalArgumentException address isn't absolute, isn't https (or http on loopback), or
-     *                                  holds credentials, a query or a fragment
+     * @throws IllegalArgumentException address isn't absolute, isn't https, or holds credentials, a
+     *                                  query or a fragment
      */
     public static String apiBase(URI address, String carried) {
+        return apiBase(address, carried, false);
+    }
+
+    /**
+     * As {@link #apiBase(URI, String)}, but with allowLoopbackHttp also accepting http to a loopback
+     * IP address (127.0.0.0/8 or ::1, written as a literal): a local Vault Agent or dev server. A
+     * name, "localhost" included, is never accepted: what it resolves to is decided by the hosts file
+     * and resolver, when the connection is made, and nothing here could hold it to loopback.
+     *
+     * @throws NullPointerException     address is null
+     * @throws IllegalArgumentException address isn't absolute, isn't https (or http on a loopback IP
+     *                                  address, with allowLoopbackHttp), or holds credentials, a
+     *                                  query or a fragment
+     */
+    public static String apiBase(URI address, String carried, boolean allowLoopbackHttp) {
         Objects.requireNonNull(address, "address");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
             throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
 
         var scheme = address.getScheme().toLowerCase(Locale.ROOT);
-        if (!scheme.equals("https") && !(scheme.equals("http") && isLoopback(address.getHost())))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only on a loopback "
-                    + "address (a local Vault Agent or dev server), since every request carries " + carried + ".");
+        if (!scheme.equals("https") && !(scheme.equals("http") && allowLoopbackHttp && isLoopback(address.getHost())))
+            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only with "
+                    + "allowLoopbackHttp, on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), since "
+                    + "every request carries " + carried + ".");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
             throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
 
@@ -112,22 +128,38 @@ public final class VaultHttp {
     }
 
     /**
-     * Whether host is localhost, or an IP literal on the loopback network. Only literals are parsed,
-     * so no name is ever resolved.
+     * Whether host is an IP literal on the loopback network: 127.0.0.0/8, or ::1 in brackets as a URI
+     * writes it. Only literals are parsed, so no name is ever resolved - and none is loopback, not
+     * even "localhost": what a name resolves to is decided when the connection is made, by a hosts
+     * file and resolver this check has no say over.
      */
     static boolean isLoopback(String host) {
         if (host == null)
             return false;
-        if (host.equalsIgnoreCase("localhost"))
-            return true;
-        if (!host.startsWith("[") && !IPV4_LITERAL.matcher(host).matches())
+        if (host.startsWith("[")) {
+            // A zone ("%lo0") names an interface, which a loopback address has no use for.
+            if (!host.endsWith("]") || host.indexOf('%') >= 0)
+                return false;
+        } else if (!isIpv4Literal(host)) {
             return false;
+        }
 
         try {
             return InetAddress.getByName(host).isLoopbackAddress();
         } catch (UnknownHostException e) {
             return false;
         }
+    }
+
+    // Whether host is four decimal numbers of 0-255, which is all InetAddress parses without
+    // resolving: "256.0.0.1" would be looked up as a name.
+    private static boolean isIpv4Literal(String host) {
+        if (!IPV4_LITERAL.matcher(host).matches())
+            return false;
+        for (var part : host.split("\\."))
+            if (Integer.parseInt(part) > 255)
+                return false;
+        return true;
     }
 
     /** Whether path is '/'-separated segments, each one {@link #isValidPathSegment}: a path that stays where it's put. */

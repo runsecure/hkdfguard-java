@@ -71,7 +71,8 @@ import java.util.concurrent.TimeoutException;
  * done. java.net.http takes a header's value only as a String, though, and a Java String can't be
  * zeroed: each request's token becomes one String, referenced only by that request, which stays in
  * memory until the garbage collector reuses it, as with the transit key wrapper. Requests go to /v1/
- * under Vault's address, which must be https except on loopback, and the writer's own HttpClient
+ * under Vault's address, which must be https - or, with the options' allowLoopbackHttp, http on a
+ * loopback IP address - and the writer's own HttpClient
  * follows no redirects. Each read runs on a virtual thread of its own, which cancelling the pull
  * interrupts. Close the writer to release its connections.
  */
@@ -96,7 +97,8 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
 
     /**
      * @param address     Vault's address, e.g. https://vault.example.com:8200 - the same value as
-     *                    VAULT_ADDR. Must be https, except on a loopback address. A path, if any, is
+     *                    VAULT_ADDR. Must be https, or - with the options' allowLoopbackHttp -
+     *                    http on a loopback IP address. A path, if any, is
      *                    kept as a prefix (Vault behind a reverse proxy).
      * @param tokenSource supplies the token every read is made with. Owned by the caller: the writer
      *                    never closes it.
@@ -114,7 +116,7 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      *                                  positive, a retry count or delay out of range, an HttpClient
      *                                  that follows redirects without allowRedirects, or TLS options
      *                                  given with an HttpClient or that can't be read; or address
-     *                                  isn't https (or http on loopback), or holds credentials, a
+     *                                  isn't https (or allowed http on loopback), or holds credentials, a
      *                                  query or a fragment
      */
     public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineDataProtector protector,
@@ -122,7 +124,7 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey());
         this.tokenSource = Objects.requireNonNull(tokenSource, "tokenSource");
         options = orDefaults(options);
-        var apiBase = VaultHttp.apiBase(address, "a token");
+        var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
         VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         var supplied = options.httpClient();
