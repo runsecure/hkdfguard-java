@@ -104,6 +104,19 @@ TEST_USER="${SUDO_USER-}"
 [[ -n ${TEST_USER} && ${TEST_USER} != root ]] || die "run this through sudo from the (non-root) account that runs the tests"
 TEST_GROUP="$(id -gn -- "${TEST_USER}")"
 
+# The derivation secret is created readable by the test account's primary group, so that the tests
+# can read it. That is only safe when the group is the account's own: in a shared one (users,
+# staff) every other member could read the secret too.
+group_is_private() {
+    local gid members others
+    gid="$(id -g -- "${TEST_USER}")"
+    # Accounts with this primary group, other than the test account.
+    others="$(getent passwd | awk -F: -v gid="${gid}" -v user="${TEST_USER}" '$4 == gid && $1 != user { print $1 }')"
+    # Accounts listed as members of the group, other than the test account.
+    members="$(getent group "${gid}" | cut -d: -f4 | tr ',' '\n' | grep -vx -e "${TEST_USER}" -e '' || true)"
+    [[ -z ${others} && -z ${members} ]]
+}
+
 # --- Preflight ---------------------------------------------------------------------------------
 
 [[ -x ${TOOL} ]] || die "${TOOL} is not installed; install the hkdfguard and libhkdfguard1 packages first"
@@ -133,6 +146,7 @@ if [[ -e ${SECRET} ]]; then
         || die "${SECRET} exists but is not root-owned with mode 0400/0440/0600/0640 (it is ${owner} ${mode}); fix it by hand - replacing it would change every TPM KEK"
     note "keeping the existing ${SECRET}"
 else
+    group_is_private || die "${TEST_USER}'s primary group ${TEST_GROUP} has other members, who could all read the derivation secret; run the tests from an account whose primary group is its own (the default on Debian and Ubuntu)"
     tmp="$(mktemp "${ETC_DIR}/.tpm.derivation-secret.XXXXXX")"
     head -c 32 /dev/urandom > "${tmp}"
     chown "root:${TEST_GROUP}" "${tmp}"

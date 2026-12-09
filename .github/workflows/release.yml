@@ -5,17 +5,22 @@
 # token secrets below exist. Until then nothing is sent to Central.
 #
 # Triggered by pushing a version tag (vX.Y.Z, optionally with a pre-release
-# suffix such as v1.2.3-rc.1). Four jobs:
+# suffix such as v1.2.3-rc.1). Five jobs:
 #
 #   version  turns the tag into a Maven version; fails on a malformed tag.
+#   on-main  fails unless the tagged commit is on main, so a release is only
+#            ever cut from code that was merged there.
 #   build    build.yml, the same reusable workflow ci.yml runs: build and test
 #            on Linux, Windows and macOS with the version stamped in, and
 #            upload the Linux jars. Holds no secrets at all.
 #   publish  in the "release" environment, the only job that sees the signing
-#            key or the Central token: rebuilds, refuses to continue unless
-#            its jars are byte-identical to the ones build tested (the build
-#            is reproducible - see project.build.outputTimestamp), then signs,
-#            publishes to Central if enabled, and attests provenance.
+#            key or the Central token. It builds and signs once, with nothing
+#            from the Maven cache the test jobs wrote, and refuses to continue
+#            unless the jars it signed are byte-identical to the ones build
+#            tested (the build is reproducible - see
+#            project.build.outputTimestamp). Only then, if enabled, does it
+#            upload those same signed files to Central - Maven is not run
+#            again, and never sees the Central token - and attest provenance.
 #   github   creates the GitHub Release from publish's files.
 #
 # Publishing to Maven Central is PERMANENT: a version can never be deleted or
@@ -88,10 +93,36 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+  # A tag can point at any commit, including one that was never reviewed or
+  # merged. Releases are cut from main only. (This workflow file is itself read
+  # from the tagged commit, so the "release" environment's required reviewer
+  # and tag rules remain the gate against a tag that rewrites it.)
+  on-main:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the whole history, to see whether main holds the commit
+          persist-credentials: false
+
+      - name: Check the tagged commit is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Tag '$TAG' points at $GITHUB_SHA, which is not on main. Merge it to main first, then tag the commit there."
+            exit 1
+          fi
+          echo "$GITHUB_SHA is on main."
+
   # Build and test on every platform; uploads build-output. The same workflow
   # ci.yml runs on every push.
   build:
-    needs: version
+    needs: [version, on-main]
     uses: ./.github/workflows/build.yml
     permissions:
       contents: read
@@ -101,7 +132,7 @@ jobs:
   publish:
     needs: [version, build]
     runs-on: ubuntu-24.04 # the same image build.yml's uploaded jars came from
-    timeout-minutes: 45   # waitUntil=published can take a while on Central's side
+    timeout-minutes: 60   # Central can take a while to validate and publish
     # The signing key and Central token are secrets of this environment only.
     environment: release
     permissions:
@@ -116,17 +147,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # Writes ~/.m2/settings.xml with a "central" server whose credentials
-      # are read from the two environment variables named here, at run time.
+      # No "cache: maven" here, unlike build.yml: that cache is written by jobs
+      # that run tests, and Maven trusts whatever jar it finds in its local
+      # repository. This job holds the signing key, so every plugin and
+      # dependency it runs is downloaded fresh from Maven Central.
       - name: Set up Java
         uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
-          server-id: central
-          server-username: CENTRAL_TOKEN_USERNAME
-          server-password: CENTRAL_TOKEN_PASSWORD
 
       - name: Stamp the release version
         run: ./mvnw -B -ntp versions:set -DnewVersion="$VERSION" -DprocessAllModules -DgenerateBackupFiles=false
@@ -137,42 +166,15 @@ jobs:
           name: build-output
           path: tested
 
-      # Tests already passed in build, on all three platforms, for this commit.
-      # Rebuild without them, and stop unless every jar matches what was
-      # tested byte for byte - so what ships is exactly what was tested.
-      - name: Rebuild, and check it matches what was tested
-        run: |
-          set -euo pipefail
-          ./mvnw -B -ntp -Pdist -DskipTests package
-          status=0
-          count=0
-          while IFS= read -r tested; do
-            built="${tested#tested/}"
-            count=$((count + 1))
-            if ! cmp -s "$tested" "$built"; then
-              echo "::error::$built differs from the jar build tested."
-              status=1
-            else
-              echo "identical: $built"
-            fi
-          done < <(find tested -name '*.jar' | sort)
-          if [[ "$count" -eq 0 ]]; then
-            echo "::error::No tested jars were downloaded."
-            exit 1
-          fi
-          exit "$status"
-
-      # Signs every artifact (BouncyCastle signer: the key comes straight from
-      # the environment, no gpg install). Signing runs in verify, so without
-      # the PUBLISH_TO_MAVEN_CENTRAL variable this stops there and the signed
-      # files go only to the GitHub Release. With it set to "true", deploy
-      # also publishes through the Central Portal, waiting until Central
-      # reports the version as published.
-      - name: Sign, and publish to Maven Central if enabled
+      # The one build of this job. Tests already passed in build, on all three
+      # platforms, for this commit, so they are skipped. The release profile
+      # signs every artifact in verify (BouncyCastle signer: the key comes
+      # straight from the environment, no gpg install) and, in deploy, gathers
+      # the signed files into target/central-publishing/central-bundle.zip
+      # without uploading it (skipUpload in the POM). The Central token is not
+      # in this step's environment.
+      - name: Build and sign
         env:
-          PUBLISH_TO_MAVEN_CENTRAL: ${{ vars.PUBLISH_TO_MAVEN_CENTRAL }}
-          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
-          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
           MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: |
@@ -181,23 +183,137 @@ jobs:
             echo "::error::MAVEN_GPG_PRIVATE_KEY (an armored private key) and MAVEN_GPG_PASSPHRASE must be set in the release environment."
             exit 1
           fi
-          if [[ "$PUBLISH_TO_MAVEN_CENTRAL" == "true" ]]; then
-            if [[ -z "$CENTRAL_TOKEN_USERNAME" || -z "$CENTRAL_TOKEN_PASSWORD" ]]; then
-              echo "::error::Publishing to Maven Central needs CENTRAL_TOKEN_USERNAME and CENTRAL_TOKEN_PASSWORD in the release environment."
+          ./mvnw -B -ntp -Pdist,release -DskipTests deploy
+
+      # Stop unless every jar this job built - the files that were just signed,
+      # and the copies of them in the bundle Central would receive - matches
+      # what build tested, byte for byte, and the bundle holds no other library
+      # jar. Nothing is built again after this point, so what ships is exactly
+      # what was tested.
+      - name: Check what was signed is what was tested
+        run: |
+          set -euo pipefail
+          bundle=target/central-publishing/central-bundle.zip
+          if [[ ! -f "$bundle" ]]; then
+            echo "::error::$bundle was not created."
+            exit 1
+          fi
+          mkdir bundle
+          unzip -q "$bundle" -d bundle
+
+          status=0
+          count=0
+          while IFS= read -r tested; do
+            built="${tested#tested/}"
+            name="$(basename "$tested")"
+            count=$((count + 1))
+            if ! cmp -s "$tested" "$built"; then
+              echo "::error::$built differs from the jar build tested."
+              status=1
+              continue
+            fi
+            copies="$(find bundle -type f -name "$name" | wc -l | tr -d ' ')"
+            if [[ "$copies" -ne 1 ]]; then
+              echo "::error::The bundle holds $copies files named $name; expected one."
+              status=1
+            elif ! cmp -s "$tested" "$(find bundle -type f -name "$name")"; then
+              echo "::error::The bundle's $name differs from the jar build tested."
+              status=1
+            else
+              echo "identical: $built, and its copy in the bundle"
+            fi
+          done < <(find tested -name '*.jar' | sort)
+          if [[ "$count" -eq 0 ]]; then
+            echo "::error::No tested jars were downloaded."
+            exit 1
+          fi
+
+          # Every library jar in the bundle must be one that was tested.
+          while IFS= read -r bundled; do
+            name="$(basename "$bundled")"
+            if [[ -z "$(find tested -type f -name "$name")" ]]; then
+              echo "::error::The bundle holds $name, which build did not test."
+              status=1
+            fi
+          done < <(find bundle -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | sort)
+          rm -rf bundle
+          exit "$status"
+
+      # Uploads the bundle checked above through the Central Portal's
+      # Publisher API (central.sonatype.org/publish/publish-portal-api), and
+      # waits until Central reports the version as published. AUTOMATIC:
+      # Central publishes it once it passes validation, with no further step -
+      # the "release" environment's reviewer is the human approval. Without
+      # the PUBLISH_TO_MAVEN_CENTRAL variable this step is skipped and the
+      # signed files go only to the GitHub Release.
+      - name: Publish to Maven Central
+        if: vars.PUBLISH_TO_MAVEN_CENTRAL == 'true'
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CENTRAL_TOKEN_USERNAME" || -z "$CENTRAL_TOKEN_PASSWORD" ]]; then
+            echo "::error::Publishing to Maven Central needs CENTRAL_TOKEN_USERNAME and CENTRAL_TOKEN_PASSWORD in the release environment."
+            exit 1
+          fi
+          api=https://central.sonatype.com/api/v1/publisher
+          # The header is passed to curl in a file, never on its command line.
+          umask 077
+          header="$(mktemp)"
+          trap 'rm -f "$header"' EXIT
+          printf 'Authorization: Bearer %s\n' "$(printf '%s:%s' "$CENTRAL_TOKEN_USERNAME" "$CENTRAL_TOKEN_PASSWORD" | base64 -w 0)" > "$header"
+
+          # VERSION is digits, dots, letters and hyphens (see the version job), so it needs no encoding.
+          id="$(curl --silent --show-error --fail-with-body --request POST --header "@$header" \
+            --form bundle=@target/central-publishing/central-bundle.zip \
+            "$api/upload?publishingType=AUTOMATIC&name=hkdfguard-java%20$VERSION")"
+          if [[ ! "$id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+            echo "::error::Central did not return a deployment ID for the upload."
+            exit 1
+          fi
+          echo "Uploaded as deployment $id; waiting for Central to publish it."
+
+          # A failed status request is retried: the deployment carries on at
+          # Central whatever happens here, so only its own state ends the wait.
+          deadline=$((SECONDS + 2400))
+          while true; do
+            state=unknown
+            if status="$(curl --silent --show-error --fail-with-body --request POST --header "@$header" "$api/status?id=$id")"; then
+              state="$(jq -r '.deploymentState // "unknown"' <<<"$status")"
+            fi
+            case "$state" in
+              PUBLISHED)
+                echo "Central published $VERSION."
+                break
+                ;;
+              FAILED)
+                echo "::error::Central rejected deployment $id."
+                jq '.errors' <<<"$status"
+                exit 1
+                ;;
+              PENDING | VALIDATING | VALIDATED | PUBLISHING | unknown)
+                echo "Deployment $id: $state"
+                ;;
+              *)
+                echo "::error::Central reported an unexpected state '$state' for deployment $id."
+                exit 1
+                ;;
+            esac
+            if ((SECONDS >= deadline)); then
+              echo "::error::Central had not published deployment $id after 40 minutes (last state: $state). Check it at central.sonatype.com before re-running: a version can be published only once."
               exit 1
             fi
-            ./mvnw -B -ntp -Pdist,release -DskipTests deploy
-          else
-            echo "PUBLISH_TO_MAVEN_CENTRAL is not \"true\": signing only, nothing goes to Maven Central."
-            ./mvnw -B -ntp -Pdist,release -DskipTests verify
-          fi
+            sleep 15
+          done
 
       - name: Collect the release files
         run: |
           set -euo pipefail
           mkdir -p artifacts/release
           # Each module's jars (main, sources, javadoc), its POM, and the .asc
-          # signature of every one of them, exactly as Central received them.
+          # signature of every one of them, from the one build above: the files
+          # the bundle was made from.
           # hkdfguard-test-support is test code: never signed or published
           # (see its POM), so it is no release file either.
           for module in */pom.xml; do

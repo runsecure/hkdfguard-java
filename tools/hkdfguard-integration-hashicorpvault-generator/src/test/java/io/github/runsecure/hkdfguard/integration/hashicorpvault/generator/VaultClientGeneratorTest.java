@@ -21,6 +21,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VaultClientGeneratorTest {
     private static final String P = "io/github/runsecure/hkdfguard/integration/hashicorpvault/";
@@ -211,6 +212,35 @@ class VaultClientGeneratorTest {
                 """, ""), null);
 
         assertContains("Ends *&#47; here, &#64;see &#92;u0041 {&#64;code x}.", files.get(P + "SystemApi.java"));
+    }
+
+    // A path is written inside {@code}, where javadoc escapes don't apply, and the version into a
+    // line comment: either could otherwise end its comment and add code to the generated file.
+    @ParameterizedTest
+    @ValueSource(strings = {"1.0*/ class X {} /*", "1.0\\u000aclass X {}", "1.0\\nclass X {}", "1 0", ""})
+    void aVersionThatCouldLeaveItsComment_IsRefused(String version) {
+        var document = "{\"openapi\": \"3.0.2\", \"info\": {\"title\": \"test\", \"version\": \"" + version + "\"}, \"paths\": {}}";
+
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(document, null));
+
+        assertContains("info.version", e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/x*/ int y; /*", "/x\\\\u002a/", "/x y", "/x@y", "/x\\u00e9"})
+    void aPathThatCouldLeaveItsJavadoc_IsRefused(String path) {
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(
+                spec("\"" + path + "\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""), null));
+
+        assertContains("can't be written into javadoc", e.getMessage());
+    }
+
+    @Test
+    void aPathHoldingARegularExpression_AsVaultsOwnSpecDoes_IsAccepted() {
+        var files = VaultClientGenerator.generate(
+                spec("\"/x/^.*$\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""), null);
+
+        assertContains("{@code GET /v1/x/^.*$}", files.get(P + "SystemApi.java"));
     }
 
     static List<Object[]> refusals() {

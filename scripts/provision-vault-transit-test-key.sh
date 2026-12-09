@@ -38,7 +38,9 @@ MOUNT=transit
 KEYS=(hkdfguard-test hkdfguard-test-other)
 POLICY=hkdfguard-transit-test
 
-curl_args=(--silent --show-error --fail-with-body -H "X-Vault-Token: ${VAULT_TOKEN}" -H "X-Vault-Request: true")
+# The root token goes to curl on its standard input (-H @-), never on its command line, where
+# every account on the machine could read it from the process list.
+curl_args=(--silent --show-error --fail-with-body -H @- -H "X-Vault-Request: true")
 if [[ -n "${VAULT_CACERT:-}" ]]; then
     curl_args+=(--cacert "${VAULT_CACERT}")
 fi
@@ -46,9 +48,9 @@ fi
 vault() {
     local method=$1 path=$2 body=${3:-}
     if [[ -n "${body}" ]]; then
-        curl "${curl_args[@]}" -X "${method}" "${VAULT_ADDR%/}/v1/${path}" -d "${body}"
+        curl "${curl_args[@]}" -X "${method}" "${VAULT_ADDR%/}/v1/${path}" -d "${body}" <<<"X-Vault-Token: ${VAULT_TOKEN}"
     else
-        curl "${curl_args[@]}" -X "${method}" "${VAULT_ADDR%/}/v1/${path}"
+        curl "${curl_args[@]}" -X "${method}" "${VAULT_ADDR%/}/v1/${path}" <<<"X-Vault-Token: ${VAULT_TOKEN}"
     fi
 }
 

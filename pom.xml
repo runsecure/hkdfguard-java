@@ -368,6 +368,35 @@
   <build>
     <pluginManagement>
       <plugins>
+        <!-- Every plugin a build runs has its version fixed here, including the ones Maven binds
+             to the lifecycle by itself (clean, resources, install, deploy, site), whose versions
+             would otherwise come from whichever Maven runs the build. The enforcer's
+             requirePluginVersions rule below fails a build that uses one without a version. -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-clean-plugin</artifactId>
+          <version>3.2.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-resources-plugin</artifactId>
+          <version>3.4.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-install-plugin</artifactId>
+          <version>3.1.4</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-deploy-plugin</artifactId>
+          <version>3.1.4</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-site-plugin</artifactId>
+          <version>3.12.1</version>
+        </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-compiler-plugin</artifactId>
@@ -452,6 +481,9 @@
                   <version>[3.9,)</version>
                 </requireMavenVersion>
                 <dependencyConvergence/>
+                <!-- No plugin without a fixed version, nor LATEST, RELEASE or a snapshot: see
+                     pluginManagement. -->
+                <requirePluginVersions/>
                 <!-- Every third-party version is exact: no ranges, LATEST/RELEASE or snapshots,
                      so a build is reproducible and a new release (of BouncyCastle, say) only
                      arrives as a reviewed Dependabot pull request. This project's own modules
@@ -534,10 +566,12 @@
       </build>
     </profile>
 
-    <!-- Signs every artifact and publishes to Maven Central through the Central Portal. Run only by
-         .github/workflows/release.yml, together with dist. The signing key and passphrase come from
-         the MAVEN_GPG_KEY and MAVEN_GPG_PASSPHRASE environment variables (BouncyCastle signer, so no
-         gpg install or agent is needed); the Portal token from the "central" server in settings.xml. -->
+    <!-- Signs every artifact and gathers the signed files into the bundle Maven Central takes
+         (target/central-publishing/central-bundle.zip). Run only by .github/workflows/release.yml,
+         together with dist. The signing key and passphrase come from the MAVEN_GPG_KEY and
+         MAVEN_GPG_PASSPHRASE environment variables (BouncyCastle signer, so no gpg install or
+         agent is needed). Maven never uploads the bundle and never holds the Portal token: the
+         workflow first checks the bundle's jars are the ones that were tested, then uploads it. -->
     <profile>
       <id>release</id>
       <build>
@@ -564,12 +598,11 @@
             <artifactId>central-publishing-maven-plugin</artifactId>
             <extensions>true</extensions>
             <configuration>
-              <publishingServerId>central</publishingServerId>
-              <!-- Publishing to Central is permanent: a version can never be replaced or deleted.
-                   The release workflow's "release" environment is where a human approves it. -->
-              <autoPublish>true</autoPublish>
-              <waitUntil>published</waitUntil>
-              <deploymentName>hkdfguard-java ${project.version}</deploymentName>
+              <!-- Build the bundle and stop: "mvn deploy" uploads nothing. Publishing to Central
+                   is permanent - a version can never be replaced or deleted - so the release
+                   workflow uploads the bundle itself, after checking it, in its "release"
+                   environment, which is where a human approves it. -->
+              <skipUpload>true</skipUpload>
               <!-- Test-only, never published (it also sets skipPublishing itself). -->
               <excludeArtifacts>
                 <excludeArtifact>hkdfguard-test-support</excludeArtifact>
