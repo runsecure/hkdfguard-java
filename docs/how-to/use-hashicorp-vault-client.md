@@ -239,7 +239,10 @@ To update:
 1. Replace `openapi.json` with the newer spec. The simplest source is vault-client-go's own
    `openapi.json`. A spec read from your own Vault must use generic mount paths
    (`{kv_v2_mount_path}` and so on), as vault-client-go's does: the generator turns those into
-   `VaultRequestOptions.mountPath()` and needs a default for each.
+   `VaultRequestOptions.mountPath()` and needs a default for each. Then record the new file's
+   SHA-256 (`shasum -a 256 hkdfguard-integration-hashicorpvault/openapi.json`) as `SPEC_SHA256` in
+   the generator's `VaultClientGeneratorTest`: `theSpec_IsTheRecordedOne` fails until the recorded
+   hash is the file's, so the spec never changes without the change being seen.
 2. From `hkdfguard-java`, run the generator with the JDK's source launcher. It needs no build and
    has no dependencies:
 

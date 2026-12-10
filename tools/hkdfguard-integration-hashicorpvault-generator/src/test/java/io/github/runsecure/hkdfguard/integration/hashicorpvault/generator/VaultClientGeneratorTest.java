@@ -11,6 +11,9 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -27,6 +30,20 @@ class VaultClientGeneratorTest {
     private static final String P = "io/github/runsecure/hkdfguard/integration/hashicorpvault/";
 
     // --- The library's own generated code -------------------------------------------------------
+
+    // SHA-256 of the library's openapi.json with LF line endings: vault-client-go's spec, and the
+    // file the .NET library is generated from. Replacing the spec means replacing this too, so a
+    // changed spec is always a deliberate, reviewed change (docs/how-to/use-hashicorp-vault-client.md).
+    private static final String SPEC_SHA256 = "c05b94625297d6ace4e578507d0e9458b5a4995626a96627b890b5a0e8af4173";
+
+    @Test
+    void theSpec_IsTheRecordedOne() throws IOException, NoSuchAlgorithmException {
+        var spec = Files.readString(library().resolve("openapi.json")).replace("\r\n", "\n");
+
+        var actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(spec.getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(SPEC_SHA256, actual, "openapi.json is not the spec whose hash is recorded here. If it was replaced on purpose, record the new hash.");
+    }
 
     @Test
     void theGeneratedCode_IsWhatTheSpecGenerates() throws IOException {
