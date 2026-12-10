@@ -32,8 +32,9 @@ public class AesGcmCryptoProviderFactoryImpl implements CryptoProviderFactory {
 
     @Override
     public CompletableFuture<CryptoProvider> createAsync(KeyWrapper wrapper, byte[] wrapped, int expirySeconds, Integer maxRefreshFailures) {
-        return AesGcmCryptoProviderImpl.createAsync(wrapper, wrapped, expirySeconds, maxRefreshFailures, logger)
-                .thenApply(provider -> provider);
+        var result = new CompletableFuture<CryptoProvider>();
+        AesGcmCryptoProviderImpl.handOver(AesGcmCryptoProviderImpl.createAsync(wrapper, wrapped, expirySeconds, maxRefreshFailures, logger), result);
+        return result;
     }
 
     @Override
@@ -51,12 +52,26 @@ public class AesGcmCryptoProviderFactoryImpl implements CryptoProviderFactory {
             return CompletableFuture.failedFuture(e);
         }
 
-        return generated.thenCompose(length -> {
-            if (length == null || length < 1 || length > buffer.length)
-                throw new CryptographicException("Key wrapper reported " + length + " bytes of wrapped key; between 1 and "
-                        + buffer.length + " are expected.");
+        // Completed by hand rather than with thenCompose: a caller that cancels (or times out) the
+        // returned future must not leave a provider behind that nobody will close.
+        var result = new CompletableFuture<CryptoProvider>();
+        generated.whenComplete((length, error) -> {
+            try {
+                if (error != null)
+                    throw error;
+                if (length == null || length < 1 || length > buffer.length)
+                    throw new CryptographicException("Key wrapper reported " + length + " bytes of wrapped key; between 1 and "
+                            + buffer.length + " are expected.");
+                // Nobody is waiting any more: don't reveal the key at all.
+                if (result.isDone())
+                    return;
 
-            return createAsync(wrapper, Arrays.copyOf(buffer, length), expirySeconds, maxRefreshFailures);
+                AesGcmCryptoProviderImpl.handOver(AesGcmCryptoProviderImpl.createAsync(wrapper, Arrays.copyOf(buffer, length), expirySeconds,
+                        maxRefreshFailures, logger), result);
+            } catch (Throwable e) {
+                result.completeExceptionally(AesGcmCryptoProviderImpl.asCompletionException(e));
+            }
         });
+        return result;
     }
 }

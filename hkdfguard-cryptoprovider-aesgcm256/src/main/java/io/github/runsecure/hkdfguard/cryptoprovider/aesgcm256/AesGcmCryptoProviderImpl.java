@@ -173,17 +173,56 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
                 throw e;
             }
         });
-        var created = reveal.thenApply(first -> new AesGcmCryptoProviderImpl(keyWrapper, wrapped, expirySeconds, maxRefreshFailures,
-                first.session().budget(), first.session(), first.fingerprint(), effectiveLogger));
-        // If no provider ever takes the first session - the caller cancelled (or completed) the
-        // returned future while the key was being revealed, or the constructor failed - nothing else
-        // would close it, and the revealed key would stay in memory until garbage collection. Close it
-        // as soon as it arrives instead. A provider that was created owns it, and closes it itself.
-        created.whenComplete((provider, error) -> {
-            if (provider == null)
-                reveal.thenAccept(first -> first.session().close());
+        // Completed by hand rather than with thenApply, so that what was made always has an owner.
+        // The caller may cancel (or complete, or time out) the returned future at any moment. If it
+        // has by the time the key arrives, no provider is built and the first session is closed, so
+        // the revealed key doesn't stay in memory until garbage collection. If it does so while the
+        // provider is being built, the provider - whose refresh thread is already running, and would
+        // keep revealing the key for the life of the process - is closed instead of handed over.
+        var created = new CompletableFuture<AesGcmCryptoProviderImpl>();
+        reveal.whenComplete((first, error) -> {
+            if (error != null) {
+                created.completeExceptionally(asCompletionException(error));
+                return;
+            }
+            if (created.isDone()) {
+                first.session().close();
+                return;
+            }
+
+            AesGcmCryptoProviderImpl provider;
+            try {
+                provider = new AesGcmCryptoProviderImpl(keyWrapper, wrapped, expirySeconds, maxRefreshFailures, first.session().budget(),
+                        first.session(), first.fingerprint(), effectiveLogger);
+            } catch (RuntimeException | Error e) {
+                first.session().close();
+                created.completeExceptionally(asCompletionException(e));
+                return;
+            }
+            if (!created.complete(provider))
+                provider.closeAsync();
         });
         return created;
+    }
+
+    /**
+     * Completes {@code result} with what {@code source} completes with. A provider that arrives
+     * after {@code result} was cancelled, completed or timed out has nobody to close it, so it is
+     * closed here: otherwise its refresh thread would keep revealing the key for the life of the
+     * process.
+     */
+    static void handOver(CompletableFuture<AesGcmCryptoProviderImpl> source, CompletableFuture<CryptoProvider> result) {
+        source.whenComplete((provider, error) -> {
+            if (error != null)
+                result.completeExceptionally(asCompletionException(error));
+            else if (!result.complete(provider))
+                provider.closeAsync();
+        });
+    }
+
+    // As a dependent stage would have reported it: callers see the same exception either way.
+    static CompletionException asCompletionException(Throwable error) {
+        return error instanceof CompletionException already ? already : new CompletionException(error);
     }
 
     // The first session, and the fingerprint of its key.

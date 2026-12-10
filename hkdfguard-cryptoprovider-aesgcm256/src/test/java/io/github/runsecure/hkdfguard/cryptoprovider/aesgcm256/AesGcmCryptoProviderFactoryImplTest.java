@@ -18,6 +18,9 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -122,6 +125,103 @@ class AesGcmCryptoProviderFactoryImplTest {
         try (var provider = await(pending)) {
             assertRoundTrips(provider);
         }
+    }
+
+    // Reveals its key only once released, and counts every unwrap: a provider left running after
+    // its caller gave up shows as unwraps that keep coming, one per refresh.
+    private static final class CountingGatedKeyWrapper extends FakeKeyWrapper {
+        final CountDownLatch unwrapStarted = new CountDownLatch(1);
+        final CompletableFuture<Void> gate = new CompletableFuture<>();
+        final CompletableFuture<Void> generateGate;
+        final AtomicInteger unwraps = new AtomicInteger();
+        private final byte[] key = FakeKeyWrapper.randomKey();
+
+        CountingGatedKeyWrapper(boolean gateGeneration) {
+            generateGate = gateGeneration ? new CompletableFuture<>() : CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
+            return generateGate.thenCompose(ignored -> super.generateAndWrapAsync(result));
+        }
+
+        @Override
+        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
+            unwraps.incrementAndGet();
+            unwrapStarted.countDown();
+            return gate.thenApply(ignored -> {
+                System.arraycopy(key, 0, result, 0, key.length);
+                return key.length;
+            });
+        }
+    }
+
+    // Longer than two refreshes at a one-second interval: an orphaned provider would have unwrapped again.
+    private static final long TWO_REFRESHES_MILLIS = 2500;
+
+    @Test
+    void createAsync_CancelledWhileTheKeyIsRevealed_LeavesNoProviderRefreshing() throws InterruptedException {
+        var wrapper = new CountingGatedKeyWrapper(false);
+
+        var pending = FACTORY.createAsync(wrapper, wrapped(), 1);
+        assertTrue(wrapper.unwrapStarted.await(10, TimeUnit.SECONDS));
+        assertTrue(pending.cancel(true));
+        wrapper.gate.complete(null); // the key wrapper answers after the caller gave up
+
+        sleep(TWO_REFRESHES_MILLIS);
+        assertEquals(1, wrapper.unwraps.get(), "a provider nobody holds is still refreshing its key");
+    }
+
+    @Test
+    void createAsync_ThatTimesOutWhileTheKeyIsRevealed_LeavesNoProviderRefreshing() throws InterruptedException {
+        var wrapper = new CountingGatedKeyWrapper(false);
+
+        var pending = FACTORY.createAsync(wrapper, wrapped(), 1).orTimeout(50, TimeUnit.MILLISECONDS);
+        assertTrue(wrapper.unwrapStarted.await(10, TimeUnit.SECONDS));
+        assertThrows(CompletionException.class, pending::join);
+        wrapper.gate.complete(null);
+
+        sleep(TWO_REFRESHES_MILLIS);
+        assertEquals(1, wrapper.unwraps.get(), "a provider nobody holds is still refreshing its key");
+    }
+
+    @Test
+    void createEphemeralAsync_CancelledWhileTheKeyIsRevealed_LeavesNoProviderRefreshing() throws InterruptedException {
+        var wrapper = new CountingGatedKeyWrapper(false);
+
+        var pending = FACTORY.createEphemeralAsync(wrapper, 1);
+        assertTrue(wrapper.unwrapStarted.await(10, TimeUnit.SECONDS));
+        assertTrue(pending.cancel(true));
+        wrapper.gate.complete(null);
+
+        sleep(TWO_REFRESHES_MILLIS);
+        assertEquals(1, wrapper.unwraps.get(), "a provider nobody holds is still refreshing its key");
+    }
+
+    @Test
+    void createEphemeralAsync_CancelledWhileTheKeyIsGenerated_NeverRevealsIt() {
+        var wrapper = new CountingGatedKeyWrapper(true);
+        wrapper.gate.complete(null);
+
+        var pending = FACTORY.createEphemeralAsync(wrapper, 1);
+        assertTrue(pending.cancel(true));
+        wrapper.generateGate.complete(null); // the key wrapper answers after the caller gave up
+
+        assertEquals(1, wrapper.generateAndWrapCallCount());
+        assertEquals(0, wrapper.unwraps.get());
+    }
+
+    @Test
+    void createEphemeralAsync_WhenGeneratingFails_CompletesExceptionallyWithThatFailure() {
+        var wrapper = new FakeKeyWrapper() {
+            @Override
+            public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
+                return CompletableFuture.failedFuture(new CryptographicException("KEK unavailable"));
+            }
+        };
+
+        var failure = assertFailsWith(CryptographicException.class, FACTORY.createEphemeralAsync(wrapper, 60));
+        assertEquals("KEK unavailable", failure.getMessage());
     }
 
     @ParameterizedTest

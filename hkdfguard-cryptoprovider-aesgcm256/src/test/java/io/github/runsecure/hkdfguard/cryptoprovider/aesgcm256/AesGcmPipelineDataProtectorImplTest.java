@@ -22,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.nio.CharBuffer;
 import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.NoSuchElementException;
@@ -31,11 +32,28 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.bouncycastle.crypto.CryptoServicesRegistrar;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AesGcmPipelineDataProtectorImplTest {
+    @Test
+    void theKey_DoesNotComeFromBouncyCastlesProcessWideGenerator_WhichOtherCodeCanReplace() {
+        // What any other code in the process could do: make Bouncy Castle's generator predictable.
+        CryptoServicesRegistrar.setSecureRandom(new SecureRandom() {
+            @Override
+            public void nextBytes(byte[] bytes) {
+                Arrays.fill(bytes, (byte) 0);
+            }
+        });
+        try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), 1)) {
+            assertFalse(Arrays.equals(new byte[32], protector.key()), "the pipeline's key came from the replaced generator");
+        } finally {
+            CryptoServicesRegistrar.setSecureRandom(null); // back to Bouncy Castle's own default
+        }
+    }
+
     private static final String ID = "Pipeline:Secret";
     private static final int VERSION = 3;
 

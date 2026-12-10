@@ -18,7 +18,6 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import org.bouncycastle.crypto.CryptoServicesRegistrar;
 
 /**
  * AES-256-GCM {@link PipelineDataProtector}: generates a random 32-byte key in memory at
@@ -67,7 +66,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
 
     private static byte[] newKey() {
         var key = new byte[KEY_LENGTH];
-        CryptoServicesRegistrar.getSecureRandom().nextBytes(key);
+        AesGcmCryptoSession.RANDOM.nextBytes(key);
         return key;
     }
 

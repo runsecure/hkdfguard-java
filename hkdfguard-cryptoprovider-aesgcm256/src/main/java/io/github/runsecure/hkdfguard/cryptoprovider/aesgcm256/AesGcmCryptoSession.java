@@ -15,7 +15,6 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.bouncycastle.crypto.CryptoServicesRegistrar;
 import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.engines.AESEngine;
 import org.bouncycastle.crypto.modes.GCMBlockCipher;
@@ -51,7 +50,12 @@ final class AesGcmCryptoSession implements AutoCloseable {
     static final int NONCE_SIZE = 12;
     private static final int KEY_LENGTH = 32;
 
-    private static final SecureRandom RANDOM = CryptoServicesRegistrar.getSecureRandom();
+    // This library's own, and the JDK's default: never Bouncy Castle's
+    // CryptoServicesRegistrar.getSecureRandom(), which is one generator for the whole process that
+    // any other code in it can replace (setSecureRandom) - with a predictable one, nonces would
+    // repeat and keys could be guessed. Also the source of the pipeline's key and the encryption
+    // budget's registry key.
+    static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] EMPTY = new byte[0];
 
     private static final AttributeKey<Long> PLAINTEXT_LENGTH = AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH);

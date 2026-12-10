@@ -3,7 +3,6 @@ package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import org.bouncycastle.crypto.CryptoServicesRegistrar;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.macs.HMac;
 import org.bouncycastle.crypto.params.KeyParameter;
@@ -111,7 +110,7 @@ final class EncryptionBudget {
 
     private static byte[] newRegistryKey() {
         var key = new byte[32];
-        CryptoServicesRegistrar.getSecureRandom().nextBytes(key);
+        AesGcmCryptoSession.RANDOM.nextBytes(key);
         return key;
     }
 }
