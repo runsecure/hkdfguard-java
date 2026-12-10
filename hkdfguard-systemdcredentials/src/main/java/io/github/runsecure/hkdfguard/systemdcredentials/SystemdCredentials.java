@@ -3,6 +3,7 @@ package io.github.runsecure.hkdfguard.systemdcredentials;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -190,6 +191,11 @@ public final class SystemdCredentials {
      * reading the value straight from its stdout. A credential encrypted under another name fails, as
      * does one encrypted on another machine.
      *
+     * <p>Where the file is isn't checked here: systemd-creds opens it. A credential encrypted with
+     * a null key (systemd-creds --with-key=null, which a host with no TPM may accept) can be made
+     * by anyone, so read only a file from where no untrusted account could have put it -
+     * {@link SystemdCredentialSource} checks that before it calls this.
+     *
      * @param name      the name the credential was encrypted under
      * @param inputPath the encrypted credential file, an absolute path
      * @return completes with the value; close it once used, which zeroes it
@@ -212,12 +218,18 @@ public final class SystemdCredentials {
      * SetCredentialEncrypted= in its unit - from its in-memory credentials directory
      * ({@value #CREDENTIALS_DIRECTORY_VARIABLE}) under /run, which only the service can read.
      *
+     * <p>The directory is named by an environment variable, so it is not taken on trust: the
+     * credential is read only if no one but root and the user this process runs as could have
+     * written or replaced the file, or any directory or symbolic link on its path. Otherwise
+     * whoever sets the service's environment could point every lookup at values of their own.
+     *
      * @param name the credential's name, as the unit names it
      * @return the value, or {@code null} if it has no such credential, or isn't running with any;
      *         close it once used, which zeroes it
-     * @throws IllegalArgumentException   name isn't one
+     * @throws IllegalArgumentException   name isn't one, or the directory isn't an absolute path
      * @throws InvalidSecretDataException the credential is longer than {@link SystemdCredential#MAX_LENGTH}
-     * @throws UncheckedIOException       it couldn't be read
+     * @throws UncheckedIOException       it couldn't be read, or (an AccessDeniedException) its
+     *                                    location isn't trusted or it isn't a regular file
      */
     public static SystemdCredential readLoadedCredential(String name) {
         return readLoadedCredential(name, null);
@@ -227,22 +239,53 @@ public final class SystemdCredentials {
      * As {@link #readLoadedCredential(String)}, from the directory given.
      *
      * @param name                 the credential's name, as the unit names it
-     * @param credentialsDirectory the directory to look in; {@code null} for {@value #CREDENTIALS_DIRECTORY_VARIABLE}'s
+     * @param credentialsDirectory the directory to look in, an absolute path; {@code null} for {@value #CREDENTIALS_DIRECTORY_VARIABLE}'s
      * @return the value, or {@code null} if there is no such credential; close it once used
-     * @throws IllegalArgumentException   name isn't one
+     * @throws IllegalArgumentException   name isn't one, or the directory isn't an absolute path
      * @throws InvalidSecretDataException the credential is longer than {@link SystemdCredential#MAX_LENGTH}
-     * @throws UncheckedIOException       it couldn't be read
+     * @throws UncheckedIOException       it couldn't be read, or its location isn't trusted
      */
     public static SystemdCredential readLoadedCredential(String name, String credentialsDirectory) {
-        var path = loadedCredentialPath(name, credentialsDirectory);
-        return path != null && Files.isRegularFile(path) ? SystemdCredential.readFile(path) : null;
+        return readLoadedCredential(name, credentialsDirectory, KeyFileTrust.ADMINISTRATORS_ONLY);
     }
 
-    /** Where the loaded credential name would be; null when there is no credentials directory. */
+    /**
+     * As {@link #readLoadedCredential(String, String)}, also trusting the principals {@code trust}
+     * names to own and write the credential and the directories above it.
+     *
+     * @param name                 the credential's name, as the unit names it
+     * @param credentialsDirectory the directory to look in, an absolute path; {@code null} for {@value #CREDENTIALS_DIRECTORY_VARIABLE}'s
+     * @param trust                who is trusted besides root and the user this process runs as
+     * @return the value, or {@code null} if there is no such credential; close it once used
+     * @throws IllegalArgumentException   name isn't one, or the directory isn't an absolute path
+     * @throws InvalidSecretDataException the credential is longer than {@link SystemdCredential#MAX_LENGTH}
+     * @throws UncheckedIOException       it couldn't be read, or its location isn't trusted
+     * @throws NullPointerException       trust is null
+     */
+    public static SystemdCredential readLoadedCredential(String name, String credentialsDirectory, KeyFileTrust trust) {
+        Objects.requireNonNull(trust, "trust");
+        var path = loadedCredentialPath(name, credentialsDirectory);
+        if (path == null)
+            return null;
+        var trusted = CredentialLocations.trustedOrNull(path, CredentialLocations.withThisUser(trust));
+        return trusted == null ? null : SystemdCredential.readFile(trusted);
+    }
+
+    /**
+     * Where the loaded credential name would be; null when there is no credentials directory.
+     *
+     * @throws IllegalArgumentException name isn't one, or the directory isn't an absolute path
+     */
     static Path loadedCredentialPath(String name, String credentialsDirectory) {
         checkName(name);
         var directory = credentialsDirectory != null ? credentialsDirectory : System.getenv(CREDENTIALS_DIRECTORY_VARIABLE);
-        return directory == null || directory.isEmpty() ? null : Path.of(directory, name);
+        if (directory == null || directory.isEmpty())
+            return null;
+        // A relative one would be looked for under whatever the working directory happens to be.
+        if (!isAbsolute(directory))
+            throw new IllegalArgumentException("The credentials directory" + (credentialsDirectory != null ? "" : " " + CREDENTIALS_DIRECTORY_VARIABLE + " names")
+                    + " must be an absolute path, not '" + directory + "'.");
+        return Path.of(directory, name);
     }
 
     // Runs systemd-creds on a virtual thread, completing the future with its stdout - or, when

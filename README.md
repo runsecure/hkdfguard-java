@@ -8,7 +8,7 @@ log event ids are identical.
 Requires **Java 21** or later (the previous LTS) for every module except `hkdfguard-platform`,
 `hkdfguard-keywrapping-v1`, `hkdfguard-securefile`, `hkdfguard-keywrapping-awskms`,
 `hkdfguard-keywrapping-azurekeyvault`, `hkdfguard-keywrapping-googlekms`,
-`hkdfguard-keywrapping-hashicorpvault`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native KMS
+`hkdfguard-keywrapping-hashicorpvault`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`, `hkdfguard-options-certificate`, `hkdfguard-systemdcredentials` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native KMS
 calls and the key-file checks use the Java FFM API, which is final only from Java 22 - hence those
 modules' higher minimum. On Java 21, use the library with a `KeyWrapper` of your own in place of the
 native one. Building the library needs JDK 25; CI also
@@ -44,8 +44,8 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 | `hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriterImpl`: `id` for the latest version's whole payload or `id#key` for a member of a JSON object payload, read with AccessSecretVersion; each payload checked against its CRC32C and the secret it names, encrypted straight from the parsed bytes and zeroed, as is gRPC's receive buffer (Java 25+) |
 | `hkdfguard-pipeline-hashicorpvault`   | HkdfGuard.Pipeline.HashiCorpVault    | `HashiCorpVaultSecretPipelineWriterImpl` over one HashiCorp Vault KV engine, version 1 or 2, through `java.net.http`: `path` or `path#key`, a name without a key reading `HashiCorpVaultPipelineOptions.defaultKey`; the token comes from a `VaultTokenSource`, in plaintext zeroed once sent, so no key ring is needed (Java 25+) |
 | `hkdfguard-options`                   | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions`, `OptionsValidationException` |
-| `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache` (see [Loading a certificate](#loading-a-certificate)) |
-| `hkdfguard-systemdcredentials`        | HkdfGuard.SystemdCredentials         | Linux only at run time. `SystemdCredentials` (`encryptAsync`/`decryptAsync` through `systemd-creds`, `readLoadedCredential`), `SystemdCredential`, `SystemdCredentialKey`, `SystemdCredentialsOptions`, and `SystemdCredentialSource`, a `ProtectedReadOnlyCache` over loaded credentials and encrypted credential files (see [Reading systemd credentials](#reading-systemd-credentials)) |
+| `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache`; files are read through `TrustedFile` (see [Loading a certificate](#loading-a-certificate)) (Java 25+) |
+| `hkdfguard-systemdcredentials`        | HkdfGuard.SystemdCredentials         | Linux only at run time. `SystemdCredentials` (`encryptAsync`/`decryptAsync` through `systemd-creds`, `readLoadedCredential`), `SystemdCredential`, `SystemdCredentialKey`, `SystemdCredentialsOptions`, and `SystemdCredentialSource`, a `ProtectedReadOnlyCache` over loaded credentials and encrypted credential files, each read only from a trusted location (see [Reading systemd credentials](#reading-systemd-credentials)) (Java 25+) |
 | `hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver (and the parts of ConfigurationResolver it uses) | `ProtectedCacheValueProvider`: a value provider over any `ProtectedReadOnlyCache`, so `${name}` items in a template resolve from the protected caches, each value decrypted into a scratch array copied into the resolver's buffer and zeroed, never a string; `ResolvingProtectedCacheCollection`: a cache collection whose values may be templates, resolved on first lookup, then cached encrypted until invalidated. Ported alongside them: `ConfigurationItemResolver`, `ConfigurationItemReaderImpl`, `DefaultToken`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationResolverBuilderImpl` (see [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md)) |
 | `hkdfguard-spring-boot-starter`       | HkdfGuard.DependencyInjection, HkdfGuard.EncryptedConfiguration | Spring Boot 4 auto-configuration of the key ring, `ProtectedEnvironment`, and an Actuator health indicator |
 
@@ -238,17 +238,43 @@ JDK has no counterpart - SunPKCS11 is configured with a PKCS#11 library and slot
 and key URI - so `LinuxOpenSslProviderOptions` is kept for configuration parity, and the validator
 refuses it unless `requirePrivateKey` is false, when the certificate file alone is loaded.
 
-**From a file**, a PKCS#12 file is opened through `KeyStore` "PKCS12" (with an empty password when
+**From a file**, every file - a certificate, a key, a PKCS#12 file, a Linux provider's certificate -
+is read through `hkdfguard-securefile`'s `TrustedFile`, as key files and secret files are: only from
+where no one but the operating system's administrators and the loader's `KeyFileTrust` could have
+written or replaced it, or any folder or symbolic link on its path; never from a network path on
+Windows; and never more than 1 MiB of it (`CertificateOptionsLoader.MAX_FILE_BYTES`). A certificate
+that is only to be trusted is as trustworthy as whoever can replace its file. The loader's other
+constructors trust administrators only; pass a `KeyFileTrust` naming the account that deploys the
+files with `new CertificateOptionsLoader(passwords, clock, trust)`. A file somewhere else fails
+with an `UncheckedIOException` holding an `AccessDeniedException` that names the folder at fault.
+The checks concern who can write a file, not who can read it: keeping an unencrypted key
+(`allowUnprotectedPrivateKey`) unreadable to other accounts is the deployment's to do. The module
+needs Java 25 and native access for `hkdfguard-securefile` and `hkdfguard-platform`, as
+[a key wrapper that reads key files](#wrapping-under-aws-kms-instead) does. A password longer than
+65,536 chars (`MAX_PASSWORD_LENGTH`) is refused before a buffer is made for it.
+
+A PKCS#12 file is opened through `KeyStore` "PKCS12" (with an empty password when
 none is named), its one key entry chosen; it needs its password even for the certificate alone. A
 file with more than one key entry is refused, since which is meant isn't said, and the key must be
-its certificate's. A PEM
+its certificate's. Before the JDK opens it - the JDK accepts whatever the file's author chose - the
+file is held to the rules an encrypted PEM key is: it must carry a MAC over SHA-224/256/384/512
+(the PKCS#12 MAC, or PBMAC1), since the MAC is all that ties its certificates to its password; its
+key, and its certificates where they are encrypted, must be under PBES2 - PBKDF2 with an HMAC-SHA2,
+then AES-128 or AES-256; and every iteration count and salt must be in the range below. OpenSSL 3,
+`keytool` and a Windows export with "AES256-SHA256" write such a file. OpenSSL 1.x's defaults and a
+Windows "TripleDES-SHA1" export (triple DES, 40-bit RC2, a SHA-1 MAC) don't, and a file written with
+BER's indefinite lengths can't be checked; both are refused, with the fix: export it again with
+`openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg SHA256`. A PEM
 certificate is read through `CertificateFactory` (every certificate in the file becomes the chain),
 and its key from `keyPath`: an "ENCRYPTED PRIVATE KEY" decrypted through `EncryptedPrivateKeyInfo`
 and the JDK's PBES2 cipher - PBKDF2 with HMAC-SHA224/256/384/512, then AES-128 or AES-256 in CBC
 mode, what OpenSSL 3 and .NET write - or, with `allowUnprotectedPrivateKey` and no password, a plain
-"PRIVATE KEY". Any other scheme (PBES1, a PKCS#12 PBE scheme, DES, PBKDF2 with HMAC-SHA1) and more
-than 10,000,000 iterations are refused before the password is used: re-encrypt such a key with
-`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. Both must be PKCS#8: convert a PKCS#1 ("RSA PRIVATE KEY") or SEC1 key with
+"PRIVATE KEY". Any other scheme (PBES1, a PKCS#12 PBE scheme, DES, PBKDF2 with HMAC-SHA1), fewer
+than 2,048 or more than 10,000,000 iterations, and a salt shorter than 8 bytes are refused before
+the password is used: re-encrypt such a key with
+`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. The 2,048 minimum is what OpenSSL
+writes unless told otherwise (`-iter`): it refuses a file weakened on purpose, where one iteration
+used to pass as "encrypted", and is no substitute for a long, random password. Both must be PKCS#8: convert a PKCS#1 ("RSA PRIVATE KEY") or SEC1 key with
 `openssl pkcs8 -topk8`. The key must be the certificate's. The key file is read as bytes, never a
 String, and the DER and the PBE key are zeroed; the JDK's own copies, inside the key object, can't
 be. .NET re-imports a PEM key on Windows so SChannel can present it as a TLS server's; JSSE signs
@@ -938,6 +964,21 @@ credential systemd decrypted for the service (`LoadCredentialEncrypted=`) from i
 `$CREDENTIALS_DIRECTORY`. Names are 1-255 ASCII letters, digits, `.`, `_` and `-`, not starting with
 `-`; values are at most 1 MiB, systemd's own limit (`InvalidSecretDataException` past it).
 
+A credential's value is whatever its file holds, so no file is taken on trust.
+`$CREDENTIALS_DIRECTORY` is an environment variable: it must be an absolute path, and a loaded
+credential is read only if no one but root and the user the process runs as (systemd makes the
+directory for the service) could have written or replaced the file, or any directory or symbolic
+link on its path - otherwise whoever sets the service's environment could point every lookup at
+values of their own. An encrypted credential file handed to `SystemdCredentialSource` must be
+writable by root alone: `systemd-creds` authenticates it, but on a host with no TPM it may accept a
+credential anyone could have made (`--with-key=null`). Both take a `KeyFileTrust` for anyone else
+who should be trusted (`new SystemdCredentialSource(credentials, files, directory, trust)`), such as
+the user itself for `--user` credentials. A file that is there but fails the checks fails the lookup
+with an `UncheckedIOException` holding an `AccessDeniedException`; it is never passed over for the
+next place. `SystemdCredentials.decryptAsync` itself checks nothing about where its file is. The
+checks are `hkdfguard-securefile`'s, so the module needs Java 25 and native access for it and
+`hkdfguard-platform`.
+
 ```java
 var credentials = new SystemdCredentials();
 credentials.encryptAsync("tls-password", password, "/etc/credstore.encrypted/tls-password.cred").join(); // at deploy, as root
@@ -1014,8 +1055,11 @@ is; before a pull it throws `IllegalStateException`. Only ciphertext is written,
 trusts can modify, so write where the deployment can set that, or set it once they're written.
 Each file is written to a new file beside it, then renamed over the old one, so a reader never sees
 it half written. Whatever was there by that name, a symbolic or hard link included, is replaced
-rather than written through, so a link planted in the folder can't redirect the write. A replaced
-file keeps its POSIX permissions; on Windows the new file takes the folder's inheritable
+rather than written through, so a link planted in the folder can't redirect the write. Where there
+are POSIX permissions a written file is never writable by anyone but its owner: a new one is 0644
+less what the umask takes away, and one that replaces a file keeps that file's group and other read
+permissions and nothing more - a file somebody once left there world-writable doesn't make the new
+one so. On Windows the new file takes the folder's inheritable
 permissions. The folder itself is used as given: keep it, and the folders above it, out of reach of
 untrusted accounts.
 

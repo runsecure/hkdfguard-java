@@ -30,7 +30,9 @@ import javax.security.auth.DestroyFailedException;
  * what OpenSSL 3 and .NET write - or, only when no password is given, a plain "PRIVATE KEY". Any
  * other scheme the file names (PBES1, the PKCS#12 PBE schemes, DES, RC2, RC4, PBKDF2 with HMAC-SHA1)
  * is refused before the password is used, as is an iteration count over
- * {@link #MAX_ITERATIONS}, so a hostile file can't make startup derive a key for hours. The file
+ * {@link #MAX_ITERATIONS}, so a hostile file can't make startup derive a key for hours, one under
+ * {@link #MIN_ITERATIONS}, or a salt shorter than {@link #MIN_SALT_LENGTH} bytes: a key "encrypted"
+ * with one iteration is protected by its password in name only. The file
  * is read as bytes, never as a String, and every buffer that held the decrypted key is zeroed: the
  * DER, and the PBE key the password derived. The JDK's own copies - inside the PKCS8EncodedKeySpec,
  * and the key object itself - can't be.
@@ -43,6 +45,17 @@ final class PemKeys {
 
     /** The most PBKDF2 iterations accepted: far above what OpenSSL (2048) and .NET write. */
     static final int MAX_ITERATIONS = 10_000_000;
+
+    /**
+     * The fewest PBKDF2 iterations accepted: what OpenSSL writes unless told otherwise, the lowest
+     * count a mainstream tool produces. It refuses a file weakened on purpose; it is not a count
+     * that makes a guessable password safe - use a long random one, or more iterations
+     * (openssl's -iter).
+     */
+    static final int MIN_ITERATIONS = 2_048;
+
+    /** The shortest PBKDF2 salt accepted, in bytes: what OpenSSL writes, and the least RFC 8018 recommends. */
+    static final int MIN_SALT_LENGTH = 8;
 
     // The JDK's names for the PBES2 schemes accepted: PBKDF2 with an HMAC-SHA2, then AES.
     private static final Pattern ALLOWED_PBES2 = Pattern.compile("PBEWithHmacSHA(224|256|384|512)AndAES_(128|256)");
@@ -178,14 +191,20 @@ final class PemKeys {
             throw new CryptographicException("The key in '" + path + "' is encrypted with " + algorithm + ", which isn't accepted (PBKDF2 with"
                     + " HMAC-SHA224/256/384/512 and AES-128 or AES-256 is): " + REENCRYPT + ".");
         int iterations;
+        int saltLength;
         try {
-            iterations = parameters.getParameterSpec(PBEParameterSpec.class).getIterationCount();
+            var pbe = parameters.getParameterSpec(PBEParameterSpec.class);
+            iterations = pbe.getIterationCount();
+            saltLength = pbe.getSalt().length;
         } catch (GeneralSecurityException e) {
             throw new CryptographicException("The key in '" + path + "' has PBES2 parameters the JDK can't read.", e);
         }
-        if (iterations < 1 || iterations > MAX_ITERATIONS)
-            throw new CryptographicException("The key in '" + path + "' asks for " + iterations + " PBKDF2 iterations; 1-" + MAX_ITERATIONS
-                    + " are accepted: " + REENCRYPT + ".");
+        if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS)
+            throw new CryptographicException("The key in '" + path + "' asks for " + iterations + " PBKDF2 iterations; " + MIN_ITERATIONS + "-"
+                    + MAX_ITERATIONS + " are accepted: " + REENCRYPT + ".");
+        if (saltLength < MIN_SALT_LENGTH)
+            throw new CryptographicException("The key in '" + path + "' has a PBKDF2 salt of " + saltLength + " byte(s); at least " + MIN_SALT_LENGTH
+                    + " are required: " + REENCRYPT + ".");
 
         var spec = new PBEKeySpec(password);
         javax.crypto.SecretKey key = null;
@@ -229,7 +248,7 @@ final class PemKeys {
         }
     }
 
-    private static String oidToString(Der.Value value) {
+    static String oidToString(Der.Value value) {
         if (value.tag() != Der.OBJECT_IDENTIFIER || value.length() == 0)
             throw new IllegalArgumentException("Not an OBJECT IDENTIFIER.");
         var bytes = value.contents();

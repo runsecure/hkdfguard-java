@@ -100,6 +100,33 @@ public final class TrustedFile {
     }
 
     /**
+     * Checks the file at {@code path} as {@link #readAsync(Path, KeyFileTrust, int)} would before
+     * reading it, without reading it - for a file something else must open by its path, such as
+     * one handed to another program. The file is opened for the check and closed again, so what
+     * holds between this call and the later open is the checks' own guarantee: no one but the
+     * operating system's administrators and {@code trust} can write the file or any folder above
+     * it, so no one else can put another file there in between.
+     *
+     * @param path  the file's path, absolute or relative to the working directory
+     * @param trust who besides administrators is trusted; {@link KeyFileTrust#ADMINISTRATORS_ONLY} for no one
+     * @return the path to open: on Linux and macOS the file's own path, with every symbolic link
+     *         followed; on Windows its full path
+     * @throws java.nio.file.NoSuchFileException   the file, or a folder in its path, doesn't exist
+     * @throws java.nio.file.AccessDeniedException this account may not read it, or its location isn't trusted
+     * @throws IOException                         another process has it open for writing, or it can't be opened
+     * @throws NullPointerException                path or trust is null
+     * @throws IllegalArgumentException            path is empty, or trust names a principal that can't be trusted
+     * @throws UnsupportedOperationException       not Windows, Linux or an Apple silicon Mac
+     */
+    public static Path requireTrustedLocation(Path path, KeyFileTrust trust) throws IOException {
+        validateArguments(path, trust, 1);
+
+        try (var file = openTrusted(path, trust)) {
+            return Path.of(file.location());
+        }
+    }
+
+    /**
      * Opens {@code path} for reading once the platform's checks have passed, refusing it if another
      * process has it open for writing; while it's open, no one can open it for writing. Dispatches
      * to one platform's wiring; each is exercised by the real-file tests on its own platform.
@@ -209,7 +236,7 @@ public final class TrustedFile {
                 WindowsKeyFileChecks.verifyTrustedOnly(security, fullPath, name, WindowsAccessRules.GUARDED_RIGHTS, trusted, WindowsSecurity::accountName);
             }
 
-            return new OpenedFile(fullPath, file, new InputStream() {
+            return new OpenedFile(fullPath, fullPath, file, new InputStream() {
                 @Override
                 public int read() throws IOException {
                     var one = new byte[1];
@@ -242,7 +269,7 @@ public final class TrustedFile {
         var resolved = UnixKeyFileChecks.resolveTrusted(absolute, trust, UnixFiles::statusOrNull, UnixFiles::readLink);
 
         var stream = Files.newInputStream(Path.of(resolved));
-        return new OpenedFile(text, stream, stream);
+        return new OpenedFile(text, resolved, stream, stream);
     }
 
     /**
@@ -252,17 +279,24 @@ public final class TrustedFile {
      */
     static final class OpenedFile extends InputStream {
         private final String path;
+        private final String location;
         private final Closeable file;
         private final InputStream contents;
 
-        private OpenedFile(String path, Closeable file, InputStream contents) {
+        private OpenedFile(String path, String location, Closeable file, InputStream contents) {
             this.path = path;
+            this.location = location;
             this.file = file;
             this.contents = contents;
         }
 
         String path() {
             return path;
+        }
+
+        /** Where the file that was checked is: symbolic links followed on Linux and macOS, the full path on Windows. */
+        String location() {
+            return location;
         }
 
         @Override

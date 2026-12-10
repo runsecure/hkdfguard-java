@@ -19,18 +19,41 @@
   </description>
 
   <!--
-    Java 21, like hkdfguard-options: everything it opens goes through the JDK's own KeyStore,
-    CertificateFactory and PBE ciphers (SunMSCAPI on Windows, the Apple provider on macOS), so it
-    needs no native access and no third-party library. It doesn't depend on hkdfguard-options, as
-    .NET's HkdfGuard.Options.Certificate doesn't depend on HkdfGuard.Options: a certificate loader
-    has no use for the key ring builder that module applies options to.
+    Everything it opens goes through the JDK's own KeyStore, CertificateFactory and PBE ciphers
+    (SunMSCAPI on Windows, the Apple provider on macOS), so it needs no third-party library. A
+    certificate, key or PKCS#12 file is read through hkdfguard-securefile's TrustedFile, only from
+    where no untrusted account could have written or replaced it; applications grant
+    hkdfguard-securefile and hkdfguard-platform native access, as for a key wrapper that reads key
+    files through it. It doesn't depend on hkdfguard-options, as .NET's
+    HkdfGuard.Options.Certificate doesn't depend on HkdfGuard.Options: a certificate loader has no
+    use for the key ring builder that module applies options to.
   -->
+
+  <properties>
+    <!-- Java 25, like hkdfguard-securefile, which reads the files through the FFM API. The
+         securefile and platform modules call the operating system, so they need native access in
+         this module's tests too. -->
+    <maven.compiler.release>25</maven.compiler.release>
+    <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>
+  </properties>
 
   <dependencies>
     <!-- ProtectedReadOnlyCache, the password source; ArrayUtility; CryptographicException. -->
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-abstractions</artifactId>
+    </dependency>
+    <!-- TrustedFile and KeyFileTrust: where a certificate, key or PKCS#12 file may be read from. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-securefile</artifactId>
+    </dependency>
+
+    <!-- WindowsTempDirectory: a folder the trust checks accept. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-test-support</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 </project>

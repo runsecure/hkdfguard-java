@@ -21,6 +21,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.util.Set;
+import java.util.EnumSet;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.FileAttribute;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -218,10 +223,17 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
     /**
      * Replaces the file at {@code path} with {@code content}: writes a new file beside it - created,
-     * never opened, so nothing already there is written through - flushes it to disk, carries over
-     * the POSIX permissions of a regular file it replaces, and renames it over {@code path}. The
-     * rename replaces a link by that name rather than following it. On failure the new file is
-     * deleted and whatever was at {@code path} is left as it was.
+     * never opened, so nothing already there is written through - flushes it to disk, and renames
+     * it over {@code path}. The rename replaces a link by that name rather than following it. On
+     * failure the new file is deleted and whatever was at {@code path} is left as it was.
+     * <p>
+     * Where the file system has POSIX permissions, the new file is never writable by anyone but its
+     * owner. A new file is created readable by all (0644) less whatever the process's umask takes
+     * away. One that replaces a regular file keeps that file's group and other read permissions
+     * and nothing else of them: its permissions are narrowed, never copied, so a file somebody once
+     * left there group- or world-writable doesn't make the new one so - which would let them later
+     * put an older value back in its place. Elsewhere (Windows) the new file takes its folder's
+     * inherited permissions.
      */
     private static void replaceFile(Path path, byte[] content) throws IOException {
         var suffix = new byte[8];
@@ -229,16 +241,22 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         // A leading '.' is never a secret's file name, so FilePerSecretCacheImpl never reads it.
         var temporary = path.resolveSibling("." + path.getFileName() + "." + HexFormat.of().formatHex(suffix) + ".tmp");
         try {
-            try (var channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            var posix = Files.getFileStore(path.getParent()).supportsFileAttributeView(PosixFileAttributeView.class);
+            // Asked for as 0644, which the umask can only narrow: never writable by group or others,
+            // even between its creation and the rename.
+            FileAttribute<?>[] attributes = posix
+                    ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(EnumSet.of(PosixFilePermission.OWNER_READ,
+                            PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ))}
+                    : new FileAttribute<?>[0];
+            try (var channel = FileChannel.open(temporary, EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), attributes)) {
                 var buffer = ByteBuffer.wrap(content);
                 while (buffer.hasRemaining())
                     channel.write(buffer);
                 channel.force(true);
             }
 
-            if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                    && Files.getFileStore(temporary).supportsFileAttributeView(PosixFileAttributeView.class))
-                Files.setPosixFilePermissions(temporary, Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS));
+            if (posix && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                Files.setPosixFilePermissions(temporary, narrowed(Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)));
 
             Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | RuntimeException e) {
@@ -249,6 +267,20 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             }
             throw e;
         }
+    }
+
+    /**
+     * The permissions of a file written in place of one whose permissions are {@code replaced}:
+     * owner read and write always, group read and other read if the replaced file allowed them, and
+     * nothing else - no write for group or others, no execute, no set-id.
+     */
+    static Set<PosixFilePermission> narrowed(Set<PosixFilePermission> replaced) {
+        var permissions = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+        if (replaced.contains(PosixFilePermission.GROUP_READ))
+            permissions.add(PosixFilePermission.GROUP_READ);
+        if (replaced.contains(PosixFilePermission.OTHERS_READ))
+            permissions.add(PosixFilePermission.OTHERS_READ);
+        return permissions;
     }
 
     /**

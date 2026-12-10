@@ -326,7 +326,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
-    void aReplacedFile_KeepsItsPosixPermissions() throws IOException {
+    void aReplacedFile_KeepsItsReadPermissions() throws IOException {
         Files.createDirectories(folder);
         var path = folder.resolve("item");
         Files.writeString(path, "old");
@@ -337,6 +337,45 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
         assertEquals(permissions, Files.getPosixFilePermissions(path));
         assertEquals("s3cret", decrypt(Files.readString(path), "item"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "rw-rw-rw-,rw-r--r--", // planted world-writable: whoever planted it could put an old value back
+            "rwxrwxrwx,rw-r--r--",
+            "rw-rw----,rw-r-----",
+            "rw--w--w-,rw-------",
+            "rw-------,rw-------",
+            "r--r--r--,rw-r--r--"})
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void aReplacedFile_NeverPassesOnWritePermissionForAnyoneButItsOwner(String planted, String written) throws IOException {
+        Files.createDirectories(folder);
+        var path = folder.resolve("item");
+        Files.writeString(path, "old");
+        Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString(planted));
+
+        writeItem(writer -> writeFiles(writer, folder));
+
+        assertEquals(written, java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(path)));
+        assertEquals("s3cret", decrypt(Files.readString(path), "item"));
+        assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString(written),
+                SecretPipelineWriterBase.narrowed(java.nio.file.attribute.PosixFilePermissions.fromString(planted)));
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void aNewFile_IsWritableByItsOwnerAlone_WhateverTheUmask() throws IOException {
+        var path = folder.resolve("item");
+
+        writeItem(writer -> writeFiles(writer, folder));
+
+        var permissions = Files.getPosixFilePermissions(path);
+        assertTrue(permissions.contains(java.nio.file.attribute.PosixFilePermission.OWNER_READ)
+                && permissions.contains(java.nio.file.attribute.PosixFilePermission.OWNER_WRITE), permissions.toString());
+        // The umask can take read away from group and others; nothing gives anyone else write, or anyone execute.
+        var never = java.util.EnumSet.complementOf(java.util.EnumSet.copyOf(java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--")));
+        never.retainAll(permissions);
+        assertTrue(never.isEmpty(), permissions.toString());
     }
 
     @Test

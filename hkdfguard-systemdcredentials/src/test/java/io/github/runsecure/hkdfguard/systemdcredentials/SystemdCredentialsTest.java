@@ -33,15 +33,25 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SystemdCredentialsTest {
-    @TempDir
-    Path folder;
+    private TrustedTempDirectory trusted;
+    private Path folder;
+
+    @org.junit.jupiter.api.BeforeEach
+    void createTrustedFolder() throws IOException {
+        trusted = new TrustedTempDirectory();
+        folder = trusted.path();
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void deleteTrustedFolder() throws IOException {
+        trusted.close();
+    }
 
     private final FakeSystemdCreds creds = new FakeSystemdCreds();
 
@@ -242,18 +252,18 @@ class SystemdCredentialsTest {
     void aLoadedCredential_IsReadFromTheCredentialsDirectory() throws IOException {
         Files.writeString(folder.resolve("tls-password"), "s3cret");
 
-        try (var value = SystemdCredentials.readLoadedCredential("tls-password", folder.toString())) {
+        try (var value = SystemdCredentials.readLoadedCredential("tls-password", folder.toString(), trusted.trust())) {
             assertArrayEquals(utf8("s3cret"), bytes(value));
         }
-        assertNull(SystemdCredentials.readLoadedCredential("absent", folder.toString()));
-        assertThrows(IllegalArgumentException.class, () -> SystemdCredentials.readLoadedCredential("../etc", folder.toString()));
+        assertNull(SystemdCredentials.readLoadedCredential("absent", folder.toString(), trusted.trust()));
+        assertThrows(IllegalArgumentException.class, () -> SystemdCredentials.readLoadedCredential("../etc", folder.toString(), trusted.trust()));
     }
 
     @Test
     void anEmptyLoadedCredential_IsAnEmptyValue() throws IOException {
         Files.write(folder.resolve("empty"), new byte[0]);
 
-        try (var value = SystemdCredentials.readLoadedCredential("empty", folder.toString())) {
+        try (var value = SystemdCredentials.readLoadedCredential("empty", folder.toString(), trusted.trust())) {
             assertEquals(0, value.getLength());
         }
     }
@@ -333,7 +343,7 @@ class SystemdCredentialsTest {
             file.write(java.nio.ByteBuffer.wrap(new byte[1]), SystemdCredential.MAX_LENGTH);
         }
 
-        assertThrows(InvalidSecretDataException.class, () -> SystemdCredentials.readLoadedCredential("big", folder.toString()));
+        assertThrows(InvalidSecretDataException.class, () -> SystemdCredentials.readLoadedCredential("big", folder.toString(), trusted.trust()));
     }
 
     @Test

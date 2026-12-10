@@ -148,8 +148,13 @@ final class TestCertificates {
      * key: for a scheme or iteration count refused before anything is decrypted.
      */
     static String pbes2PemWithoutKey(String cipherName, int iterations) {
+        return pbes2PemWithoutKey(cipherName, iterations, 16);
+    }
+
+    /** As {@link #pbes2PemWithoutKey(String, int)}, with a PBKDF2 salt of saltLength bytes. */
+    static String pbes2PemWithoutKey(String cipherName, int iterations, int saltLength) {
         try {
-            var salt = new byte[16];
+            var salt = new byte[saltLength];
             var iv = new byte[16];
             RANDOM.nextBytes(salt);
             RANDOM.nextBytes(iv);

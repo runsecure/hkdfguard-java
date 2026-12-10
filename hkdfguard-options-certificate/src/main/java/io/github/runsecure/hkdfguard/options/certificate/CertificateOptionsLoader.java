@@ -3,10 +3,11 @@ package io.github.runsecure.hkdfguard.options.certificate;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
+import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
+import io.github.runsecure.hkdfguard.securefile.TrustedFile;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
@@ -45,9 +46,22 @@ import javax.security.auth.x500.X500Principal;
  * decrypted from the password source into a {@code char[]} only while the key is read, and zeroed at
  * once; it is never a String. A PKCS#12 file is opened through KeyStore "PKCS12"; a PEM certificate
  * through CertificateFactory, its encrypted PKCS#8 key through EncryptedPrivateKeyInfo and the JDK's
- * PBES2 cipher (PBKDF2 with HMAC-SHA2 and AES only, at most 10,000,000 iterations; any legacy scheme
- * is refused), and the key checked to be the certificate's.</li>
+ * PBES2 cipher, and the key checked to be the certificate's. Either format's password encryption
+ * must be PBKDF2 with HMAC-SHA2 and AES, with 2,048 to 10,000,000 iterations and a salt of at least
+ * 8 bytes; any legacy scheme is refused, and a PKCS#12 file must also carry a SHA-2 MAC (see
+ * Pkcs12Policy). That iteration minimum is what OpenSSL writes by default: it refuses a weakened
+ * file, and is no substitute for a long, random password.</li>
  * </ul>
+ * <b>Where files are read from.</b> Every file - a certificate, a key, a PKCS#12 file, a Linux
+ * provider's certificate - is read through {@link TrustedFile}: only from where no one but the
+ * operating system's administrators and the loader's {@link KeyFileTrust} could have written or
+ * replaced it or any folder above it, never from a network path on Windows, and never more than
+ * {@link #MAX_FILE_BYTES} of it. A certificate that is only to be trusted is exactly as trustworthy
+ * as whoever can replace its file. The checks concern who can write the file, not who can read it:
+ * keeping an unencrypted key ({@code allowUnprotectedPrivateKey}) unreadable to other accounts is
+ * the deployment's to do. Grant hkdfguard-securefile and hkdfguard-platform native access.
+ *
+ * <p>
  * Whatever the source, a certificate that isn't valid now, or that has no private key when one is
  * required, is refused. The result holds a private key only when one is required.
  *
@@ -68,6 +82,17 @@ public final class CertificateOptionsLoader {
     private final Clock clock;
     private final CertificateOptionsValidator validator;
     private final StoreOpener openStore;
+    private final KeyFileTrust trust;
+
+    /** The longest certificate, key or PKCS#12 file read: 1 MiB, far more than a key and its chain take. */
+    public static final int MAX_FILE_BYTES = 1024 * 1024;
+
+    /**
+     * The longest password read from the password source, in chars. The source says how long its
+     * value may be before the buffer for it is made; a longer one is refused, so a source that
+     * answers with a huge length can't make the loader allocate it.
+     */
+    public static final int MAX_PASSWORD_LENGTH = 64 * 1024;
 
     /** A loader with no password source, judging validity by the system clock: for stores, and files without a password. */
     public CertificateOptionsLoader() {
@@ -92,13 +117,30 @@ public final class CertificateOptionsLoader {
      * @param clock     the clock a certificate's validity is judged by; {@code null} for the system's
      */
     public CertificateOptionsLoader(ProtectedReadOnlyCache passwords, Clock clock) {
-        this(passwords, clock, new CertificateOptionsValidator(), CertificateOptionsLoader::readStore);
+        this(passwords, clock, KeyFileTrust.ADMINISTRATORS_ONLY);
+    }
+
+    /**
+     * A loader that also reads files written by the principals {@code trust} names.
+     *
+     * @param passwords where a file's password is read from; {@code null} when no file has one
+     * @param clock     the clock a certificate's validity is judged by; {@code null} for the system's
+     * @param trust     who, besides the operating system's administrators, may own and write a
+     *                  certificate, key or PKCS#12 file and the folders above it - the account that
+     *                  deploys them, say; {@link KeyFileTrust#ADMINISTRATORS_ONLY}, which the other
+     *                  constructors use, for no one
+     * @throws NullPointerException trust is null
+     */
+    public CertificateOptionsLoader(ProtectedReadOnlyCache passwords, Clock clock, KeyFileTrust trust) {
+        this(passwords, clock, trust, new CertificateOptionsValidator(), CertificateOptionsLoader::readStore);
     }
 
     /** A loader with its validator and store reader given, for tests. */
-    CertificateOptionsLoader(ProtectedReadOnlyCache passwords, Clock clock, CertificateOptionsValidator validator, StoreOpener openStore) {
+    CertificateOptionsLoader(ProtectedReadOnlyCache passwords, Clock clock, KeyFileTrust trust, CertificateOptionsValidator validator,
+                             StoreOpener openStore) {
         this.passwords = passwords;
         this.clock = clock == null ? Clock.systemUTC() : clock;
+        this.trust = Objects.requireNonNull(trust, "trust");
         this.validator = validator;
         this.openStore = openStore;
     }
@@ -126,9 +168,15 @@ public final class CertificateOptionsLoader {
      *                                               required) was found, or a password is needed and
      *                                               the loader has no password source
      * @throws NoSuchElementException                the password source holds no secret by the name given
-     * @throws CryptographicException                a file isn't a certificate or key, the password is
-     *                                               wrong, or a store couldn't be opened
-     * @throws UncheckedIOException                  a file couldn't be read
+     * @throws CryptographicException                a file isn't a certificate or key, its password
+     *                                               encryption isn't one accepted, the password is
+     *                                               wrong or longer than {@link #MAX_PASSWORD_LENGTH},
+     *                                               or a store couldn't be opened
+     * @throws UncheckedIOException                  a file couldn't be read: it doesn't exist
+     *                                               (NoSuchFileException), its location isn't trusted
+     *                                               or this account may not read it
+     *                                               (AccessDeniedException), or it is longer than
+     *                                               {@link #MAX_FILE_BYTES} (FileTooLargeException)
      */
     public LoadedCertificate load(CertificateOptions options, String name) {
         validator.requireValid(name, options);
@@ -141,7 +189,7 @@ public final class CertificateOptionsLoader {
         if (maxLength.isEmpty() || maxLength.getAsInt() == 0)
             throw missingPassword(passwordName);
 
-        var password = new char[maxLength.getAsInt()];
+        var password = new char[passwordBufferLength(passwordName, maxLength.getAsInt())];
         try {
             var length = source.decrypt(passwordName, password);
             return openWithPassword(options, password, length);
@@ -212,8 +260,14 @@ public final class CertificateOptionsLoader {
                     return;
                 }
 
-                var password = new char[maxLength.getAsInt()];
+                char[] password;
                 CompletableFuture<Integer> decrypt;
+                try {
+                    password = new char[passwordBufferLength(passwordName, maxLength.getAsInt())];
+                } catch (RuntimeException e) {
+                    result.completeExceptionally(e);
+                    return;
+                }
                 try {
                     decrypt = source.decryptAsync(passwordName, password);
                 } catch (RuntimeException e) {
@@ -265,6 +319,15 @@ public final class CertificateOptionsLoader {
         if (passwords == null)
             throw new IllegalStateException("The certificate's key file has a password, but the loader was given no password source to read it from.");
         return passwords;
+    }
+
+    // The buffer the password is read into: as long as the source says the value may be, which is
+    // refused, before anything is allocated, when no password is that long.
+    private static int passwordBufferLength(String passwordName, int maxLength) {
+        if (maxLength < 0 || maxLength > MAX_PASSWORD_LENGTH)
+            throw new CryptographicException("The password source says the secret '" + passwordName + "' may be " + maxLength
+                    + " chars long; a password of at most " + MAX_PASSWORD_LENGTH + " is accepted.");
+        return maxLength;
     }
 
     private static NoSuchElementException missingPassword(String passwordName) {
@@ -353,14 +416,14 @@ public final class CertificateOptionsLoader {
         }
     }
 
-    private static LoadedCertificate fromProvider(LinuxOpenSslProviderOptions linux, boolean requirePrivateKey) {
+    private LoadedCertificate fromProvider(LinuxOpenSslProviderOptions linux, boolean requirePrivateKey) {
         if (requirePrivateKey)
             throw new UnsupportedOperationException("An OpenSSL provider's key can't be opened from Java.");
         var certificates = certificates(readFile(linux.getCertificateFile()), linux.getCertificateFile());
         return new LoadedCertificate(certificates.get(0), certificates, null);
     }
 
-    private static LoadedCertificate fromFile(CertificateFileOptions file, boolean requirePrivateKey, char[] password) {
+    private LoadedCertificate fromFile(CertificateFileOptions file, boolean requirePrivateKey, char[] password) {
         if (file.getFormat() == CertificateFileFormat.PKCS12)
             return fromPkcs12(file.getPath(), requirePrivateKey, password);
 
@@ -382,11 +445,13 @@ public final class CertificateOptionsLoader {
     // A PKCS#12 file's one key entry, else (it has none) its first certificate. A file with more than
     // one key entry is refused - which is meant isn't said, and KeyStore lists them in no set order -
     // and the key must be its certificate's. With no password it is opened with an empty one, as
-    // .NET opens one.
-    private static LoadedCertificate fromPkcs12(String path, boolean requirePrivateKey, char[] password) {
+    // .NET opens one. How the file is protected is checked before the JDK, which accepts anything,
+    // opens it.
+    private LoadedCertificate fromPkcs12(String path, boolean requirePrivateKey, char[] password) {
         var contents = readFile(path);
         var pfxPassword = password == null ? new char[0] : password;
         try {
+            Pkcs12Policy.requireProtected(contents, path);
             var keyStore = KeyStore.getInstance("PKCS12");
             keyStore.load(new ByteArrayInputStream(contents), pfxPassword);
 
@@ -448,11 +513,17 @@ public final class CertificateOptionsLoader {
         }
     }
 
-    private static byte[] readFile(String path) {
+    // The file's contents, read only from a trusted location and only up to MAX_FILE_BYTES; the
+    // caller zeroes them where they are secret.
+    private byte[] readFile(String path) {
         try {
-            return Files.readAllBytes(Path.of(path));
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            return TrustedFile.readAsync(Path.of(path), trust, MAX_FILE_BYTES).join();
+        } catch (CompletionException e) {
+            if (e.getCause() instanceof IOException io)
+                throw new UncheckedIOException(io);
+            if (e.getCause() instanceof RuntimeException runtime)
+                throw runtime;
+            throw e;
         }
     }
 

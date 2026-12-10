@@ -104,7 +104,8 @@
          hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
          hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, which read key
          files through it, hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
-         read secret files through it, and hkdfguard-pipeline and its four store writers, which
+         read secret files through it, hkdfguard-options-certificate and
+         hkdfguard-systemdcredentials, which read certificates and credentials through it, and hkdfguard-pipeline and its four store writers, which
          follow hkdfguard-cache-filepersecret's file-name rule)
          need Java 25 and override
          this: their native calls use the Foreign Function & Memory API, final only from Java 22. Building still needs JDK 25 (see the

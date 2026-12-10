@@ -19,9 +19,20 @@
   </description>
 
   <!--
-    Java 21: systemd-creds runs as a child process through ProcessBuilder, so nothing native is
-    called. Linux only at run time; the unit tests run anywhere, against a fake systemd-creds.
+    systemd-creds runs as a child process through ProcessBuilder. A loaded credential and an
+    encrypted credential file are read only from where no untrusted account could have written or
+    replaced them, through hkdfguard-securefile; applications grant hkdfguard-securefile and
+    hkdfguard-platform native access, as for a key wrapper that reads key files through it. Linux
+    only at run time; the unit tests run anywhere, against a fake systemd-creds.
   -->
+
+  <properties>
+    <!-- Java 25, like hkdfguard-securefile, which checks the files' locations through the FFM API.
+         The securefile and platform modules call the operating system, so they need native access
+         in this module's tests too. -->
+    <maven.compiler.release>25</maven.compiler.release>
+    <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>
+  </properties>
 
   <dependencies>
     <!-- ProtectedReadOnlyCache, Utf8Utility, ArrayUtility; and InvalidSecretDataException, Java's
@@ -29,6 +40,18 @@
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-cache</artifactId>
+    </dependency>
+    <!-- TrustedFile and KeyFileTrust: where a credential may be read from. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-securefile</artifactId>
+    </dependency>
+
+    <!-- WindowsTempDirectory: a folder the trust checks accept. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-test-support</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 </project>
