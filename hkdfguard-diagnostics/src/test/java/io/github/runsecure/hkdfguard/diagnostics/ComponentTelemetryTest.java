@@ -14,6 +14,7 @@ import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -70,8 +71,41 @@ class ComponentTelemetryTest {
 
         var span = single();
         assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
+        // Its type alone: a message may quote a secret's name, a path or a server's reply.
+        assertEquals("java.lang.IllegalStateException", span.getStatus().getDescription());
+        var event = span.getEvents().stream().filter(e -> e.getName().equals("exception")).findFirst().orElseThrow();
+        assertEquals(Map.of(AttributeKey.stringKey("exception.type"), "java.lang.IllegalStateException"), event.getAttributes().asMap());
+    }
+
+    @ParameterizedTest
+    @MethodSource("allComponents")
+    void recordException_WithSensitiveLoggingOn_RecordsTheWholeException(ComponentTelemetry component) {
+        component.setSensitiveLoggingEnabled(true);
+        try (var scope = component.startSpan("test-span")) {
+            scope.recordException(new IllegalStateException("boom", new java.io.IOException("inner")));
+        } finally {
+            component.setSensitiveLoggingEnabled(false);
+        }
+
+        var span = single();
+        assertEquals(StatusCode.ERROR, span.getStatus().getStatusCode());
         assertEquals("boom", span.getStatus().getDescription());
-        assertTrue(span.getEvents().stream().anyMatch(e -> e.getName().equals("exception")));
+        var event = span.getEvents().stream().filter(e -> e.getName().equals("exception")).findFirst().orElseThrow();
+        assertEquals("boom", event.getAttributes().get(AttributeKey.stringKey("exception.message")));
+        assertTrue(event.getAttributes().get(AttributeKey.stringKey("exception.stacktrace")).contains("inner"));
+    }
+
+    @Test
+    void recordException_NamesTheCausesByType_AndKeepsEveryMessageOut() {
+        try (var scope = HkdfGuardTelemetry.CACHE.startSpan("test-span")) {
+            scope.recordException(new IllegalStateException("secret 'prod/db-password' was refused", new java.io.IOException("/etc/hkdfguard/dek-v3.bin")));
+        }
+
+        var span = single();
+        assertEquals("java.lang.IllegalStateException, caused by java.io.IOException", span.getStatus().getDescription());
+        var recorded = span.getStatus().getDescription() + span.getEvents() + span.getAttributes();
+        assertFalse(recorded.contains("db-password"), recorded);
+        assertFalse(recorded.contains("dek-v3"), recorded);
     }
 
     @ParameterizedTest

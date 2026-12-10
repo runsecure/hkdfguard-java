@@ -7,6 +7,7 @@ import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenProvider;
@@ -272,11 +273,11 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
             var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
             if (mismatch != null)
                 throw new VaultRequestException("Vault refused to read '" + path + "': HTTP 404: the engine is KV version 2, but this cache"
-                        + " reads it as version 1; set the options' kvVersion to V2. Vault warned: " + mismatch, status);
+                        + " reads it as version 1; set the options' kvVersion to V2. Vault warned: " + LogText.quote(mismatch, 512), status);
             return;
         }
 
-        var detail = errors != null && !errors.isEmpty() ? ": " + String.join("; ", errors) : "";
+        var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
         throw new VaultRequestException("Vault refused to read '" + path + "': HTTP " + status + detail, status);
     }
 

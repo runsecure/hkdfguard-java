@@ -6,6 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -103,17 +104,35 @@ public final class VaultHttp {
     public static String apiBase(URI address, String carried, boolean allowLoopbackHttp) {
         Objects.requireNonNull(address, "address");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " isn't absolute, e.g. https://vault.example.com:8200.");
 
         var scheme = address.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("https") && !(scheme.equals("http") && allowLoopbackHttp && isLoopback(address.getHost())))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only with "
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " must be https; http is allowed only with "
                     + "allowLoopbackHttp, on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), since "
                     + "every request carries " + carried + ".");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " must not hold credentials, a query or a fragment.");
 
         return scheme + "://" + address.getRawAuthority() + trimTrailingSlashes(address.getRawPath()) + "/v1/";
+    }
+
+    /**
+     * address as a message may quote it: its scheme, host and port alone, in quotes. Never its
+     * credentials, nor its path, query or fragment, any of which may hold one - a refused address
+     * such as https://user:password@vault:8200 must not put the password in a log. An address with
+     * no host to show is quoted only when nothing in it could be a credential.
+     */
+    static String shown(URI address) {
+        if (address.getScheme() != null && address.getHost() != null) {
+            var port = address.getPort();
+            return "'" + LogText.quote(address.getScheme().toLowerCase(Locale.ROOT) + "://" + address.getHost() + (port >= 0 ? ":" + port : ""), 300) + "'";
+        }
+
+        var text = address.toString();
+        return text.indexOf('@') < 0 && text.indexOf('?') < 0 && text.indexOf('#') < 0
+                ? "'" + LogText.quote(text, 300) + "'"
+                : "(not shown: it may hold credentials)";
     }
 
     /** path without the '/'s it ends in; "" for null. */

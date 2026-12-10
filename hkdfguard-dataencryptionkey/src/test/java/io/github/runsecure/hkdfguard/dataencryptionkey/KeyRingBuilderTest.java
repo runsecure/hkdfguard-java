@@ -386,7 +386,7 @@ class KeyRingBuilderTest {
             assertEquals(1, warnings.size());
             assertEquals(Level.WARN, warnings.getFirst().level());
             var refuseAt = ((DataEncryptionKeyImpl) ring.get(1)).getDeadline().refuseAt();
-            assertEquals("Key file '" + path + "' (version 1) stops encrypting at " + ISO_MILLIS.format(refuseAt)
+            assertEquals("Key file (path withheld) (version 1) stops encrypting at " + ISO_MILLIS.format(refuseAt)
                     + ", when it reaches its maximum age; deploy a new key file at a higher version before then.", warnings.getFirst().message());
 
             assertEquals("still fine", roundTrip(ring.createProtector("aging"), "still fine"));
@@ -419,7 +419,7 @@ class KeyRingBuilderTest {
                 assertEquals(1, expired.size());
                 assertEquals(Level.ERROR, expired.getFirst().level());
                 assertTrue(expired.getFirst().markers().contains(HkdfGuardLog.CRITICAL));
-                assertEquals("Key file '" + path + "' (version 1) has passed its maximum age and no longer encrypts; values under it still decrypt. "
+                assertEquals("Key file (path withheld) (version 1) has passed its maximum age and no longer encrypts; values under it still decrypt. "
                         + "Deploy a new key file at a higher version.", expired.getFirst().message());
                 assertTrue(withEventId(logger, HkdfGuardLog.KEY_FILE_AGE_WARNING).isEmpty());
 

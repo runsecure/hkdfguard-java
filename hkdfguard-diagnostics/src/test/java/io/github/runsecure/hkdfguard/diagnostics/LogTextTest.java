@@ -1,0 +1,57 @@
+package io.github.runsecure.hkdfguard.diagnostics;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/** Text from outside the library, as a message may quote it. */
+class LogTextTest {
+    @ParameterizedTest
+    @ValueSource(strings = {"", "db-password", "prod/app/Db_Password.v2", "projects/123/secrets/item/versions/7", "caf\u00e9 \u65e5\u672c\u8a9e", "a b\ud83d\ude00c"})
+    void ordinaryText_IsQuotedAsItIs(String text) {
+        assertEquals(text, LogText.quote(text));
+    }
+
+    @Test
+    void charactersThatCouldForgeOrHideALogLine_AreReplaced() {
+        assertEquals("name??2026-01-01 ERROR forged", LogText.quote("name\r\n2026-01-01 ERROR forged"));
+        assertEquals("a?b?c?d", LogText.quote("a\tb\u0000c\u001bd"));
+        assertEquals("a?b?c", LogText.quote("a\u2028b\u2029c")); // line and paragraph separators
+        assertEquals("a?b?c?d", LogText.quote("a\u202eb\u2066c\u200bd")); // bidirectional override, isolate, zero width
+        assertEquals("a?b", LogText.quote("a\u0085b")); // next line
+        assertEquals("a?b", LogText.quote("a\ue000b")); // private use
+        assertEquals("a?b", LogText.quote("a\ud800b")); // an unpaired surrogate
+    }
+
+    @Test
+    void longText_IsCut_AndSaysHowLongItWas() {
+        var text = "x".repeat(LogText.MAX_QUOTED_LENGTH + 1);
+
+        var quoted = LogText.quote(text);
+
+        assertEquals("x".repeat(LogText.MAX_QUOTED_LENGTH) + "... (" + text.length() + " characters)", quoted);
+        assertEquals("x".repeat(LogText.MAX_QUOTED_LENGTH), LogText.quote("x".repeat(LogText.MAX_QUOTED_LENGTH)));
+        assertTrue(LogText.quote("y".repeat(10_000_000)).length() < 200);
+        assertEquals("abc... (6 characters)", LogText.quote("abcdef", 3));
+        assertEquals("... (3 characters)", LogText.quote("abc", 0));
+    }
+
+    @Test
+    void aCut_NeverSplitsASurrogatePair() {
+        var quoted = LogText.quote("ab\ud83d\ude00cd", 3);
+
+        assertEquals("ab... (6 characters)", quoted);
+        assertFalse(quoted.chars().anyMatch(c -> Character.isSurrogate((char) c)));
+    }
+
+    @Test
+    void null_IsQuotedAsNull_AndANegativeLengthIsRefused() {
+        assertEquals("null", LogText.quote(null));
+        assertThrows(IllegalArgumentException.class, () -> LogText.quote("x", -1));
+    }
+}

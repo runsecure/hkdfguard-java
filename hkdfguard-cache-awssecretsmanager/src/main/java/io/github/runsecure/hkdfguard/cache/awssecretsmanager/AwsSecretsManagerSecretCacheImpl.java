@@ -8,6 +8,7 @@ import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -180,7 +181,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
     // capture handed over.
     private static void ensureNamed(String name, GetSecretValueResponse response) {
         if (!name.equals(response.name()))
-            throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with '" + response.name() + "'.");
+            throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with '" + LogText.quote(response.name()) + "'.");
     }
 
     // A successful response whose body never passed through the capture would hold the secret, and

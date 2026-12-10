@@ -17,6 +17,7 @@ import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.CacheMetrics;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
@@ -388,14 +389,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
                 var name = reader.getString();
                 if (!FilePerSecretCacheImpl.isValidName(name))
-                    throw invalid("names a secret '" + name + "', which isn't a secret's name");
+                    throw invalid("names a secret '" + LogText.quote(name) + "', which isn't a secret's name");
 
                 reader.read();
                 var encrypted = reader.token() == Token.STRING ? reader.getString().strip() : "";
                 if (encrypted.isEmpty())
-                    throw invalid("holds no value for '" + name + "': each must be a non-empty string");
+                    throw invalid("holds no value for '" + LogText.quote(name) + "': each must be a non-empty string");
                 if (parsed.putIfAbsent(name, formatProvider.parse(encrypted)) != null)
-                    throw invalid("names '" + name + "' more than once");
+                    throw invalid("names '" + LogText.quote(name) + "' more than once");
             }
 
             // Anything after the object - a second value, stray text - throws here.

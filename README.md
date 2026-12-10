@@ -101,6 +101,20 @@ int length = protector.decrypt(encrypted, result);
   `IllegalStateException`, `KeyNotFoundException` -> `NoSuchElementException`, `FormatException` ->
   `EncryptedFormatException`; `CryptographicException` and `AuthenticationTagMismatchException` keep
   their names.
+  One difference: `DataProtector.decrypt` reports a value whose key version the ring doesn't hold
+  as an `AuthenticationTagMismatchException` (the `NoSuchElementException` is its cause), the same
+  error a tampered value gets, so whoever submits values can't learn which versions exist. Don't
+  return the cause, or how long the failure took, to that caller. `KeyRing.get` and the caches
+  still throw `NoSuchElementException`.
+- **Logs and spans** carry an exception's type and stack trace but not its message while sensitive
+  logging is off (the default): the logged exception is a `RedactedException` naming the type and
+  its causes' types, and a span gets only `exception.type`. Messages can quote secret names, file
+  paths and what a remote service answered. `setSensitiveLoggingEnabled(true)` on any
+  `HkdfGuardTelemetry` component logs exceptions whole, and puts key file paths back in the key
+  file age messages. Exceptions thrown to your code are unchanged. Names and server text quoted in
+  messages are cut to 128 characters (`LogText.quote`) with control and invisible characters
+  replaced by `?`; `VaultResponse.toString()` omits `data`, and `JsonValue.toString()` says only
+  what kind of value it is - use `toJson()` for its text.
 - **Memory hygiene**: the JVM has no pinned or stack allocation for arrays, so zeroing erases the
   live copy of a secret but not copies a compacting GC may have left. Native KMS buffers are
   off-heap and zeroed before release. BouncyCastle's AES cipher also keeps an expanded key schedule,

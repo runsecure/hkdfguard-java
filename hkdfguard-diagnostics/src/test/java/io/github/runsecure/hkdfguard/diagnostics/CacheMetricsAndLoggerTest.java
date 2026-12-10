@@ -1,7 +1,10 @@
 package io.github.runsecure.hkdfguard.diagnostics;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -81,7 +84,8 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertEquals(2, entry.eventId());
         assertEquals("hkdfguard.cache.add failed.", entry.message());
-        assertSame(failure, entry.exception());
+        assertEquals("java.lang.IllegalStateException", assertInstanceOf(RedactedException.class, entry.exception()).getMessage());
+        assertArrayEquals(failure.getStackTrace(), entry.exception().getStackTrace());
     }
 
     @Test
@@ -95,7 +99,8 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertEquals(3, entry.eventId());
         assertEquals("Background key refresh failed (2 consecutive). Policy: fail closed after 3 consecutive failures.", entry.message());
-        assertSame(failure, entry.exception());
+        assertEquals("java.lang.IllegalStateException", assertInstanceOf(RedactedException.class, entry.exception()).getMessage());
+        assertArrayEquals(failure.getStackTrace(), entry.exception().getStackTrace());
     }
 
     @Test
@@ -146,7 +151,8 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertEquals(7, entry.eventId());
         assertEquals("Ephemeral key rotation failed; version 7 stays current until the next attempt.", entry.message());
-        assertSame(failure, entry.exception());
+        assertEquals("java.lang.IllegalStateException", assertInstanceOf(RedactedException.class, entry.exception()).getMessage());
+        assertArrayEquals(failure.getStackTrace(), entry.exception().getStackTrace());
     }
 
     @Test
@@ -174,10 +180,47 @@ class CacheMetricsAndLoggerTest {
         var entry = single(logger);
         assertEquals(Level.WARN, entry.level());
         assertEquals(12, entry.eventId());
-        assertEquals("Key file '/etc/dek-v3.bin' (version 3) stops encrypting at 2027-01-02T03:04:05.000Z, when it reaches its maximum age; "
+        assertEquals("Key file (path withheld) (version 3) stops encrypting at 2027-01-02T03:04:05.000Z, when it reaches its maximum age; "
                 + "deploy a new key file at a higher version before then.", entry.message());
+        assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 12, AttributeNames.KEY_VERSION, 3), entry.keyValues());
+    }
+
+    @Test
+    void theKeyFileMessages_NameTheFileOnlyWithSensitiveLoggingOn() {
+        var logger = new RecordingLogger();
+        HkdfGuardTelemetry.DATA_PROTECTION.setSensitiveLoggingEnabled(true);
+        try {
+            HkdfGuardLog.keyFileAgeWarning(logger, 3, "/etc/dek-v3.bin", Instant.parse("2027-01-02T03:04:05Z"));
+            HkdfGuardLog.keyFileExpired(logger, 3, "/etc/dek\n-v3.bin");
+        } finally {
+            HkdfGuardTelemetry.DATA_PROTECTION.setSensitiveLoggingEnabled(false);
+        }
+
+        var warning = logger.entries().get(0);
+        assertEquals("Key file '/etc/dek-v3.bin' (version 3) stops encrypting at 2027-01-02T03:04:05.000Z, when it reaches its maximum age; "
+                + "deploy a new key file at a higher version before then.", warning.message());
         assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 12, AttributeNames.KEY_VERSION, 3, AttributeNames.KEY_FILE_PATH, "/etc/dek-v3.bin"),
-                entry.keyValues());
+                warning.keyValues());
+        // A path can't break the line it is quoted in.
+        assertEquals("Key file '/etc/dek?-v3.bin' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. "
+                + "Deploy a new key file at a higher version.", logger.entries().get(1).message());
+    }
+
+    @Test
+    void anException_IsLoggedWhole_OnlyWithSensitiveLoggingOn() {
+        var logger = new RecordingLogger();
+        var failure = new IllegalStateException("secret 'prod/db-password' was refused");
+
+        HkdfGuardLog.operationFailed(logger, "hkdfguard.cache.add", failure);
+        HkdfGuardTelemetry.KEY_WRAPPING.setSensitiveLoggingEnabled(true);
+        try {
+            HkdfGuardLog.operationFailed(logger, "hkdfguard.cache.add", failure);
+        } finally {
+            HkdfGuardTelemetry.KEY_WRAPPING.setSensitiveLoggingEnabled(false);
+        }
+
+        assertFalse(logger.entries().get(0).exception().toString().contains("db-password"));
+        assertSame(failure, logger.entries().get(1).exception());
     }
 
     @Test
@@ -190,10 +233,9 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertTrue(entry.markers().contains(HkdfGuardLog.CRITICAL));
         assertEquals(13, entry.eventId());
-        assertEquals("Key file '/etc/dek-v3.bin' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. "
+        assertEquals("Key file (path withheld) (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. "
                 + "Deploy a new key file at a higher version.", entry.message());
-        assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 13, AttributeNames.KEY_VERSION, 3, AttributeNames.KEY_FILE_PATH, "/etc/dek-v3.bin"),
-                entry.keyValues());
+        assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 13, AttributeNames.KEY_VERSION, 3), entry.keyValues());
     }
 
     @Test

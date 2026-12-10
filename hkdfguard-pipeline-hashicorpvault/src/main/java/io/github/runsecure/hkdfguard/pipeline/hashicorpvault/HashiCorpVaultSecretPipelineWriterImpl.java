@@ -4,6 +4,7 @@ import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenSource;
@@ -255,11 +256,11 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
                 if (mismatch != null)
                     throw new VaultRequestException("Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
                             + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2."
-                            + " Vault warned: " + mismatch, status);
+                            + " Vault warned: " + LogText.quote(mismatch, 512), status);
                 return Map.of();
             }
 
-            var detail = errors != null && !errors.isEmpty() ? ": " + String.join("; ", errors) : "";
+            var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
             throw new VaultRequestException("Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status) + detail, status);
         }
     }

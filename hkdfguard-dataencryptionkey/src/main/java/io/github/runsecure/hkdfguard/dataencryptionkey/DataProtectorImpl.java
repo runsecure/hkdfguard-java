@@ -1,6 +1,8 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
+import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
@@ -11,6 +13,7 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 
 /**
@@ -82,7 +85,7 @@ final class DataProtectorImpl implements DataProtector {
 
             try {
                 var value = formatProvider.parse(encrypted);
-                var key = keyRing.get(value.keyVersion());
+                var key = keyFor(value.keyVersion());
 
                 // AEAD ciphertext is always at least as long as the plaintext it encloses, so the
                 // value's length is a safe upper bound for the decrypted UTF-8 byte count.
@@ -97,5 +100,17 @@ final class DataProtectorImpl implements DataProtector {
     @Override
     public int getMaxDecryptedLength(CharSequence encrypted) {
         return formatProvider.getMaxDecryptedLength(encrypted);
+    }
+
+    // The key a value names - or, when the ring holds none for that version, the failure a value
+    // under the wrong key gives. Whoever hands in values and sees how they fail would otherwise
+    // learn which versions this process holds, and when an ephemeral key was retired, by trying
+    // each. The reason stays with the failure as its cause, for whoever reads the stack trace.
+    private DataEncryptionKey keyFor(int version) {
+        try {
+            return keyRing.get(version);
+        } catch (NoSuchElementException e) {
+            throw new AuthenticationTagMismatchException(e);
+        }
     }
 }

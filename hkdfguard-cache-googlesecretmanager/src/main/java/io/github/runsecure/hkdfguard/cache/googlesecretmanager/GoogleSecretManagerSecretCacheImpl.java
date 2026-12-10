@@ -21,6 +21,7 @@ import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.grpc.ManagedChannelBuilder;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -308,7 +309,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
-            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
+            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + LogText.quote(reported) + "'.");
 
         if (!response.hasPayload())
             return;

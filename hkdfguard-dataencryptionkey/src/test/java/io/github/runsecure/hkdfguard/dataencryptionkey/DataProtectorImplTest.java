@@ -3,6 +3,8 @@ package io.github.runsecure.hkdfguard.dataencryptionkey;
 import static io.github.runsecure.hkdfguard.dataencryptionkey.TestKeys.utf8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -85,12 +87,24 @@ class DataProtectorImplTest {
     }
 
     @Test
-    void decrypt_ForAnUnregisteredVersion_ThrowsNoSuchElement() {
+    void decrypt_ForAnUnregisteredVersion_FailsAsATamperedValueDoes() {
         try (var ring = ringWithOneKey()) {
             var protector = ring.createProtector("purpose");
-            var tampered = protector.encrypt("hello").replace("::v1::", "::v99::");
+            var token = protector.encrypt("hello");
+            var unknownVersion = token.replace("::v1::", "::v99::");
+            // One error for both, so that whoever submits a value can't learn from the failure
+            // which versions the ring holds.
+            var unknown = assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(unknownVersion, new char[16]));
+            var mismatch = assertThrows(AuthenticationTagMismatchException.class,
+                    () -> ring.createProtector("another purpose").decrypt(token, new char[16]));
+            assertEquals(mismatch.getMessage(), unknown.getMessage());
+            assertEquals(mismatch.getClass(), unknown.getClass());
+            assertFalse(unknown.getMessage().contains("99"));
 
-            assertThrows(NoSuchElementException.class, () -> protector.decrypt(tampered, new char[16]));
+            // The cause still says which it was, for whoever holds the exception itself.
+            assertInstanceOf(NoSuchElementException.class, unknown.getCause());
+            // The ring itself, which is no one's oracle, still names a version it lacks.
+            assertThrows(NoSuchElementException.class, () -> ring.get(99));
         }
     }
 

@@ -205,16 +205,16 @@ class GoDurationAndJsonTest {
     }
 
     @Test
-    void toString_IsCompactJson_AndEqualityIsStructural() {
+    void toJson_IsCompactJson_AndEqualityIsStructural() {
         var text = "{\"s\":\"a\\\"b\\n\u00e9\",\"n\":-1.5e3,\"l\":[true,false,null],\"o\":{}}";
         var json = JsonValue.parse(" " + text + " ");
 
-        assertEquals(text.replace("\\u00e9", "\u00e9"), json.toString());
-        assertEquals(json, JsonValue.parse(json.toString()));
+        assertEquals(text.replace("\\u00e9", "\u00e9"), json.toJson());
+        assertEquals(json, JsonValue.parse(json.toJson()));
         assertEquals(json.hashCode(), JsonValue.parse(text).hashCode());
         assertNotEquals(json, JsonValue.parse("{}"));
-        assertEquals("\"x\"", JsonValue.of("x").toString());
-        assertEquals("null", JsonValue.NULL.toString());
+        assertEquals("\"x\"", JsonValue.of("x").toJson());
+        assertEquals("null", JsonValue.NULL.toJson());
     }
 
     @Test

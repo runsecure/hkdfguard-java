@@ -27,4 +27,16 @@ public record VaultResponse<T>(
         List<String> warnings,
         VaultResponseAuth auth,
         VaultResponseWrapInfo wrapInfo) {
+    /**
+     * The response without its contents: data is what a secret engine returned - a KV secret's
+     * values, a transit plaintext, generated credentials - so only whether there is any is said,
+     * and a response can be logged. The tokens in auth and wrapInfo are held protected, and show as
+     * that.
+     */
+    @Override
+    public String toString() {
+        return "VaultResponse[requestId=" + requestId + ", leaseId=" + leaseId + ", leaseDuration=" + leaseDuration
+                + ", renewable=" + renewable + ", data=" + (data == null ? "null" : "(not shown)") + ", warnings=" + warnings
+                + ", auth=" + auth + ", wrapInfo=" + wrapInfo + "]";
+    }
 }

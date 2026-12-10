@@ -247,7 +247,7 @@ public final class JsonValue {
             case NULL -> null;
             case STRING, NUMBER -> text;
             case BOOLEAN -> bool ? "true" : "false";
-            default -> toString();
+            default -> toJson();
         };
     }
 
@@ -385,12 +385,28 @@ public final class JsonValue {
         };
     }
 
-    /** This value as compact JSON text. */
-    @Override
-    public String toString() {
+    /**
+     * This value as compact JSON text - which, for a value read from a secret engine's response, is
+     * the secret itself, as a String. Asked for by name, so it is never what a log statement or a
+     * string concatenation gets by accident: {@link #toString()} is.
+     */
+    public String toJson() {
         var buffer = new SecureBuffer();
         writeTo(new JsonWriter(buffer));
         return new String(buffer.array(), 0, buffer.length(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * What kind of value this is, and for an object or array how many members or elements it holds
+     * - never the value, which may be a secret. {@link #toJson()} gives its JSON text.
+     */
+    @Override
+    public String toString() {
+        return switch (kind) {
+            case OBJECT -> "JsonValue[object, " + members.size() + (members.size() == 1 ? " member]" : " members]");
+            case ARRAY -> "JsonValue[array, " + elements.size() + (elements.size() == 1 ? " element]" : " elements]");
+            default -> "JsonValue[" + kind.name().toLowerCase(java.util.Locale.ROOT) + "]";
+        };
     }
 
     @Override

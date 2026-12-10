@@ -5,11 +5,13 @@ import static io.github.runsecure.hkdfguard.dataencryptionkey.Futures.sleep;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
@@ -19,6 +21,7 @@ import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProvid
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import java.nio.file.Files;
@@ -213,7 +216,7 @@ class EphemeralKeyRotationTest {
 
             var failures = withEventId(logger, HkdfGuardLog.EPHEMERAL_KEY_ROTATION_FAILED);
             assertEquals(1, failures.size());
-            assertSame(linkage, failures.getFirst().exception());
+            assertEquals("java.lang.LinkageError", assertInstanceOf(RedactedException.class, failures.getFirst().exception()).getMessage());
             assertTrue(withEventId(logger, HkdfGuardLog.BACKGROUND_TASK_TERMINATED).isEmpty());
             assertTrue(ring.getCurrentVersion() >= 2, "a later interval should have rotated");
         }
@@ -234,7 +237,7 @@ class EphemeralKeyRotationTest {
             assertEquals(1, ring.getCurrentVersion());
             var failures = withEventId(logger, HkdfGuardLog.EPHEMERAL_KEY_ROTATION_FAILED);
             assertEquals(1, failures.size());
-            assertSame(oom, failures.getFirst().exception());
+            assertEquals("java.lang.OutOfMemoryError", assertInstanceOf(RedactedException.class, failures.getFirst().exception()).getMessage());
         }
     }
 
@@ -282,7 +285,7 @@ class EphemeralKeyRotationTest {
 
             // Version 1 was superseded long ago and is gone - from the ring and from memory.
             assertTrue(ring.find(1).isEmpty());
-            assertThrows(NoSuchElementException.class, () -> protector.decrypt(underV1, new char[64]));
+            assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(underV1, new char[64]));
             assertTrue(withEventId(logger, HkdfGuardLog.EPHEMERAL_KEY_RETIRED).stream().anyMatch(e -> e.message().contains("version 1 ")));
             CryptoProvider first = factory.createdProviders.getFirst();
             assertThrows(IllegalStateException.class, () -> first.encrypt(new byte[1], new byte[64]));
@@ -413,7 +416,8 @@ class EphemeralKeyRotationTest {
             assertFalse(rotated);
             assertFalse(created.get());
             assertEquals(Integer.MAX_VALUE, ring.getCurrentVersion());
-            assertTrue(logger.entries().getFirst().exception().getMessage().contains("no higher version"));
+            // Logged by its type alone: sensitive logging is off.
+            assertEquals("java.lang.IllegalStateException", logger.entries().getFirst().exception().getMessage());
             assertFalse(ring.rotateEphemeralKey(creating(new TestKeys.TrackingKey()), null, RUNNING));
         }
     }

@@ -74,8 +74,26 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     // A token lookup answers with the token itself as data.id - one the caller already holds (its
     // own, or the one it sent). Left out unread, so it never becomes a String; the token auth method
     // is always mounted at auth/token.
-    private static final java.util.Set<String> TOKEN_LOOKUP_PATHS = java.util.Set.of("/v1/auth/token/lookup", "/v1/auth/token/lookup-self");
+    private static final java.util.Set<String> TOKEN_LOOKUP_SUFFIXES = java.util.Set.of("/auth/token/lookup", "/auth/token/lookup-self");
     private static final java.util.Set<String> TOKEN_LOOKUP_OMITTED = java.util.Set.of("id");
+
+    /**
+     * Whether a request to path is a token lookup, however the path is written: with a namespace
+     * before auth/ (/v1/team-a/auth/token/lookup-self), or with '/'s after it, as Vault accepts
+     * both. Matched by how the path ends, since a namespace can't be told from any other prefix; so
+     * the {@code id} member is also left out of data read from any other path that ends the same
+     * way - a KV version 1 secret stored at .../auth/token/lookup, say.
+     */
+    static boolean isTokenLookup(String path) {
+        var end = path.length();
+        while (end > 0 && path.charAt(end - 1) == '/')
+            end--;
+        for (var suffix : TOKEN_LOOKUP_SUFFIXES) {
+            if (end >= suffix.length() && path.startsWith("/v1/") && path.regionMatches(end - suffix.length(), suffix, 0, suffix.length()))
+                return true;
+        }
+        return false;
+    }
 
     /**
      * The largest response body read, in bytes: 32 MiB, Vault's own default limit on a request. A
@@ -722,7 +740,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                 throw VaultResponseException.create(status, content.array(), content.length(), sent.request().method(), sent.request().uri());
 
             return VaultResponseReader.read(content.array(), content.length(), tokenProtector, reader,
-                    TOKEN_LOOKUP_PATHS.contains(path) ? TOKEN_LOOKUP_OMITTED : java.util.Set.of());
+                    isTokenLookup(path) ? TOKEN_LOOKUP_OMITTED : java.util.Set.of());
         }
     }
 
@@ -838,9 +856,9 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     private static void checkRedirectOrigin(URI origin, VaultClientOptions options) {
         var scheme = origin.getScheme() == null ? "" : origin.getScheme().toLowerCase(Locale.ROOT);
         if (!origin.isAbsolute() || origin.isOpaque() || origin.getHost() == null || origin.getRawUserInfo() != null)
-            throw new IllegalArgumentException("The redirect origin '" + origin + "' isn't scheme://host[:port], e.g. https://vault-2.example.com:8200.");
+            throw new IllegalArgumentException("The redirect origin " + VaultHttp.shown(origin) + " isn't scheme://host[:port], e.g. https://vault-2.example.com:8200.");
         if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(origin.getHost(), options)))
-            throw new IllegalArgumentException("The redirect origin '" + origin + "' must be https; http is allowed only with allowLoopbackHttp on"
+            throw new IllegalArgumentException("The redirect origin " + VaultHttp.shown(origin) + " must be https; http is allowed only with allowLoopbackHttp on"
                     + " a loopback IP address, or with allowUnencryptedHttp, since a redirect carries the token.");
     }
 
@@ -984,16 +1002,16 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var address = options.address();
         var scheme = address.getScheme() == null ? "" : address.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("unix"))
-            throw new IllegalArgumentException("Vault's address '" + address + "' is a unix socket, which java.net.http can't connect to: "
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " is a unix socket, which java.net.http can't connect to: "
                     + "reach Vault (or its agent) over https, or http on loopback with allowLoopbackHttp.");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " isn't absolute, e.g. https://vault.example.com:8200.");
         if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(address.getHost(), options)))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only with allowLoopbackHttp "
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " must be https; http is allowed only with allowLoopbackHttp "
                     + "on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), or with allowUnencryptedHttp, "
                     + "since every request carries a token.");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " must not hold credentials, a query or a fragment.");
 
         return scheme + "://" + address.getRawAuthority() + VaultHttp.trimTrailingSlashes(address.getRawPath());
     }

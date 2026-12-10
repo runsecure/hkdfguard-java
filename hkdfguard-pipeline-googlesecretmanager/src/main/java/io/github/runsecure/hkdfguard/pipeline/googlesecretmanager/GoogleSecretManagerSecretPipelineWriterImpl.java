@@ -19,6 +19,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
 import io.grpc.ManagedChannelBuilder;
@@ -307,7 +308,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
-            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
+            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + LogText.quote(reported) + "'.");
 
         if (!response.hasPayload())
             return;

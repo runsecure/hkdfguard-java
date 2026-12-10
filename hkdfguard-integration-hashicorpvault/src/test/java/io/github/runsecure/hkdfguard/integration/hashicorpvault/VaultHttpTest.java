@@ -76,7 +76,9 @@ class VaultHttpTest {
         "https://user:pass@vault.example.com", "https://vault.example.com/?q=1", "https://vault.example.com/#f", "vault.example.com"})
     void apiBase_RefusesAnAddressThatWouldExposeTheToken(String address) {
         var e = assertThrows(IllegalArgumentException.class, () -> VaultHttp.apiBase(URI.create(address), "a token and DEKs"));
-        assertTrue(e.getMessage().contains(address), e.getMessage());
+        // Named by its scheme, host and port: never by credentials, a path, a query or a fragment.
+        assertTrue(e.getMessage().contains(VaultHttp.shown(URI.create(address))), e.getMessage());
+        assertFalse(e.getMessage().contains("pass@"), e.getMessage());
     }
 
     @Test

@@ -48,4 +48,14 @@ public final class HkdfGuardTelemetry {
     public static void setOpenTelemetry(OpenTelemetry instance) {
         openTelemetry = instance;
     }
+
+    /**
+     * Whether sensitive logging is on for any component - Root's flag (which Cache, DataProtection
+     * and EncryptedConfiguration share), the AES-GCM crypto provider's, or key wrapping's. What
+     * isn't tied to one component - an exception recorded on a span, or logged - is given in full
+     * while it is, and by type only while it isn't.
+     */
+    public static boolean isAnySensitiveLoggingEnabled() {
+        return ROOT.isSensitiveLoggingEnabled() || CRYPTO_PROVIDER_AES_GCM256.isSensitiveLoggingEnabled() || KEY_WRAPPING.isSensitiveLoggingEnabled();
+    }
 }

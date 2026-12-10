@@ -15,6 +15,7 @@ import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.MetricNames;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
@@ -214,6 +215,19 @@ class ProtectedCacheImplTest {
     private final RecordingLogger logger = new RecordingLogger();
 
     @Test
+    void aNameQuotedInAMessage_CantForgeALogLine_OrFillOne() {
+        var cache = new ProtectedCacheImpl(ring, logger);
+        cache.add("item\r\n2026-01-01 ERROR forged", utf8("first"));
+        cache.add("n".repeat(100_000), utf8("first"));
+
+        var forged = assertThrows(IllegalArgumentException.class, () -> cache.add("item\r\n2026-01-01 ERROR forged", utf8("second")));
+        var huge = assertThrows(IllegalArgumentException.class, () -> cache.add("n".repeat(100_000), utf8("second")));
+
+        assertEquals("An item with the name 'item??2026-01-01 ERROR forged' has already been added.", forged.getMessage());
+        assertEquals("An item with the name '" + "n".repeat(128) + "... (100000 characters)' has already been added.", huge.getMessage());
+    }
+
+    @Test
     void aFailedWrite_LogsOperationFailedWithTheException() {
         var cache = new ProtectedCacheImpl(ring, logger);
         cache.add("item", utf8("first"));
@@ -227,7 +241,7 @@ class ProtectedCacheImplTest {
         assertEquals(4, errors.size());
         errors.forEach(e -> {
             assertEquals(HkdfGuardLog.OPERATION_FAILED, e.eventId());
-            assertInstanceOf(IllegalArgumentException.class, e.exception());
+            assertEquals(IllegalArgumentException.class.getName(), assertInstanceOf(RedactedException.class, e.exception()).getMessage());
         });
     }
 

@@ -9,6 +9,7 @@ import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
@@ -202,7 +203,7 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
 
             if (ids != 1 || !KeyVaultResponses.names(id, name)) {
                 throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
-                        + (ids == 0 ? "a secret that has no identifier." : ids > 1 ? "more than one identifier." : "'" + id + "'."));
+                        + (ids == 0 ? "a secret that has no identifier." : ids > 1 ? "more than one identifier." : "'" + LogText.quote(id, 512) + "'."));
             }
         } catch (JsonReader.Malformed e) {
             // Not chained: what the reader rejected may be in the secret.

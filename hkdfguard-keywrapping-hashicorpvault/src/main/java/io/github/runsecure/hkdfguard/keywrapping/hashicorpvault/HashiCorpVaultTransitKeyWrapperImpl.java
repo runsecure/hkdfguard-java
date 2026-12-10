@@ -6,6 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.LocalKeyGeneration;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
 import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenSource;
@@ -595,7 +596,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
             }
 
             var errors = VaultHttp.readErrors(buffer, length);
-            var detail = errors != null && !errors.isEmpty() ? ": " + String.join("; ", errors) : "";
+            var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
             throw new VaultRequestException("Vault answered " + status + VaultHttp.reasonPhrase(status) + detail, status);
         } finally {
             if (!returned)

@@ -14,7 +14,12 @@ import org.slf4j.MarkerFactory;
  * on it exactly as on a .NET EventId. A null logger is accepted and ignored.
  * <p>
  * Mirrors logSensitiveOperation/recordException's gating: {@link #sensitiveOperationLogged} is only
- * worth calling when sensitive logging is enabled, while failures are always worth logging.
+ * worth calling when sensitive logging is enabled, while failures are always worth logging - but
+ * while sensitive logging is off for every component
+ * ({@link HkdfGuardTelemetry#isAnySensitiveLoggingEnabled()}) a failure is logged as a
+ * {@link RedactedException}: the exception's type, its causes' types and its stack trace, without
+ * their messages, which name secrets, key files and Vault paths and can quote text a remote service
+ * sent. A key file's path is left out of the key-file age entries likewise.
  */
 public final class HkdfGuardLog {
     /** The key-value every entry carries its event id under. */
@@ -47,6 +52,16 @@ public final class HkdfGuardLog {
     private HkdfGuardLog() {
     }
 
+    /**
+     * exception as it may be logged: itself while sensitive logging is on for any component, else a
+     * {@link RedactedException} carrying its types and stack trace but no message. Null for null.
+     */
+    public static Throwable loggable(Throwable exception) {
+        if (exception == null || HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            return exception;
+        return RedactedException.of(exception);
+    }
+
     /** Debug: an operation completed, named for the value it touched. */
     public static void sensitiveOperationLogged(Logger logger, String operationName, String name) {
         if (logger == null)
@@ -64,7 +79,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, OPERATION_FAILED)
-                .setCause(exception)
+                .setCause(loggable(exception))
                 .log("{} failed.", operationName);
     }
 
@@ -79,7 +94,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, KEY_REFRESH_FAILED)
-                .setCause(exception)
+                .setCause(loggable(exception))
                 .log("Background key refresh failed ({} consecutive). Policy: {}.", consecutiveFailures, refreshFailurePolicy);
     }
 
@@ -128,7 +143,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_ROTATION_FAILED)
-                .setCause(exception)
+                .setCause(loggable(exception))
                 .log("Ephemeral key rotation failed; version {} stays current until the next attempt.", keyVersion);
     }
 
@@ -152,7 +167,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_RETIREMENT_FAILED)
-                .setCause(exception)
+                .setCause(loggable(exception))
                 .log("Ephemeral key version {} was removed from the ring, but disposing it failed.", keyVersion);
     }
 
@@ -182,7 +197,7 @@ public final class HkdfGuardLog {
         logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, BACKGROUND_TASK_TERMINATED)
-                .setCause(exception)
+                .setCause(loggable(exception))
                 .log("The {} stopped unexpectedly and will not run again until the process restarts. {}", taskName, consequence);
     }
 
@@ -194,12 +209,13 @@ public final class HkdfGuardLog {
         if (logger == null)
             return;
 
-        logger.atWarn()
+        var entry = logger.atWarn()
                 .addKeyValue(EVENT_ID_KEY, KEY_FILE_AGE_WARNING)
-                .addKeyValue(AttributeNames.KEY_VERSION, keyVersion)
-                .addKeyValue(AttributeNames.KEY_FILE_PATH, path)
-                .log("Key file '{}' (version {}) stops encrypting at {}, when it reaches its maximum age; deploy a new key file at a higher version before then.",
-                        path, keyVersion, ISO_MILLIS.format(refuseAt));
+                .addKeyValue(AttributeNames.KEY_VERSION, keyVersion);
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            entry = entry.addKeyValue(AttributeNames.KEY_FILE_PATH, path);
+        entry.log("Key file {} (version {}) stops encrypting at {}, when it reaches its maximum age; deploy a new key file at a higher version before then.",
+                keyFile(path), keyVersion, ISO_MILLIS.format(refuseAt));
     }
 
     /**
@@ -210,12 +226,18 @@ public final class HkdfGuardLog {
         if (logger == null)
             return;
 
-        logger.atError()
+        var entry = logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, KEY_FILE_EXPIRED)
-                .addKeyValue(AttributeNames.KEY_VERSION, keyVersion)
-                .addKeyValue(AttributeNames.KEY_FILE_PATH, path)
-                .log("Key file '{}' (version {}) has passed its maximum age and no longer encrypts; values under it still decrypt. Deploy a new key file at a higher version.",
-                        path, keyVersion);
+                .addKeyValue(AttributeNames.KEY_VERSION, keyVersion);
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            entry = entry.addKeyValue(AttributeNames.KEY_FILE_PATH, path);
+        entry.log("Key file {} (version {}) has passed its maximum age and no longer encrypts; values under it still decrypt. Deploy a new key file at a higher version.",
+                keyFile(path), keyVersion);
+    }
+
+    // The key file as a message names it: its path, quoted, only while sensitive logging is on.
+    private static String keyFile(String path) {
+        return HkdfGuardTelemetry.isAnySensitiveLoggingEnabled() ? "'" + LogText.quote(path, 512) + "'" : "(path withheld)";
     }
 }

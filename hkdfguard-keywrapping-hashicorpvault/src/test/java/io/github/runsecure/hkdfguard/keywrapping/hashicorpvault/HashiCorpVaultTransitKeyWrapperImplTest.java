@@ -966,7 +966,7 @@ class HashiCorpVaultTransitKeyWrapperImplTest {
 
         var e = assertFailsWith(CryptographicException.class, wrapper.wrapAsync(new byte[32], new byte[WrappedKeyLimits.MAX_BYTES]));
 
-        assertEquals("Vault transit wrap failed for key '" + KEY_NAME + "': Vault answered 403 Forbidden: 1 error occurred:\n\t* permission denied\n\n",
+        assertEquals("Vault transit wrap failed for key '" + KEY_NAME + "': Vault answered 403 Forbidden: 1 error occurred:??* permission denied??",
                 e.getMessage());
         var cause = assertInstanceOf(VaultRequestException.class, e.getCause());
         assertEquals(403, cause.statusCode());

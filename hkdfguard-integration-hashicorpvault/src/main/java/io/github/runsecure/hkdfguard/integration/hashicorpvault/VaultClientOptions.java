@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
@@ -207,7 +208,7 @@ public final class VaultClientOptions {
         for (var name : new String[] {"VAULT_ADDR", "VAULT_AGENT_ADDR"}) {
             var address = value(variable, name);
             if (address != null)
-                options.address(parse(name, address, VaultClientOptions::parseAddress));
+                options.address(parseAddress(name, address));
         }
 
         var timeout = value(variable, "VAULT_CLIENT_TIMEOUT");
@@ -283,14 +284,23 @@ public final class VaultClientOptions {
             return parse.apply(value);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Configuration error: could not convert the " + name + " environment variable's value '"
-                    + value + "': " + e.getMessage(), e);
+                    + LogText.quote(value) + "': " + e.getMessage(), e);
         }
     }
 
-    private static URI parseAddress(String address) {
-        var uri = URI.create(address);
+    // An address is never quoted, whole or in part, when it can't be read: it may hold credentials
+    // (https://user:password@vault:8200), and what URI.create says of a bad one quotes all of it.
+    private static URI parseAddress(String name, String address) {
+        URI uri;
+        try {
+            uri = URI.create(address);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Configuration error: the " + name + " environment variable's value isn't a URI. "
+                    + "It isn't shown, since an address may hold credentials.");
+        }
         if (!uri.isAbsolute())
-            throw new IllegalArgumentException("Not an absolute URI.");
+            throw new IllegalArgumentException("Configuration error: the " + name + " environment variable's value " + VaultHttp.shown(uri)
+                    + " isn't an absolute URI, e.g. https://vault.example.com:8200.");
         return uri;
     }
 

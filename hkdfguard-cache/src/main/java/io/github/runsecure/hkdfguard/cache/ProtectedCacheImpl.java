@@ -8,6 +8,7 @@ import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.CacheMetrics;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
@@ -103,7 +104,7 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
                 var entry = encrypt.get();
                 if (onlyIfAbsent) {
                     if (!putEntryIfAbsent(name, entry))
-                        throw new IllegalArgumentException("An item with the name '" + name + "' has already been added.");
+                        throw new IllegalArgumentException("An item with the name '" + LogText.quote(name) + "' has already been added.");
                 } else {
                     putEntry(name, entry);
                 }

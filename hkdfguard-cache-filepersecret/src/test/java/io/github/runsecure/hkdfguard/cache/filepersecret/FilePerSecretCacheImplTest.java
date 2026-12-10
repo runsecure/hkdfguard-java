@@ -19,6 +19,7 @@ import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -479,7 +480,9 @@ class FilePerSecretCacheImplTest {
         var entries = logger.entries();
         assertEquals(1, entries.size());
         assertEquals(Level.ERROR, entries.getFirst().level());
-        assertInstanceOf(CryptographicException.class, entries.getFirst().exception());
+        // By its types alone: sensitive logging is off.
+        assertTrue(assertInstanceOf(RedactedException.class, entries.getFirst().exception()).getMessage()
+                .startsWith("io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException"));
     }
 
     @Test

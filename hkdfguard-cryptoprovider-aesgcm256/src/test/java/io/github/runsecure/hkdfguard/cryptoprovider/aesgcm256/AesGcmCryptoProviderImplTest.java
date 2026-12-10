@@ -20,6 +20,7 @@ import io.github.runsecure.hkdfguard.abstractions.RefreshFailurePolicy;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.EventNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.StatusCode;
@@ -269,7 +270,7 @@ class AesGcmCryptoProviderImplTest {
                 assertTrue(wrapper.unwrapCallCount() >= 2);
                 assertTrue(capture.spans(SpanNames.CryptoProviderAesGcm256.BACKGROUND_REFRESH).stream()
                         .anyMatch(s -> s.getStatus().getStatusCode() == StatusCode.ERROR
-                                && s.getStatus().getDescription().contains("revealed 16 bytes")));
+                                && s.getStatus().getDescription().equals(CryptographicException.class.getName())));
                 var decrypted = new byte[plaintext.length];
                 provider.decrypt(ciphertext, decrypted);
                 assertArrayEquals(plaintext, decrypted);
@@ -343,8 +344,7 @@ class AesGcmCryptoProviderImplTest {
 
             var failures = withEventId(logger, HkdfGuardLog.KEY_REFRESH_FAILED);
             assertEquals(1, failures.size());
-            assertInstanceOf(CryptographicException.class, failures.get(0).exception());
-            assertTrue(failures.get(0).exception().getMessage().contains("different key"));
+            assertEquals(CryptographicException.class.getName(), assertInstanceOf(RedactedException.class, failures.get(0).exception()).getMessage());
             // The key in use is unchanged, and the other one is gone.
             assertSame(session, provider.currentSession());
             assertTrue(ArrayUtilityProbe.isZero(wrapper.unwrapResults.get(wrapper.unwrapResults.size() - 1)));
@@ -584,7 +584,7 @@ class AesGcmCryptoProviderImplTest {
             assertEquals(2, failures.size());
             for (var failure : failures) {
                 assertEquals(Level.ERROR, failure.level());
-                assertSame(revoked, failure.exception());
+                assertEquals(CryptographicException.class.getName(), assertInstanceOf(RedactedException.class, failure.exception()).getMessage());
                 assertTrue(failure.message().contains("fail closed after 2 consecutive failures"));
             }
             var suspended = withEventId(logger, HkdfGuardLog.KEY_ACCESS_SUSPENDED);
@@ -644,7 +644,7 @@ class AesGcmCryptoProviderImplTest {
 
             var failures = withEventId(logger, HkdfGuardLog.KEY_REFRESH_FAILED);
             assertEquals(2, failures.size());
-            assertTrue(failures.stream().allMatch(e -> e.exception() == linkage));
+            assertTrue(failures.stream().allMatch(e -> e.exception() instanceof RedactedException && e.exception().getMessage().equals("java.lang.LinkageError")));
             assertEquals(1, withEventId(logger, HkdfGuardLog.KEY_ACCESS_SUSPENDED).size());
             assertTrue(provider.isKeyAccessSuspended());
             assertThrows(CryptographicException.class, () -> provider.decrypt(ciphertext, new byte[plaintext.length]));
@@ -671,7 +671,7 @@ class AesGcmCryptoProviderImplTest {
 
             var failures = withEventId(logger, HkdfGuardLog.KEY_REFRESH_FAILED);
             assertTrue(failures.size() >= 2, "every tick should still run and log");
-            assertTrue(failures.stream().allMatch(e -> e.exception() instanceof OutOfMemoryError));
+            assertTrue(failures.stream().allMatch(e -> e.exception() instanceof RedactedException && e.exception().getMessage().equals("java.lang.OutOfMemoryError")));
             assertFalse(provider.isKeyAccessSuspended());
             assertTrue(provider.encrypt(utf8("still open"), new byte[64]) > 0);
         }
@@ -715,7 +715,7 @@ class AesGcmCryptoProviderImplTest {
             assertEquals(1, terminated.size());
             assertEquals(Level.ERROR, terminated.getFirst().level());
             assertTrue(terminated.getFirst().markers().contains(HkdfGuardLog.CRITICAL));
-            assertSame(cause, terminated.getFirst().exception());
+            assertEquals("java.lang.StackOverflowError", assertInstanceOf(RedactedException.class, terminated.getFirst().exception()).getMessage());
             assertTrue(terminated.getFirst().message().contains("background key refresh"));
             assertTrue(terminated.getFirst().message().contains("suspended"));
         }

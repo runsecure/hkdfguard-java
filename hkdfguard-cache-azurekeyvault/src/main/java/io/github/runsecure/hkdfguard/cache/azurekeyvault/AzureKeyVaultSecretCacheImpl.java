@@ -13,6 +13,7 @@ import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.Objects;
 import org.slf4j.Logger;
 
@@ -169,6 +170,6 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
         var id = secret == null ? null : secret.getId();
         if (!KeyVaultResponses.names(id, name))
             throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
-                    + (id == null ? "a secret that has no identifier." : "'" + id + "'."));
+                    + (id == null ? "a secret that has no identifier." : "'" + LogText.quote(id, 512) + "'."));
     }
 }

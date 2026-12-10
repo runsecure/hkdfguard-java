@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.diagnostics;
 
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.metrics.Meter;
@@ -19,6 +20,10 @@ import java.util.Objects;
  * call rather than captured once, so an SDK installed after this class loads is still picked up.
  */
 public final class ComponentTelemetry {
+    // OpenTelemetry's own names for a recorded exception, so a redacted one is found the same way.
+    private static final String EXCEPTION_EVENT = "exception";
+    private static final AttributeKey<String> EXCEPTION_TYPE = AttributeKey.stringKey("exception.type");
+
     private final String sourceName;
     private final ComponentTelemetry sharedFlagOwner;
     private volatile boolean sensitiveLoggingEnabled;
@@ -79,13 +84,28 @@ public final class ComponentTelemetry {
             sensitiveLoggingEnabled = enabled;
     }
 
-    /** Records an exception on the span and marks it as errored. A null span is ignored. */
+    /**
+     * Records an exception on the span and marks it as errored. A null span is ignored.
+     * <p>
+     * While sensitive logging is off for every component
+     * ({@link HkdfGuardTelemetry#isAnySensitiveLoggingEnabled()}), only the exception's type and
+     * its causes' types are recorded - as the {@code exception} event's {@code exception.type} and
+     * as the status description - never its message or stack trace: messages name secrets, key
+     * files and Vault paths, and can quote text a remote service sent. While it is on, the exception
+     * is recorded whole.
+     */
     public static void recordException(Span span, Throwable exception) {
         if (span == null)
             return;
 
-        span.recordException(exception);
-        span.setStatus(StatusCode.ERROR, String.valueOf(exception.getMessage()));
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()) {
+            span.recordException(exception);
+            span.setStatus(StatusCode.ERROR, String.valueOf(exception.getMessage()));
+            return;
+        }
+
+        span.addEvent(EXCEPTION_EVENT, Attributes.of(EXCEPTION_TYPE, exception.getClass().getName()));
+        span.setStatus(StatusCode.ERROR, RedactedException.describe(exception));
     }
 
     /**
