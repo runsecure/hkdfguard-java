@@ -16,7 +16,10 @@ import java.util.Objects;
  * capped at {@link #getMaxEncryptedLength()} characters (4096 by default, which leaves room for
  * about 3 KB of UTF-8 plaintext): parse rejects anything longer before decoding it, so oversized
  * input can't force a large allocation ahead of any cryptographic check, and format refuses to
- * produce a value parse would then reject.
+ * produce a value parse would then reject. parse accepts only the one text format writes for a
+ * value: the version as {@code Integer.toString} gives it (no leading zeros, no "-0", no '+') and
+ * canonical base64 (padded, with no whitespace and no stray bits in its last character), so a
+ * value has no second spelling that would decrypt the same.
  */
 public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
     public static final int DEFAULT_MAX_ENCRYPTED_LENGTH = 4096;
@@ -175,6 +178,10 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
         } catch (NumberFormatException e) {
             return null;
         }
+        // One spelling per version, the one format writes: "v01", "v-0" and the like would
+        // otherwise be further texts for the same value, none of them authenticated.
+        if (!Integer.toString(version).equals(digits))
+            return null;
 
         // Only the canonical form format writes: no whitespace.
         for (var i = 0; i < base64.length(); i++)

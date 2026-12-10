@@ -112,6 +112,44 @@ class DefaultFormatProviderImplTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"enc::v01::AQID", "enc::v001::AQID", "enc::v00::AQID", "enc::v-0::AQID", "enc::v-01::AQID",
+            "enc::v0000000001::AQID", "enc::v02147483647::AQID"})
+    void aVersion_HasOneSpelling_TheOneFormatWrites(String encrypted) {
+        assertThrows(EncryptedFormatException.class, () -> provider.parse(encrypted));
+        assertThrows(EncryptedFormatException.class, () -> provider.getMaxDecryptedLength(encrypted));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 10, 100, -1, -10, Integer.MAX_VALUE, Integer.MIN_VALUE})
+    void everyVersionFormatWrites_IsParsed(int version) {
+        assertEquals(version, provider.parse(provider.format(new KeyTrackingValue(version, new byte[] {1, 2, 3, 4}))).keyVersion());
+    }
+
+    @ParameterizedTest
+    // "AQ==" is the byte 1 and "AQI=" the bytes 1, 2; each other text here differs only in bits
+    // that a lenient decoder throws away, and would read as the same bytes.
+    @ValueSource(strings = {"enc::v1::AR==", "enc::v1::AS==", "enc::v1::AZ==", "enc::v1::Af==", "enc::v1::AQJ=", "enc::v1::AQK=",
+            "enc::v1::AQL=", "enc::v1::AQIDAR==", "enc::v1::AQIDAQJ="})
+    void base64_HasOneSpelling_NoStrayBitsBeforeItsPadding(String encrypted) {
+        assertThrows(EncryptedFormatException.class, () -> provider.parse(encrypted));
+        assertThrows(EncryptedFormatException.class, () -> provider.getMaxDecryptedLength(encrypted));
+    }
+
+    @Test
+    void everyValueFormatWrites_IsParsed_WhateverItsLength() {
+        var random = new java.util.Random(7);
+        for (var length = 0; length <= 64; length++) {
+            var value = new byte[length];
+            random.nextBytes(value);
+            assertArrayEquals(value, provider.parse(provider.format(new KeyTrackingValue(3, value))).value());
+        }
+        assertArrayEquals(new byte[] {1}, provider.parse("enc::v1::AQ==").value());
+        assertArrayEquals(new byte[] {1, 2}, provider.parse("enc::v1::AQI=").value());
+        assertArrayEquals(new byte[] {(byte) 0xFF}, provider.parse("enc::v1::/w==").value());
+        assertArrayEquals(new byte[] {(byte) 0xFF, (byte) 0xFF}, provider.parse("enc::v1:://8=").value());
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"enc::v1::AQID    ", "enc::v1::AQ ID", "enc::v1::AQID\t", "enc::v1::AQID\r\n", "enc::v1:: AQID"})
     void parseAndGetMaxDecryptedLength_RejectBase64ContainingWhitespace(String encrypted) {
         assertThrows(EncryptedFormatException.class, () -> provider.parse(encrypted));

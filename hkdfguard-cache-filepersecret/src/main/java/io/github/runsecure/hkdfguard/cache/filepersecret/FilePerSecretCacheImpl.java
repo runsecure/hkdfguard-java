@@ -55,9 +55,13 @@ import org.slf4j.LoggerFactory;
  * {@link ProtectedConfigurationPurpose#forKey ProtectedConfigurationPurpose.forKey(name)} - as
  * {@code AesGcmPipelineDataProtectorImpl.encrypt(value, name)}, or
  * {@code ring.createProtector(ProtectedConfigurationPurpose.forKey(name))}, writes it - and a file
- * copied under any other name fails authentication with a {@link CryptographicException} when it
- * is loaded, rather than decrypting as that name's value. A file that fails is not cached, so it is
- * read again on the next lookup.
+ * copied under another name fails authentication with a {@link CryptographicException} when it
+ * is loaded, rather than decrypting as that name's value. The binding ignores ASCII case, as
+ * {@link ProtectedConfigurationPurpose} does on every port: names that differ only in the case of
+ * ASCII letters ("db-password", "DB-Password") share one binding, so a file copied from one such
+ * name to the other does authenticate. Treat them as one secret, and never keep two files whose
+ * names differ only that way. A file that fails is not cached, so it is read again on the next
+ * lookup.
  * <p>
  * A name is a file name: 1-{@link #MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', neither
  * starting nor ending with '.', and not one of Windows' reserved device names (see
@@ -65,8 +69,10 @@ import org.slf4j.LoggerFactory;
  * name, a missing file, a missing folder and an empty file are all reported missing - decrypt
  * returns 0 - so the cache can sit in a {@link ProtectedCacheCollectionImpl} beside sources with
  * other naming rules. A missing secret isn't remembered: its file is looked for again on the next
- * lookup. Names are matched exactly, unlike the interface's other caches, and files are found as
- * the filesystem finds them: exactly on Linux, ignoring case on Windows and, by default, macOS. A
+ * lookup. Files are found as the filesystem finds them: exactly on Linux, ignoring case on Windows
+ * and, by default, macOS - so a lookup under another ASCII-case spelling finds the same file there,
+ * and its value, which the binding accepts; a spelling that differs in any other way never
+ * authenticates. A
  * file longer than {@link #MAX_FILE_LENGTH} bytes is refused with an
  * {@link InvalidSecretDataException}, reading no more than one byte past that; any other failure to
  * read it propagates, an {@link IOException} wrapped in an {@link UncheckedIOException}, and
@@ -101,8 +107,9 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     private final EncryptedFormatProvider formatProvider;
     private final Logger logger;
 
-    // Each loaded secret's value as its file held it: encrypted, bound to its name. Exact names,
-    // since each spelling is bound - and authenticated - separately.
+    // Each loaded secret's value as its file held it: encrypted, bound to its name. Keyed by the
+    // exact spelling looked up, since each spelling may be its own file (Linux); spellings that
+    // differ only in ASCII case share a binding, so each is authenticated against the same AAD.
     private final ConcurrentHashMap<String, KeyTrackingValue> values = new ConcurrentHashMap<>();
 
     /**

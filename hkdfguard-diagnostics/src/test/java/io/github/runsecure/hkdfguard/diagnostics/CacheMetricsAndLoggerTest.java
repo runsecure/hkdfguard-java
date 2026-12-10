@@ -239,6 +239,26 @@ class CacheMetricsAndLoggerTest {
     }
 
     @Test
+    void failOpenEnabledAndKeyWrapperWithoutContext_AreWarningsWithTheirOwnEventIds() {
+        var logger = new RecordingLogger();
+
+        HkdfGuardLog.failOpenEnabled(logger);
+        HkdfGuardLog.keyWrapperWithoutContext(logger, "AzureKeyVaultKeyWrapperImpl");
+        HkdfGuardLog.failOpenEnabled(null);
+        HkdfGuardLog.keyWrapperWithoutContext(null, "x");
+
+        assertEquals(2, logger.entries().size());
+        var failOpen = logger.entries().get(0);
+        assertEquals(Level.WARN, failOpen.level());
+        assertEquals(14, failOpen.eventId());
+        assertTrue(failOpen.message().contains("fails open"));
+        var noContext = logger.entries().get(1);
+        assertEquals(Level.WARN, noContext.level());
+        assertEquals(15, noContext.eventId());
+        assertTrue(noContext.message().startsWith("AzureKeyVaultKeyWrapperImpl was created without a context"), noContext.message());
+    }
+
+    @Test
     void logMessages_WhenTheLevelIsDisabled_WriteNothing() {
         var logger = new RecordingLogger(false);
 

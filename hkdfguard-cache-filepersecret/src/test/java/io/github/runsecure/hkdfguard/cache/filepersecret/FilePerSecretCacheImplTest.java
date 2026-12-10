@@ -359,6 +359,25 @@ class FilePerSecretCacheImplTest {
     }
 
     @Test
+    void namesThatDifferOnlyInAsciiCase_ShareOneBinding_AsOnEveryPort() throws IOException {
+        var ring = newRing();
+        write(ring, "db-password", "secret");
+        var value = Files.readAllBytes(folder().resolve("db-password"));
+        Files.delete(folder().resolve("db-password"));
+        // The same value under another ASCII-case spelling: on a case-sensitive file system this is
+        // another file, and it authenticates, since ProtectedConfigurationPurpose ignores ASCII case.
+        Files.write(folder().resolve("DB-Password"), value);
+        var cache = createCache(ring);
+
+        var result = new char[16];
+        assertEquals("secret", new String(result, 0, cache.decrypt("DB-Password", result)));
+
+        // Any other difference in the name is another binding.
+        Files.write(folder().resolve("db_password"), value);
+        assertThrows(CryptographicException.class, () -> cache.decrypt("db_password", new char[16]));
+    }
+
+    @Test
     void aFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime() throws IOException {
         var ring = newRing();
         write(ring, "admin", "secret");

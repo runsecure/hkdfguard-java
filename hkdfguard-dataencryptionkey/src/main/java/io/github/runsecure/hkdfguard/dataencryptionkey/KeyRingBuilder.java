@@ -86,6 +86,12 @@ public final class KeyRingBuilder {
     public static final int DEFAULT_MAX_REFRESH_FAILURES = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES;
 
     /**
+     * How far ahead of this machine's clock a key file's last-modified time may be before the build
+     * refuses it: a day, which allows for a clock set wrong where the file was written, and no more.
+     */
+    public static final Duration MAX_KEY_FILE_CLOCK_SKEW = Duration.ofDays(1);
+
+    /**
      * How many days after it was last written a key file stops encrypting, unless configured
      * otherwise. AES-GCM with random nonces is safe for about 2^32 encryptions under one key in
      * total, and a key file outlives the process that counts them, so it is bounded by age instead:
@@ -440,8 +446,13 @@ public final class KeyRingBuilder {
                     if (wrapped.length > WrappedKeyLimits.MAX_BYTES)
                         throw new InvalidKeyFileException("Key file '" + keyFile.getValue() + "' is larger than " + WrappedKeyLimits.MAX_BYTES
                                 + " bytes (WrappedKeyLimits.MAX_BYTES); a wrapped key never is.");
-                    // Its last-modified time is the key file's age.
+                    // Its last-modified time is the key file's age. One from the future would put
+                    // off, or never reach, the age at which the key stops encrypting.
                     var modified = Files.getLastModifiedTime(path).toInstant();
+                    if (modified.isAfter(clock.instant().plus(MAX_KEY_FILE_CLOCK_SKEW)))
+                        throw new InvalidKeyFileException("Key file '" + keyFile.getValue() + "' was last written " + ISO_MILLIS.format(modified)
+                                + ", which is in the future, so its age (keyFileMaxAgeDays) can't be told. Check this machine's clock, "
+                                + "or deploy the key file again.");
                     var provider = await(factory.createAsync(keyWrapper, wrapped, keyRefreshInterval, maxRefreshFailures));
                     addOwned(ring, keyFile.getKey(), provider, keyFileDeadline(keyFile.getKey(), path, modified));
                 }

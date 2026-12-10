@@ -12,6 +12,8 @@ import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
 import io.github.runsecure.hkdfguard.abstractions.LocalKeyGeneration;
 import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import io.github.runsecure.hkdfguard.securefile.TrustedKeyFile;
 import java.nio.file.Path;
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.slf4j.LoggerFactory;
 
 /**
  * Protects (wraps) and reveals (unwraps) a DEK under an RSA key in Azure Key Vault, and signs every
@@ -44,7 +47,10 @@ import java.util.function.Supplier;
  * Both keys are pinned: a wrapped DEK records only the key versions it was made with, and the vault
  * and key names always come from the constructor. Rotating either key in Key Vault therefore needs
  * nothing here - existing key files keep naming the version that made them, which must stay enabled
- * while they're in use. Disabling a signing key version revokes what it signed: every unwrap first
+ * while they're in use. A key identifier that names a version pins that version for unwrapping
+ * too: a wrapped DEK made under any other version of that key is refused, before any call. Name a
+ * version only when every key file in use was made under it; without one, any enabled version is
+ * accepted. Disabling a signing key version revokes what it signed: every unwrap first
  * reads that version's state from Key Vault and refuses it once disabled, since the SDK otherwise
  * verifies locally with a public key it fetched once. Wrapped DEKs are byte for byte those of the .NET AzureKeyVaultKeyWrapper, so
  * a key file made by either is read by the other, given the same keys and context.
@@ -141,11 +147,13 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
      * @param wrappingKeyId the RSA key that wraps every DEK (2048 or 3072 bits), as its key
      *                      identifier: {@code https://{vault}.vault.azure.net/keys/{name}},
      *                      optionally with {@code /{version}} to wrap under that version rather
-     *                      than the current one
-     * @param signingKeyId  the EC P-256 key that signs every wrapped DEK, in the same form
+     *                      than the current one, and to unwrap only what that version wrapped
+     * @param signingKeyId  the EC P-256 key that signs every wrapped DEK, in the same form; with a
+     *                      version, only what that version signed is accepted
      * @param credential    authenticates every call to Key Vault, e.g. a managed identity
      * @param context       bound into every wrapped DEK's signature and required again to reveal it;
-     *                      null binds none. Not secret.
+     *                      null binds none, which is logged as a warning: any application sharing
+     *                      the keys can then use this one's key files. Not secret.
      * @param keyFileTrust  who besides the operating system's administrators may have written a key
      *                      file {@link #readKeyFileAsync} reads; null trusts administrators only
      *                      ({@link KeyFileTrust#ADMINISTRATORS_ONLY})
@@ -173,6 +181,8 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
         this.clientFactory = Objects.requireNonNull(clientFactory, "clientFactory");
         this.context = WrappedDekEnvelope.encodeContext(context);
         this.keyFileTrust = keyFileTrust != null ? keyFileTrust : KeyFileTrust.ADMINISTRATORS_ONLY;
+        if (this.context.length == 0)
+            HkdfGuardLog.keyWrapperWithoutContext(LoggerFactory.getLogger(AzureKeyVaultKeyWrapperImpl.class), "AzureKeyVaultKeyWrapperImpl");
     }
 
     /**
@@ -247,7 +257,15 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
 
         WrappedDekEnvelope.Parts parts;
         try {
+            // No wrapped DEK this wrapper writes is longer, so nothing longer is parsed, signed
+            // over or sent to Key Vault.
+            if (wrapped.length > WrappedKeyLimits.MAX_BYTES)
+                throw new CryptographicException("This wrapped DEK is " + wrapped.length + " bytes; none is over "
+                        + WrappedKeyLimits.MAX_BYTES + " (WrappedKeyLimits.MAX_BYTES).");
             parts = WrappedDekEnvelope.parse(wrapped);
+            // A version given to the constructor is the only one accepted, before any call is made.
+            requirePinnedVersion(signingKey, parts.signingKeyVersion(), "signed");
+            requirePinnedVersion(wrappingKey, parts.wrappingKeyVersion(), "wrapped");
         } catch (CryptographicException e) {
             ArrayUtility.zeroMemory(result);
             return CompletableFuture.failedFuture(e);
@@ -434,6 +452,16 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
             if (!kept && made != null)
                 clients.putIfAbsent(keyId, made);
         }
+    }
+
+    // Refuses a wrapped DEK made under a version of key other than the one the constructor named, if
+    // it named one: otherwise a key file signed or wrapped by any older version still enabled - a
+    // retired pipeline's, say - would be accepted by a wrapper told to use one version only.
+    private static void requirePinnedVersion(KeyVaultKeyId key, String recorded, String made) {
+        if (key.version() != null && !key.version().equalsIgnoreCase(recorded))
+            throw new CryptographicException("The wrapped DEK was " + made + " by version " + recorded + " of '" + key.name()
+                    + "', but this wrapper is pinned to version " + LogText.quote(key.version(), 64) + ". Re-wrap the key under the pinned "
+                    + "version, or give the key's identifier without a version to accept any enabled version.");
     }
 
     // The version of the key Key Vault reports having used, refusing an answer from any other key.

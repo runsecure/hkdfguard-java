@@ -6,6 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.LocalKeyGeneration;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
 import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
@@ -31,6 +32,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
+import org.slf4j.LoggerFactory;
 
 /**
  * Protects (encrypt) and reveals (decrypt) a DEK under one key in a HashiCorp Vault transit secrets
@@ -201,7 +203,9 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
      * @param keyName      the transit key that wraps every DEK, e.g. "myapp-kek"
      * @param tokenSource  supplies the token every request is made with
      * @param context      bound into every wrapped DEK as associated_data and required again to
-     *                     reveal it; null or empty binds none. Not secret.
+     *                     reveal it; null or empty binds none, which is logged as a warning: any
+     *                     application allowed to use the transit key can then use this one's key
+     *                     files. Not secret.
      * @param keyFileTrust who besides the operating system's administrators may have written a key
      *                     file {@link #readKeyFileAsync} reads; null trusts administrators only
      *                     ({@link KeyFileTrust#ADMINISTRATORS_ONLY})
@@ -251,6 +255,8 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
         } else {
             this.bodySuffix = ascii("\"}");
             this.probeSuffix = null;
+            HkdfGuardLog.keyWrapperWithoutContext(LoggerFactory.getLogger(HashiCorpVaultTransitKeyWrapperImpl.class),
+                    "HashiCorpVaultTransitKeyWrapperImpl");
         }
         this.namespace = options.namespace();
         this.timeout = options.timeout();

@@ -46,6 +46,7 @@ public final class HkdfGuardLog {
     public static final int KEY_FILE_AGE_WARNING = 12;
     public static final int KEY_FILE_EXPIRED = 13;
     public static final int FAIL_OPEN_ENABLED = 14;
+    public static final int KEY_WRAPPER_WITHOUT_CONTEXT = 15;
 
     // ISO-8601 UTC to the millisecond, as every port writes a timestamp into a message.
     private static final DateTimeFormatter ISO_MILLIS = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
@@ -201,6 +202,22 @@ public final class HkdfGuardLog {
                 .log("This key ring fails open on a failed key refresh (failOpenOnRefreshFailure): every key stays in use on its last good "
                         + "copy however many refreshes fail, so revoking or losing the KEK does not stop this process. Each failed refresh is "
                         + "logged as an error (event {}); alert on it.", KEY_REFRESH_FAILED);
+    }
+
+    /**
+     * Warn: a key wrapper that can bind a context into each wrapped key was created without one, so
+     * a key file made for any application that shares its wrapping key can be used by this one.
+     * Logged when the wrapper is created; {@code keyWrapper} is its class's name.
+     */
+    public static void keyWrapperWithoutContext(Logger logger, String keyWrapper) {
+        if (logger == null)
+            return;
+
+        logger.atWarn()
+                .addKeyValue(EVENT_ID_KEY, KEY_WRAPPER_WITHOUT_CONTEXT)
+                .log("{} was created without a context, so its key files aren't bound to this application: one made for any other "
+                        + "application that shares the wrapping key reveals its key here, and this one's there. Give a context that names "
+                        + "the application (existing key files must then be wrapped again).", keyWrapper);
     }
 
     /**

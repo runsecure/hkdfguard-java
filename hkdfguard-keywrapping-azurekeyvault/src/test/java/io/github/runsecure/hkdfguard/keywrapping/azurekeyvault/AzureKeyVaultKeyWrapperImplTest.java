@@ -352,6 +352,58 @@ class AzureKeyVaultKeyWrapperImplTest {
     }
 
     @Test
+    void unwrap_ByAWrapperPinnedToAVersion_RevealsOnlyWhatThatVersionMade_BeforeAnyCall() {
+        var dek = random(32);
+        var older = wrap(wrapper(), dek);
+        var oldWrapping = vault.currentVersion(FakeKeyVault.WRAPPING_KEY_NAME);
+        var oldSigning = vault.currentVersion(FakeKeyVault.SIGNING_KEY_NAME);
+        var newWrapping = vault.addVersion(FakeKeyVault.WRAPPING_KEY_NAME, FakeKeyVault.rsa(2048));
+        var newSigning = vault.addVersion(FakeKeyVault.SIGNING_KEY_NAME, FakeKeyVault.p256());
+        vault.calls.clear();
+
+        // Pinned to the new signing version: what the old, still enabled one signed is refused.
+        var signingPinned = wrapper(CONTEXT, FakeKeyVault.WRAPPING_KEY_ID, FakeKeyVault.SIGNING_KEY_ID + "/" + newSigning);
+        var revealed = filled(64, 0xAA);
+        var refused = assertFailsWith(CryptographicException.class, signingPinned.unwrapAsync(older, revealed));
+        assertTrue(refused.getMessage().contains("pinned to version " + newSigning), refused.getMessage());
+        assertTrue(ArrayUtility.isNullOrEmpty(revealed));
+
+        var wrappingPinned = wrapper(CONTEXT, FakeKeyVault.WRAPPING_KEY_ID + "/" + newWrapping, FakeKeyVault.SIGNING_KEY_ID);
+        assertFailsWith(CryptographicException.class, wrappingPinned.unwrapAsync(older, new byte[64]));
+        assertTrue(vault.calls.isEmpty(), vault.calls.toString());
+
+        // Pinned to the versions that made it - in any letter case - it is revealed, and so is what
+        // a pinned wrapper wraps itself.
+        var pinnedToOld = wrapper(CONTEXT, FakeKeyVault.WRAPPING_KEY_ID + "/" + oldWrapping.toUpperCase(Locale.ROOT),
+                FakeKeyVault.SIGNING_KEY_ID + "/" + oldSigning);
+        assertArrayEquals(dek, unwrap(pinnedToOld, older));
+        var pinnedToNew = wrapper(CONTEXT, FakeKeyVault.WRAPPING_KEY_ID + "/" + newWrapping, FakeKeyVault.SIGNING_KEY_ID + "/" + newSigning);
+        assertArrayEquals(dek, unwrap(pinnedToNew, wrap(pinnedToNew, dek)));
+        // Unpinned, any enabled version is accepted, as before.
+        assertArrayEquals(dek, unwrap(wrapper(), older));
+    }
+
+    @Test
+    void unwrap_RefusesAnythingLongerThanAKeyFile_BeforeParsingIt() {
+        var wrapped = wrap(wrapper(), random(32));
+        var padded = Arrays.copyOf(wrapped, WrappedKeyLimits.MAX_BYTES + 1);
+        // Even one whose header describes its whole length.
+        var huge = new byte[WrappedDekEnvelope.OVERHEAD + 0xFFFF];
+        System.arraycopy(wrapped, 0, huge, 0, WrappedDekEnvelope.HEADER_LENGTH);
+        huge[21] = (byte) 0xFF;
+        huge[22] = (byte) 0xFF;
+        vault.calls.clear();
+
+        for (var tooLong : new byte[][] {padded, huge}) {
+            var revealed = filled(64, 0xAA);
+            var refused = assertFailsWith(CryptographicException.class, wrapper().unwrapAsync(tooLong, revealed));
+            assertTrue(refused.getMessage().contains("none is over " + WrappedKeyLimits.MAX_BYTES), refused.getMessage());
+            assertTrue(ArrayUtility.isNullOrEmpty(revealed));
+        }
+        assertTrue(vault.calls.isEmpty());
+    }
+
+    @Test
     void unwrap_ByAWrapperPinnedToOtherKeys_IsRefused() {
         var wrapped = wrap(wrapper(), random(32));
         vault.addVersion("other-sign", FakeKeyVault.p256());

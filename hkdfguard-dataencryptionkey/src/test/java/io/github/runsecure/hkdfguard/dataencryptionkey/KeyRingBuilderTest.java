@@ -6,6 +6,7 @@ import static io.github.runsecure.hkdfguard.dataencryptionkey.TestKeys.utf8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -369,6 +370,27 @@ class KeyRingBuilderTest {
         for (var days : new int[] {0, -1, 3651}) {
             var thrown = assertThrows(IllegalArgumentException.class, () -> new KeyRingBuilder().withKeyFileMaxAgeDays(days));
             assertEquals("keyFileMaxAgeDays must be between 1 and 3650; it is " + days + ".", thrown.getMessage());
+        }
+    }
+
+    @Test
+    void build_RefusesAKeyFileLastWrittenInTheFuture_ButAllowsAClockADayOut() throws IOException {
+        var path = keyFile("v1.bin", utf8("wrapped"));
+        var now = java.time.Instant.now();
+
+        Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.from(now.plus(Duration.ofDays(400))));
+        var thrown = assertThrows(java.util.concurrent.CompletionException.class,
+                () -> configured(new AesGcmCryptoProviderFactoryImpl()).withKeyFile(1, path).buildAsync().join());
+        assertInstanceOf(io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException.class, thrown.getCause());
+        assertTrue(thrown.getCause().getMessage().contains("in the future"), thrown.getCause().getMessage());
+
+        Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.from(now.plus(KeyRingBuilder.MAX_KEY_FILE_CLOCK_SKEW).plusSeconds(120)));
+        assertThrows(java.util.concurrent.CompletionException.class,
+                () -> configured(new AesGcmCryptoProviderFactoryImpl()).withKeyFile(1, path).buildAsync().join());
+
+        Files.setLastModifiedTime(path, java.nio.file.attribute.FileTime.from(now.plus(Duration.ofHours(23))));
+        try (var ring = await(configured(new AesGcmCryptoProviderFactoryImpl()).withKeyFile(1, path).buildAsync())) {
+            assertEquals("fine", roundTrip(ring.createProtector("skewed"), "fine"));
         }
     }
 

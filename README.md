@@ -130,7 +130,11 @@ int length = protector.decrypt(encrypted, result);
   (`KeyFileAgeWarning`) and 12 (`KeyFileExpired`) are 12 and 13 here. Event 14,
   `FailOpenEnabled`, is also Java's own: a ring built with `withFailOpenOnRefreshFailure()` (or
   `failOpenOnRefreshFailure`) logs one warning when it is built, since nothing else says the
-  setting is in force until a refresh fails.
+  setting is in force until a refresh fails. Event 15, `KeyWrapperWithoutContext`, is a warning
+  logged when an Azure Key Vault or Vault transit key wrapper is created without a context.
+- **Parsing `enc::v{version}::{base64}`** accepts only the text `format` writes: the version with
+  no leading zeros, `-0` or `+`, and canonical base64 with no stray bits before its padding. Any
+  other spelling is an `EncryptedFormatException`, so a value has one text.
 - **Certificates**: Java has no X509Certificate2, so `CertificateOptionsLoader` returns a
   `LoadedCertificate`. The JDK's `KeyStore` opens fewer stores than .NET's X509Store, and no
   OpenSSL provider key: see [Loading a certificate](#loading-a-certificate) for what is refused.
@@ -171,6 +175,9 @@ after it was last written (`KeyRingBuilder.withKeyFileMaxAgeDays`, or `keyFileMa
 `HkdfGuardOptions` - `KeyFileMaxAgeDays` in `appsettings.json`, `hkdfguard.key-file-max-age-days`
 in Spring - sets anywhere from 1 to 3650). A warning is logged at 90% of that age. After it,
 encrypting throws `EncryptionLimitReachedException`, and values under that key file still decrypt.
+The age is the file's last-modified time, so copy key files with their timestamps and don't
+`touch` them. A key file last written more than a day in the future fails the build with an
+`InvalidKeyFileException`, since its age could never be reached.
 The age is the file's modification time, so copy key files with their timestamps kept (`cp -p`,
 `rsync -t`). A plain copy resets the clock.
 
@@ -692,11 +699,15 @@ var wrapper = new AzureKeyVaultKeyWrapperImpl(
 - Both keys are pinned. Each wrapped DEK records only the versions of the two keys it was made
   with; the vault and key names always come from the constructor. Rotating either key in Key Vault
   needs nothing here, as long as versions in use stay enabled. Give identifiers without a version.
+  An identifier with a version pins it for unwrapping too: a wrapped DEK made under any other
+  version of that key is refused before any call, so name one only when every key file in use was
+  made under it. A wrapped DEK longer than 512 bytes is refused unparsed.
 - Disabling a signing key version revokes the key files it signed. The SDK verifies locally with a
   public key it fetched once, so every unwrap first reads that version's state from Key Vault and
   refuses a disabled one. Expiry doesn't revoke: Key Vault still verifies under an expired key.
 - The optional context is bound into the signature and must be given again, exactly, to reveal the
-  DEK. It isn't secret.
+  DEK. It isn't secret. A wrapper made without one logs a warning (event 15): any application
+  sharing the keys can then use its key files.
 - Key Vault has no "generate data key": `generateAndWrapAsync` generates the DEK in the process,
   wraps it and zeroes it. Plaintext the wrapper owns is zeroed - its copy of the key sent to be
   wrapped, and its copy of the revealed key. The SDK's request and response bodies, and the array
@@ -820,7 +831,8 @@ var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(
   refused, and before a wrapper reveals its first DEK it asks Vault to decrypt it under a context one
   bit off, which Vault must refuse: a Vault too old for `associated_data` (before 1.9) ignores it
   without a word, and fails every unwrap here instead. That is one extra decrypt request per wrapper,
-  which Vault's audit log shows refused. The context isn't secret.
+  which Vault's audit log shows refused. The context isn't secret. A wrapper made without one logs
+  a warning (event 15): any application allowed to use the transit key can then use its key files.
 - A wrapped DEK is Vault's ciphertext as it returns it, `vault:v{n}:{base64}`, in ASCII, byte for
   byte the .NET `HashiCorpVaultTransitKeyWrapper`'s, so a key file made by either is read by the
   other, given the same key and context. It is about 89 bytes.
