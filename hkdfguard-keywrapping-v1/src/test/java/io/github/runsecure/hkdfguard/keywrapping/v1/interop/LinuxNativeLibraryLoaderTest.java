@@ -615,6 +615,44 @@ class LinuxNativeLibraryLoaderTest {
     }
 
     @Test
+    void parseListing_SkipsTheUnnamedFirstLine_ThatSomeGlibcBuildsPrintForTheListedObject() {
+        // Ubuntu 24.04, aarch64, glibc 2.39: "ld.so --list /bin/sh" with LD_PRELOAD=libm.so.6.
+        var program = "\t (0x0000ffffaf880000)\n"
+                + "\tlinux-vdso.so.1 (0x0000ffffaf8fc000)\n"
+                + "\tlibm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ffffaf7d0000)\n"
+                + "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffffaf610000)\n"
+                + "\t/lib/ld-linux-aarch64.so.1 (0x0000ffffaf8c0000)\n";
+        assertEquals(List.of("/lib/aarch64-linux-gnu/libm.so.6", "/lib/aarch64-linux-gnu/libc.so.6", "/lib/ld-linux-aarch64.so.1"),
+                LinuxNativeLibraryLoader.parseListing("/bin/sh", program));
+
+        // The same system, listing libc itself.
+        var library = "\t (0x0000ffffad010000)\n"
+                + "\t/lib/ld-linux-aarch64.so.1 (0x0000ffffad1d0000)\n"
+                + "\tlinux-vdso.so.1 (0x0000ffffad218000)\n";
+        assertEquals(List.of("/lib/ld-linux-aarch64.so.1"), LinuxNativeLibraryLoader.parseListing("libc.so.6", library));
+
+        // Debian 13, aarch64, glibc 2.41 prints no such line.
+        var debian = "\tlinux-vdso.so.1 (0x0000ffff8751b000)\n"
+                + "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff872d0000)\n"
+                + "\t/lib/ld-linux-aarch64.so.1 (0x0000ffff874d0000)\n";
+        assertEquals(List.of("/lib/aarch64-linux-gnu/libc.so.6", "/lib/ld-linux-aarch64.so.1"), LinuxNativeLibraryLoader.parseListing("/bin/sh", debian));
+    }
+
+    @Test
+    void parseListing_AnUnnamedLine_AnywhereButFirst_OrNotAnAddress_IsRefused() {
+        final String vdso = "\tlinux-vdso.so.1 (0x0000ffffaf8fc000)\n";
+        final String unnamed = "\t (0x0000ffffaf880000)\n";
+
+        assertListingRefused(vdso + unnamed, "doesn't understand");
+        assertListingRefused(unnamed + unnamed, "doesn't understand");
+        assertListingRefused(unnamed + vdso + unnamed, "doesn't understand");
+        assertListingRefused("\t (0x)\n", "doesn't understand");
+        assertListingRefused("\t (0xZZ)\n", "doesn't understand");
+        assertListingRefused("\t (0x0000ffffaf880000) x\n", "doesn't understand");
+        assertListingRefused("\t (0x00000ffffaf8800000)\n", "doesn't understand");
+    }
+
+    @Test
     void parseListing_ANameItCannotFind_OrALineItCannotRead_IsRefused() {
         assertListingRefused("\tlibmissing.so.1 => not found\n", "can't find 'libmissing.so.1'");
         assertListingRefused("\tstatically linked\n", "doesn't understand");

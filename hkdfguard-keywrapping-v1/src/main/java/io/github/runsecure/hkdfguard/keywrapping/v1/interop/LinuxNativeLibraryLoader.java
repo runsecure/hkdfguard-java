@@ -34,6 +34,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.ToIntFunction;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.Objects;
 
@@ -543,11 +544,17 @@ final class LinuxNativeLibraryLoader {
         }, task -> Thread.ofVirtual().start(task));
     }
 
+    // The listed object itself, as some builds of glibc print it: an address and no name.
+    private static final Pattern UNNAMED_LISTING_ENTRY = Pattern.compile("\\(0x[0-9a-f]{1,16}\\)");
+
     /**
      * Every file path in the output of the dynamic linker's list mode, in order. Its lines are
      * "\tname =&gt; /path (0xaddress)", "\t/path (0xaddress)" (the linker itself and preloaded
-     * objects) and "\tname (0xaddress)" (the vDSO, which has no file). A name it couldn't find
-     * ("=&gt; not found"), or any line in another form, refuses: what can't be read can't be checked.
+     * objects) and "\tname (0xaddress)" (the vDSO, which has no file). Some builds of glibc (Ubuntu's
+     * on aarch64, for one) also print the listed object itself first, with no name: "\t (0xaddress)".
+     * That one line is skipped, because the listed object is the library the caller has already
+     * checked; it is accepted only as the first line. A name it couldn't find ("=&gt; not found"), or
+     * any line in another form, refuses: what can't be read can't be checked.
      *
      * @param library the library that was listed, for messages
      * @param output  what the list run printed
@@ -557,10 +564,16 @@ final class LinuxNativeLibraryLoader {
         final String notFound = " => not found";
         final String arrow = " => ";
         var paths = new ArrayList<String>();
+        var first = true;
         for (var rawLine : output.split("\n", -1)) {
             var line = rawLine.strip();
             if (line.isEmpty())
                 continue;
+
+            var isFirst = first;
+            first = false;
+            if (isFirst && UNNAMED_LISTING_ENTRY.matcher(line).matches())
+                continue; // the listed object itself, which the caller has already checked
 
             if (line.endsWith(notFound))
                 throw new SecurityException("The dynamic linker can't find '" + line.substring(0, line.length() - notFound.length()) + "', which '" + library
