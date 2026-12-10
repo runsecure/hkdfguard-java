@@ -8,16 +8,27 @@ import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProvid
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.lang.reflect.InvocationTargetException;
+import java.util.Collection;
+import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.CompletionException;
+import java.util.stream.Collectors;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Bindable;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.core.env.Environment;
+import org.springframework.util.StringUtils;
 
 /**
  * Builds the application's key ring from {@code hkdfguard.*} properties - the Spring Boot
@@ -29,6 +40,9 @@ import org.springframework.context.annotation.Bean;
  * <li>The ring is built only when {@code hkdfguard.service-name} is set, after
  * {@link HkdfGuardOptions#requireValid()} - every configuration problem is reported at startup, at
  * once. The context closes the ring at shutdown.</li>
+ * <li>Any other {@code hkdfguard.*} property set without {@code hkdfguard.service-name} fails
+ * startup, unless the application declares its own {@link KeyRing}: key files that are configured
+ * but never loaded would otherwise go unnoticed until the first decrypt.</li>
  * <li>The key wrapper is the native {@code NativeHkdfKeyWrapperV1Impl} for the configured service
  * when hkdfguard-keywrapping-v1 is available (Java 25, run with
  * {@code --enable-native-access=ALL-UNNAMED}); the crypto provider factory is AES-256-GCM; the
@@ -45,6 +59,8 @@ public class HkdfGuardAutoConfiguration {
     /** The property prefix the options bind from. */
     public static final String PREFIX = "hkdfguard";
 
+    private static final int MAX_PROPERTIES_SHOWN = 10;
+
     static final String NATIVE_KEY_WRAPPER_CLASS = "io.github.runsecure.hkdfguard.keywrapping.v1.NativeHkdfKeyWrapperV1Impl";
 
     /** Created by Spring; applications don't construct it. */
@@ -59,6 +75,58 @@ public class HkdfGuardAutoConfiguration {
     @ConfigurationProperties(prefix = PREFIX, ignoreUnknownFields = false)
     public HkdfGuardOptions hkdfGuardOptions() {
         return new HkdfGuardOptions();
+    }
+
+    /**
+     * Fails startup when {@code hkdfguard.*} properties are set but
+     * {@code hkdfguard.service-name} isn't, and the application declares no {@link KeyRing} of its
+     * own: no ring would be built, and nothing else would say so. Never lazy, so that it also runs
+     * under {@code spring.main.lazy-initialization}.
+     *
+     * @param environment the application's configuration
+     * @param beans       tells whether the application declares its own key ring
+     * @return a marker that the check passed
+     * @throws IllegalStateException the properties are set without a service name; the message
+     *                               lists them
+     */
+    @Bean
+    @Lazy(false)
+    public ServiceNameCheck hkdfGuardServiceNameCheck(Environment environment, ListableBeanFactory beans) {
+        if (StringUtils.hasText(environment.getProperty(PREFIX + ".service-name")))
+            return new ServiceNameCheck();
+        // The application's own ring: its properties, if any, are the application's to use.
+        if (beans.getBeanNamesForType(KeyRing.class, false, false).length > 0)
+            return new ServiceNameCheck();
+
+        var set = new TreeSet<String>();
+        Binder.get(environment).bind(PREFIX, Bindable.mapOf(String.class, Object.class))
+                .ifBound(properties -> collect(PREFIX, properties, set));
+        if (set.isEmpty())
+            return new ServiceNameCheck();
+
+        var shown = set.stream().limit(MAX_PROPERTIES_SHOWN).map(LogText::quote).collect(Collectors.joining(", "));
+        throw new IllegalStateException("hkdfguard.service-name is not set, so no key ring would be built, but other hkdfguard.* properties are: "
+                + shown + (set.size() > MAX_PROPERTIES_SHOWN ? " and " + (set.size() - MAX_PROPERTIES_SHOWN) + " more" : "")
+                + ". Set hkdfguard.service-name, remove those properties, or declare your own KeyRing bean.");
+    }
+
+    // The names of the properties bound under prefix, each as its property source would spell it.
+    private static void collect(String prefix, Object value, TreeSet<String> names) {
+        if (value instanceof Map<?, ?> map && !map.isEmpty()) {
+            map.forEach((key, member) -> collect(prefix + "." + key, member, names));
+        } else if (value instanceof Collection<?> list && !list.isEmpty()) {
+            var index = 0;
+            for (var member : list)
+                collect(prefix + "[" + index++ + "]", member, names);
+        } else {
+            names.add(prefix);
+        }
+    }
+
+    /** Marks that {@link #hkdfGuardServiceNameCheck} passed; it holds nothing. */
+    public static final class ServiceNameCheck {
+        private ServiceNameCheck() {
+        }
     }
 
     /** @return AES-256-GCM, the provider every HkdfGuard port uses */

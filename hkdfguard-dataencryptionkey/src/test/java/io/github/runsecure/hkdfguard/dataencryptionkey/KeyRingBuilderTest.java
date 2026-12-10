@@ -127,6 +127,24 @@ class KeyRingBuilderTest {
     // --- Building -------------------------------------------------------------------------------
 
     @Test
+    void build_FailingOpen_SaysSoOnceAsAWarning_AndFailingClosedSaysNothing() {
+        var logger = new RecordingLogger();
+        try (var ring = await(configured(new AesGcmCryptoProviderFactoryImpl()).withEphemeralKey(1).withEphemeralKey(2)
+                .withFailOpenOnRefreshFailure().withLogger(logger).buildAsync())) {
+            var warnings = withEventId(logger, HkdfGuardLog.FAIL_OPEN_ENABLED);
+            assertEquals(1, warnings.size());
+            assertEquals(Level.WARN, warnings.getFirst().level());
+            assertTrue(warnings.getFirst().message().contains("fails open"), warnings.getFirst().message());
+            assertTrue(warnings.getFirst().message().contains("(event 3)"), warnings.getFirst().message());
+        }
+
+        var closed = new RecordingLogger();
+        try (var ring = await(configured(new AesGcmCryptoProviderFactoryImpl()).withEphemeralKey(1).withLogger(closed).buildAsync())) {
+            assertTrue(withEventId(closed, HkdfGuardLog.FAIL_OPEN_ENABLED).isEmpty());
+        }
+    }
+
+    @Test
     void build_FromKeyFilesAndEphemeralKeys_GivesAWorkingRingWhoseHighestVersionIsCurrent() throws IOException {
         var first = keyFile("v1.bin", utf8("wrapped-v1"));
         var second = keyFile("v2.bin", utf8("wrapped-v2"));

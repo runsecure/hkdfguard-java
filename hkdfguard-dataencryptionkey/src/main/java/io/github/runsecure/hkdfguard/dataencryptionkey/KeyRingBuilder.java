@@ -313,7 +313,8 @@ public final class KeyRingBuilder {
      * Opts out of failing closed: every provider keeps using its last good key no matter how many
      * refreshes fail, so revoking or losing the KEK never stops a running process. Choose this only
      * when availability matters more than revocation taking effect, and keep the crypto provider's
-     * error log visible - each failed refresh is logged, the only sign the KEK is gone.
+     * error log visible - each failed refresh is logged, the only sign the KEK is gone. The built
+     * ring says so once, as a warning ({@code HkdfGuardLog.FAIL_OPEN_ENABLED}).
      */
     public KeyRingBuilder withFailOpenOnRefreshFailure() {
         maxRefreshFailures = null;
@@ -462,6 +463,11 @@ public final class KeyRingBuilder {
                             .createEphemeralAsync(keyWrapper, keyRefreshInterval, maxRefreshFailures)
                             .thenApply(provider -> (DataEncryptionKey) new DataEncryptionKeyImpl(provider)), logger);
                 }
+
+                // Whoever reads the log should know, before the first refresh fails, that one won't
+                // stop anything - the setting may have come from configuration.
+                if (maxRefreshFailures == null)
+                    HkdfGuardLog.failOpenEnabled(logger);
 
                 return ring;
             } catch (Exception e) {

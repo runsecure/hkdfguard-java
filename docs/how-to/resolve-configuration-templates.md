@@ -108,7 +108,7 @@ resolved templates without knowing they were templates:
 // under the name "orders.connection-string"; vault is a HashiCorpVaultSecretCacheImpl.
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
         .add(local)
-        .add(vault);
+        .addValuesOnly(vault);
 
 var maxLength = secrets.findMaxDecryptedLengthAsync("orders.connection-string").join().orElseThrow();
 var connectionString = new char[maxLength];
@@ -122,12 +122,57 @@ are asked after every source, for values that aren't secret:
 ```java
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
         .add(local)
-        .add(vault)
+        .addValuesOnly(vault)
         .addValueProvider(mySettingsProvider);
 ```
 
-> **Security:** Any value in any source that holds `${...}` is a template, and a template can name
-> any value in any source. Add only sources you trust as much as the secrets they can reach.
+> **Security:** Any value that holds `${...}`, in any source added with `add`, is a template, and by
+> default a template can name any value in any source. Whoever can write one value to such a source
+> can read every other secret through it. Add with `add` only sources you trust as much as the
+> secrets they can reach, and narrow the rest as below.
+
+### Say which sources hold templates
+
+Add a source with `addValuesOnly` when it should supply values but never templates. It is checked
+in the same order as the others, and templates elsewhere can name its values, but its own values
+are answered exactly as stored, whatever they contain. Use it for:
+
+- a store that other people or systems write to, so that a value written there can't pull other
+  secrets into itself
+- raw secrets, since a generated password can contain `${`
+
+### Say what a template may reference
+
+`allowReferences` takes a predicate over the template's name and each key it names. It is asked
+before any value is looked up. A template that names a key it refuses throws
+`ConfigurationKeyException` with `ConfigurationKeyError.NOT_ALLOWED`. This example keeps each
+template to the names under its own prefix:
+
+```java
+var secrets = new ResolvingProtectedCacheCollection(keyRing)
+        .add(local)
+        .addValuesOnly(vault)
+        .allowReferences((template, key) ->
+                key.startsWith(template.substring(0, template.indexOf('.') + 1)));
+```
+
+The policy covers value providers as well as sources. Set it before the first lookup: a value that
+is already resolved stays cached until you call `invalidate` or `clear`.
+
+### Raw secrets and the `$${` escape
+
+In a template, write `$${name}` for the literal text `${name}`. The escape is applied only while a
+template is resolved, so it works only in a value that also holds at least one real item:
+
+| Stored value | Returned |
+|---|---|
+| `literal $${host} and ${host}` | `literal ${host} and db.internal` |
+| `p$${a}ss` (no items) | `p$${a}ss`, unchanged |
+| `p${a}ss` in an `add` source | resolved as a template: `${a}` is looked up |
+| `p${a}ss` in an `addValuesOnly` source | `p${a}ss` |
+
+So escaping is not a way to store a raw secret. Put raw secrets in a source added with
+`addValuesOnly`, unescaped.
 
 Some things to know:
 

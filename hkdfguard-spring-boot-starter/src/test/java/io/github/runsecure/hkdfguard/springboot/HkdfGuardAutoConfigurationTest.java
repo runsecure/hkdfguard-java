@@ -170,8 +170,58 @@ class HkdfGuardAutoConfigurationTest {
     }
 
     @Test
+    void propertiesWithoutAServiceNameFailStartup_NamingThem() {
+        runner.withPropertyValues("hkdfguard.key-refresh-interval=60", "hkdfguard.key-files[0].version=3",
+                        "hkdfguard.key-files[0].path=/etc/dek-v3.bin", "hkdfguard.ephemeral-keys[0]=4")
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure()).rootCause()
+                            .isInstanceOf(IllegalStateException.class)
+                            .hasMessageContaining("hkdfguard.service-name is not set")
+                            .hasMessageContaining("key-refresh-interval")
+                            .hasMessageContaining("key-files")
+                            .hasMessageContaining("ephemeral-keys")
+                            // The properties' names, never their values.
+                            .hasMessageNotContaining("dek-v3");
+                });
+    }
+
+    @Test
+    void aBlankServiceNameFailsStartupToo() {
+        runner.withPropertyValues("hkdfguard.service-name=  ", "hkdfguard.fail-open-on-refresh-failure=true")
+                .run(context -> assertThat(context.getStartupFailure()).rootCause()
+                        .hasMessageContaining("A service name is required"));
+    }
+
+    @Test
+    void theServiceNameCheckRunsUnderLazyInitialization() {
+        runner.withPropertyValues("hkdfguard.key-refresh-interval=60")
+                .withInitializer(context -> context.addBeanFactoryPostProcessor(
+                        new org.springframework.boot.LazyInitializationBeanFactoryPostProcessor()))
+                .run(context -> assertThat(context.getStartupFailure()).rootCause()
+                        .hasMessageContaining("hkdfguard.service-name is not set"));
+    }
+
+    @Test
+    void propertiesWithoutAServiceNameAreTheApplicationsToUseWhenItDeclaresItsOwnRing() {
+        runner.withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
+                .withPropertyValues("hkdfguard.key-refresh-interval=60", "hkdfguard.ephemeral-keys[0]=4")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(HkdfGuardOptions.class).getKeyRefreshInterval()).isEqualTo(60);
+                });
+    }
+
+    @Test
+    void otherPropertiesNeverCount() {
+        runner.withPropertyValues("management.health.hkdfguard.enabled=true", "hkdfguardian.name=x", "spring.application.name=orders")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
     void bindsKebabCasePropertiesOntoTheOptions() {
-        runner.withPropertyValues("hkdfguard.max-refresh-failures=4", "hkdfguard.ephemeral-key-rotation-hours=12",
+        runner.withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
+                .withPropertyValues("hkdfguard.max-refresh-failures=4", "hkdfguard.ephemeral-key-rotation-hours=12",
                         "hkdfguard.ephemeral-key-retention-hours=48", "hkdfguard.key-file-max-age-days=730", "hkdfguard.key-files[0].version=3",
                         "hkdfguard.key-files[0].path=/etc/dek-v3.bin")
                 .run(context -> {

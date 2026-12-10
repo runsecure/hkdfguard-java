@@ -45,6 +45,7 @@ public final class HkdfGuardLog {
     // The Node port numbers these 11 and 12; 11 was already BACKGROUND_TASK_TERMINATED here.
     public static final int KEY_FILE_AGE_WARNING = 12;
     public static final int KEY_FILE_EXPIRED = 13;
+    public static final int FAIL_OPEN_ENABLED = 14;
 
     // ISO-8601 UTC to the millisecond, as every port writes a timestamp into a message.
     private static final DateTimeFormatter ISO_MILLIS = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
@@ -183,6 +184,23 @@ public final class HkdfGuardLog {
                 .addKeyValue(EVENT_ID_KEY, ENCRYPTION_BUDGET_WARNING)
                 .log("This key has performed {} encryptions of its {} AES-GCM limit; rotate it before the limit, when it stops encrypting.",
                         encryptionCount, encryptionLimit);
+    }
+
+    /**
+     * Warn: a key ring was built to fail open, so a failed key refresh never suspends a key and
+     * revoking or losing the KEK doesn't stop the process. Logged once per ring, when it is built:
+     * the setting may come from configuration, and nothing else says it is in force until a refresh
+     * fails.
+     */
+    public static void failOpenEnabled(Logger logger) {
+        if (logger == null)
+            return;
+
+        logger.atWarn()
+                .addKeyValue(EVENT_ID_KEY, FAIL_OPEN_ENABLED)
+                .log("This key ring fails open on a failed key refresh (failOpenOnRefreshFailure): every key stays in use on its last good "
+                        + "copy however many refreshes fail, so revoking or losing the KEK does not stop this process. Each failed refresh is "
+                        + "logged as an error (event {}); alert on it.", KEY_REFRESH_FAILED);
     }
 
     /**

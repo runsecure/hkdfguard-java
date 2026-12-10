@@ -127,7 +127,10 @@ int length = protector.decrypt(encrypted, result);
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
   with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. Event 11,
   `BackgroundTaskTerminated`, is Java's own, so the key-file age events the other ports number 11
-  (`KeyFileAgeWarning`) and 12 (`KeyFileExpired`) are 12 and 13 here.
+  (`KeyFileAgeWarning`) and 12 (`KeyFileExpired`) are 12 and 13 here. Event 14,
+  `FailOpenEnabled`, is also Java's own: a ring built with `withFailOpenOnRefreshFailure()` (or
+  `failOpenOnRefreshFailure`) logs one warning when it is built, since nothing else says the
+  setting is in force until a refresh fails.
 - **Certificates**: Java has no X509Certificate2, so `CertificateOptionsLoader` returns a
   `LoadedCertificate`. The JDK's `KeyStore` opens fewer stores than .NET's X509Store, and no
   OpenSSL provider key: see [Loading a certificate](#loading-a-certificate) for what is refused.
@@ -323,7 +326,10 @@ hkdfguard:
 
 - **The ring** is built at startup only when `hkdfguard.service-name` is set, and closed with the
   context. Invalid settings, or a misspelt property under `hkdfguard`, fail startup with every
-  problem listed. Inject it as `KeyRing` (or `KeyRingImpl` for `createProtector`).
+  problem listed. So does any other `hkdfguard.*` property set without `hkdfguard.service-name`
+  (unless you declare your own `KeyRing` bean): configured key files that are never loaded would
+  otherwise go unnoticed. Inject it as `KeyRing` (or `KeyRingImpl` for `createProtector`).
+  `hkdfguard.fail-open-on-refresh-failure=true` logs a warning (event 14) at startup.
 - **The key wrapper** is the native one for the configured service, created when
   `hkdfguard-keywrapping-v1` loads: Java 25, run with `--enable-native-access=ALL-UNNAMED`. On Java
   21, or to use another KMS, declare a `KeyWrapper` bean. Declaring a `CryptoProviderFactory`,
@@ -1156,9 +1162,14 @@ later lookups decrypt straight into your buffer:
 
 ```java
 var secrets = new ResolvingProtectedCacheCollection(ring)
-        .add(local)   // holds "Password=${app-config#password}"
-        .add(vault);  // a HashiCorpVaultSecretCacheImpl
+        .add(local)             // holds "Password=${app-config#password}"
+        .addValuesOnly(vault);  // a HashiCorpVaultSecretCacheImpl: its values are never templates
 ```
+
+A source added with `add` may hold templates, and a template can name any value in any source, so
+whoever can write one value there can read the rest through it. Add a store that others write to,
+or that holds raw secrets, with `addValuesOnly`, and use `allowReferences` to say which names each
+template may reference.
 
 See [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md).
 

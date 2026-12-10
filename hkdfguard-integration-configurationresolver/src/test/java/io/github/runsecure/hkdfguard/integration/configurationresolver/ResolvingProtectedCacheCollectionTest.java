@@ -121,6 +121,105 @@ class ResolvingProtectedCacheCollectionTest {
         assertEquals(OptionalInt.empty(), providerOnly.findMaxDecryptedLength("host"));
     }
 
+    // --- Which sources hold templates, and what a template may reference -----------------------
+
+    @Test
+    void aValuesOnlySource_NeverHoldsATemplate_ButItsValuesFillOnes() {
+        var templates = new PlainSource().with("orders.connection-string", "Host=db;Password=${db-password}");
+        // Written by others, or holding raw secrets: "${admin-token}" here is text, not an item.
+        var store = new PlainSource()
+                .with("db-password", "p${admin-token}w")
+                .with("sneaky", "${admin-token}")
+                .with("admin-token", "root-token");
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(templates).addValuesOnly(store);
+
+        assertEquals("${admin-token}", chars(secrets, "sneaky"));
+        assertEquals("${admin-token}", bytes(secrets, "sneaky"));
+        assertEquals("p${admin-token}w", chars(secrets, "db-password"));
+        // Its values are inserted as they are, one level deep as ever.
+        assertEquals("Host=db;Password=p${admin-token}w", chars(secrets, "orders.connection-string"));
+        // Answered by the source itself: its value is never read to look for items.
+        assertEquals(OptionalInt.of("${admin-token}".length()), secrets.findMaxDecryptedLengthAsync("sneaky").join());
+        var before = store.decryptCount("admin-token");
+        secrets.findMaxDecryptedLength("admin-token");
+        assertEquals(before, store.decryptCount("admin-token"));
+    }
+
+    @Test
+    void theSameValue_InAnOrdinarySource_IsATemplate() {
+        var store = new PlainSource().with("sneaky", "${admin-token}").with("admin-token", "root-token");
+
+        assertEquals("root-token", chars(new ResolvingProtectedCacheCollection(ring).add(store), "sneaky"));
+        // Added both ways, it is values only.
+        assertEquals("${admin-token}", chars(new ResolvingProtectedCacheCollection(ring).add(store).addValuesOnly(store), "sneaky"));
+        assertThrows(NullPointerException.class, () -> new ResolvingProtectedCacheCollection(ring).addValuesOnly(null));
+    }
+
+    @Test
+    void allowReferences_DecidesWhatEachTemplateMayName_BeforeAnythingIsLookedUp() {
+        var store = new PlainSource()
+                .with("orders.connection-string", "Host=${orders.host};Password=${orders.password}")
+                .with("orders.report", "token=${billing.token}")
+                .with("orders.host", "db.internal")
+                .with("orders.password", "s3cret")
+                .with("billing.token", "b1lling");
+        var asked = new HashSet<String>();
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(store).allowReferences((template, key) -> {
+            asked.add(template + " -> " + key);
+            return key.startsWith(template.substring(0, template.indexOf('.') + 1));
+        });
+
+        assertEquals("Host=db.internal;Password=s3cret", chars(secrets, "orders.connection-string"));
+
+        var refused = assertThrows(ConfigurationKeyException.class, () -> secrets.findMaxDecryptedLength("orders.report"));
+        assertEquals(ConfigurationKeyError.NOT_ALLOWED, refused.getError());
+        assertEquals("billing.token", refused.getKey());
+        assertFalse(refused.getMessage().contains("billing"));
+        assertEquals(0, store.decryptCount("billing.token"));
+        assertEquals(0, store.lengthLookupCount("billing.token"));
+        var refusedAsync = assertInstanceOf(ConfigurationKeyException.class, failure(() -> secrets.decryptAsync("orders.report", new char[64])));
+        assertEquals(ConfigurationKeyError.NOT_ALLOWED, refusedAsync.getError());
+        assertEquals(Set.of("orders.connection-string -> orders.host", "orders.connection-string -> orders.password",
+                "orders.report -> billing.token"), asked);
+
+        // A value that isn't a template is nobody's reference: the policy isn't asked.
+        assertEquals("b1lling", chars(secrets, "billing.token"));
+        assertThrows(NullPointerException.class, () -> secrets.allowReferences(null));
+    }
+
+    @Test
+    void allowReferences_CoversValueProviders_AndAPolicyThatThrowsFailsTheLookup() {
+        var store = new PlainSource().with("greeting", "hello ${host}");
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(store).addValueProvider(new MapValueProvider(Map.of("host", "db")));
+        assertEquals("hello db", chars(secrets, "greeting"));
+
+        secrets.clear();
+        secrets.allowReferences((template, key) -> false);
+        assertEquals(ConfigurationKeyError.NOT_ALLOWED,
+                assertThrows(ConfigurationKeyException.class, () -> chars(secrets, "greeting")).getError());
+
+        secrets.allowReferences((template, key) -> {
+            throw new IllegalStateException("policy unavailable");
+        });
+        assertThrows(IllegalStateException.class, () -> chars(secrets, "greeting"));
+        assertInstanceOf(IllegalStateException.class, failure(() -> secrets.findMaxDecryptedLengthAsync("greeting")));
+    }
+
+    @Test
+    void anEscape_AppliesOnlyWhileATemplateIsResolved() {
+        var store = new PlainSource()
+                .with("template", "literal $${host} and ${host}")
+                .with("raw", "p$${a}ss")
+                .with("host", "db.internal");
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(store);
+
+        assertEquals("literal ${host} and db.internal", chars(secrets, "template"));
+        // No items, so not a template: answered unchanged, escape and all. A raw secret that may
+        // contain "${" belongs in a values-only source, unescaped.
+        assertEquals("p$${a}ss", chars(secrets, "raw"));
+        assertEquals("p${a}ss", chars(new ResolvingProtectedCacheCollection(ring).addValuesOnly(new PlainSource().with("raw", "p${a}ss")), "raw"));
+    }
+
     @Test
     void items_AreResolvedOneLevelDeep_AndEscapesApply() {
         var nested = new ResolvingProtectedCacheCollection(ring).add(new PlainSource()

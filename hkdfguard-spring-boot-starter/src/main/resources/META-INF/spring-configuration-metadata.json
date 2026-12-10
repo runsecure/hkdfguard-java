@@ -13,7 +13,7 @@
       "name": "hkdfguard.service-name",
       "type": "java.lang.String",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "The service whose KEK protects the ring's keys: 1-128 ASCII letters, digits or '.', e.g. com.example.orders. Setting it turns the key ring on."
+      "description": "The service whose KEK protects the ring's keys: 1-128 ASCII letters, digits or '.', e.g. com.example.orders. Setting it turns the key ring on; any other hkdfguard property set without it fails startup, unless the application declares its own KeyRing."
     },
     {
       "name": "hkdfguard.key-refresh-interval",
@@ -31,7 +31,7 @@
       "name": "hkdfguard.fail-open-on-refresh-failure",
       "type": "java.lang.Boolean",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Keep serving on the last good key however many refreshes fail, so revoking the KEK never stops the process. Can't be combined with max-refresh-failures.",
+      "description": "Keep serving on the last good key however many refreshes fail, so revoking the KEK never stops the process. A warning is logged at startup when it is on. Can't be combined with max-refresh-failures.",
       "defaultValue": false
     },
     {

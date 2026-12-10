@@ -14,15 +14,19 @@ import io.opentelemetry.api.common.Attributes;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -35,9 +39,16 @@ import java.util.function.Supplier;
  * cached, so later lookups only decrypt it. A value without items is answered by its source,
  * unchanged. The counterpart of .NET's {@code ResolvingProtectedCacheCollection}.
  * <p>
- * <b>Templates are trusted.</b> A template's items may name any value in any source, so every source
- * must be as trusted as the secrets it can reach: a template comes from whichever source holds its
- * name, and nothing marks one source as templates only. Items are resolved one level deep: an item
+ * <b>Templates are trusted.</b> Unless told otherwise, a template comes from whichever source holds
+ * its name and its items may name any value in any source, so every source must be as trusted as the
+ * secrets it can reach: whoever can write one value containing <code>$&#123;...&#125;</code> can read
+ * the rest through it. Two controls narrow that. A source added with {@link #addValuesOnly} never
+ * holds templates - its values are answered exactly as stored, whatever they contain - which is the
+ * place for a store others write to, and for any raw secret that may itself contain
+ * <code>$&#123;</code>. And {@link #allowReferences} decides which names each template may reference.
+ * The escape ({@code $${name}} for the literal <code>$&#123;name&#125;</code>) is applied only while
+ * a template is resolved: a value holding no items at all is answered unchanged, escape included, so
+ * escaping is not a way to store a raw secret. Items are resolved one level deep: an item
  * whose value is itself a template inserts that template's text unresolved. A value that is a
  * template but names a value no source or provider has throws {@code ConfigurationKeyException} on
  * lookup, rather than reporting the name missing. One that resolves to nothing is reported missing,
@@ -70,6 +81,9 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
     private final int maxResolvedLength;
     private final List<ProtectedReadOnlyCache> sources = new CopyOnWriteArrayList<>();
     private final List<ValueProvider> valueProviders = new CopyOnWriteArrayList<>();
+    // By identity: a source is values only because of how it was added, not what it equals.
+    private final Set<ProtectedReadOnlyCache> valuesOnly = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private volatile BiPredicate<String, String> referencePolicy = (template, key) -> true;
     private final ConcurrentHashMap<String, ProtectedReadOnlyCache> plain = new ConcurrentHashMap<>();
     private final Object gate = new Object();
     // Replaced, not emptied, by clear(); both written under gate.
@@ -133,6 +147,44 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
      */
     public ResolvingProtectedCacheCollection add(ProtectedReadOnlyCache source) {
         sources.add(Objects.requireNonNull(source, "source"));
+        return this;
+    }
+
+    /**
+     * Registers {@code source} as {@link #add} does - checked in the same order, for names and for
+     * the items in templates alike - but as a source of values only: nothing in it is ever a
+     * template. A value of its own is answered exactly as stored, even one holding
+     * <code>$&#123;...&#125;</code>, and is never read to look for items. Use it for a store that
+     * others can write to (so that writing one value there can't pull other secrets into it), and
+     * for raw secrets - a generated password may contain <code>$&#123;</code>. A source added both
+     * ways is values only.
+     *
+     * @param source the source
+     * @return this same collection, for fluent chaining
+     */
+    public ResolvingProtectedCacheCollection addValuesOnly(ProtectedReadOnlyCache source) {
+        Objects.requireNonNull(source, "source");
+        valuesOnly.add(source);
+        sources.add(source);
+        return this;
+    }
+
+    /**
+     * Sets which names a template may reference: {@code allowed} is asked with the template's name
+     * and each key its items name, before any value is looked up, and a template naming a key it
+     * refuses throws {@link ConfigurationKeyException} with
+     * {@link ConfigurationKeyError#NOT_ALLOWED} on lookup - from sources and value providers alike.
+     * Without one, a template may name anything. For example, to keep each template to the secrets
+     * under its own prefix: {@code (template, key) -> key.startsWith(prefixOf(template))}. It
+     * replaces any policy set before; set it before the first lookup, since a value already resolved
+     * stays cached until {@link #invalidate} or {@link #clear}. It may be called from any thread,
+     * and must not block.
+     *
+     * @param allowed given a template's name and a key it names, whether it may reference it
+     * @return this same collection, for fluent chaining
+     */
+    public ResolvingProtectedCacheCollection allowReferences(BiPredicate<String, String> allowed) {
+        referencePolicy = Objects.requireNonNull(allowed, "allowed");
         return this;
     }
 
@@ -373,6 +425,10 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             if (match == null)
                 return CompletableFuture.completedFuture(Found.MISSING);
 
+            // A values-only source holds no templates: its value isn't even read to look.
+            if (valuesOnly.contains(match.source()))
+                return CompletableFuture.completedFuture(remember(name, match.source(), startGeneration));
+
             // The source has the value in hand now, so reading it doesn't fetch.
             var template = readTemplate(match.source(), name, match.maxLength());
             if (template == null)
@@ -383,6 +439,12 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             // the template - plaintext, and whatever credentials it spells out - never zeroed.
             CompletableFuture<Long> bounds;
             try {
+                // Before anything is asked for a key: a refused one is never looked up.
+                var policy = referencePolicy;
+                for (var key : template.reader().keys()) {
+                    if (!policy.test(name, key))
+                        throw new ConfigurationKeyException(key, ConfigurationKeyError.NOT_ALLOWED);
+                }
                 bounds = sumBounds(template.reader().keys().iterator(), async, template.length());
             } catch (RuntimeException | Error e) {
                 ArrayUtility.zeroMemory(template.value());
