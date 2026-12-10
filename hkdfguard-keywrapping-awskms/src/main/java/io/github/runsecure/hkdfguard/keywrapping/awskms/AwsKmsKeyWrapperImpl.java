@@ -206,7 +206,8 @@ public final class AwsKmsKeyWrapperImpl implements KeyWrapper {
      *         {@link WrappedKeyLimits#MAX_BYTES}, or KMS refused it - tampered with, wrapped under
      *         another key, or under a different encryption context - or could not be reached (the
      *         AWS exception is the cause), or with an {@link IllegalArgumentException} when result
-     *         is too small for the revealed key. On any failure after KMS is called, result is zeroed.
+     *         is too small for the revealed key. On any failure after KMS is called - cancelling
+     *         the returned future included - result is zeroed.
      * @throws NullPointerException wrapped or result is null
      */
     @Override
@@ -225,21 +226,22 @@ public final class AwsKmsKeyWrapperImpl implements KeyWrapper {
                 .encryptionAlgorithm(EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT)
                 .build();
 
-        var call = send(() -> client.decrypt(request));
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
-            try {
-                if (error != null)
-                    throw translate(error, "unwrap");
+        // Zeroes result however the returned future fails, a cancellation during the copy included,
+        // and the plaintext of a response that arrives after one. A response the SDK still holds
+        // when its own future is cancelled never reaches here: like the SDK's other copies, it is
+        // out of reach (see the class comment).
+        return KeyWrapperFutures.revealing(send(() -> client.decrypt(request)), result, (response, error) -> {
+            if (error != null)
+                throw translate(error, "unwrap");
 
-                var revealed = response.plaintext();
-                if (revealed == null)
-                    throw new CryptographicException("AWS KMS unwrap for key '" + keyId + "' returned no plaintext.");
-                return copyRevealed(revealed, result);
-            } catch (RuntimeException | Error e) {
-                ArrayUtility.zeroMemory(result);
-                throw e;
-            }
-        }), call);
+            var revealed = response.plaintext();
+            if (revealed == null)
+                throw new CryptographicException("AWS KMS unwrap for key '" + keyId + "' returned no plaintext.");
+            return copyRevealed(revealed, result);
+        }, response -> {
+            if (response.plaintext() != null)
+                ArrayUtility.zeroMemory(response.plaintext().asByteArrayUnsafe());
+        });
     }
 
     /**

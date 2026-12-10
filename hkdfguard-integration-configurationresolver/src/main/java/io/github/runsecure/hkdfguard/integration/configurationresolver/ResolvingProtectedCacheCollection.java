@@ -378,7 +378,17 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             if (template == null)
                 return CompletableFuture.completedFuture(remember(name, match.source(), startGeneration));
 
-            return sumBounds(template.reader().keys().iterator(), async, template.length())
+            // The first source is asked before any future exists to carry its failure, so a source
+            // that throws (a store that is down, a name it refuses) would otherwise leave here with
+            // the template - plaintext, and whatever credentials it spells out - never zeroed.
+            CompletableFuture<Long> bounds;
+            try {
+                bounds = sumBounds(template.reader().keys().iterator(), async, template.length());
+            } catch (RuntimeException | Error e) {
+                ArrayUtility.zeroMemory(template.value());
+                throw e;
+            }
+            return bounds
                     .thenApply(bound -> resolve(name, template, bound, startGeneration))
                     .whenComplete((found, error) -> ArrayUtility.zeroMemory(template.value()));
         });

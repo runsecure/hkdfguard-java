@@ -7,8 +7,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * A KeyWrapper that reveals a fresh random key (or a fixed one), counting calls - isolates provider
- * tests from any real native KMS machinery. Thread-safe: the provider unwraps from its background
+ * A KeyWrapper that reveals one key on every unwrap, as a real wrapper does for one wrapped payload
+ * (random unless given), counting calls - isolates provider tests from any real native KMS machinery. Thread-safe: the provider unwraps from its background
  * refresh thread while the test thread reconfigures it.
  */
 class FakeKeyWrapper implements KeyWrapper {
@@ -39,14 +39,18 @@ class FakeKeyWrapper implements KeyWrapper {
      */
     volatile java.util.concurrent.CountDownLatch blockUnwrap;
 
+    /** When set, unwrapAsync reveals a fresh random key instead of this wrapper's own - a wrapper or KMS answering wrongly. */
+    volatile boolean revealAnotherKey;
+
+    /** Every array an unwrap revealed a key into, in order. */
+    final java.util.List<byte[]> unwrapResults = new java.util.concurrent.CopyOnWriteArrayList<>();
+
     FakeKeyWrapper() {
-        this(null);
+        this(randomKey());
     }
 
     /**
-     * @param fixedKey revealed on every unwrap (as a real wrapper does for one wrapped payload)
-     *                 instead of a fresh random key - needed by any test that decrypts across a
-     *                 background refresh
+     * @param fixedKey revealed on every unwrap
      */
     FakeKeyWrapper(byte[] fixedKey) {
         this.fixedKey = fixedKey;
@@ -98,7 +102,8 @@ class FakeKeyWrapper implements KeyWrapper {
         var override = unwrapBytesWrittenOverride;
         var written = override != null ? override : result.length;
         var filled = Math.min(written, result.length);
-        if (fixedKey == null) {
+        unwrapResults.add(result);
+        if (revealAnotherKey) {
             var random = new byte[filled];
             RANDOM.nextBytes(random);
             System.arraycopy(random, 0, result, 0, filled);

@@ -36,6 +36,7 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.zip.CRC32C;
 import org.slf4j.Logger;
@@ -238,7 +239,8 @@ public final class GoogleKmsKeyWrapperImpl implements KeyWrapper {
      *         under another key, or under a different context - or could not be reached (the
      *         client's {@link ApiException} is the cause), or the response was corrupted in transit,
      *         or with an {@link IllegalArgumentException} when result is too small for the revealed
-     *         key. On any failure after Cloud KMS is called, result is zeroed.
+     *         key. On any failure after Cloud KMS is called - cancelling the returned future
+     *         included - result is zeroed.
      * @throws NullPointerException wrapped or result is null
      */
     @Override
@@ -258,17 +260,15 @@ public final class GoogleKmsKeyWrapperImpl implements KeyWrapper {
                 .setAdditionalAuthenticatedDataCrc32C(Int64Value.of(aadCrc32c))
                 .build();
 
-        var call = send(() -> client.decryptCallable().futureCall(request));
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
-            try {
-                if (error != null)
-                    throw translate(error, "unwrap");
-                return copyRevealed(response, result);
-            } catch (RuntimeException | Error e) {
-                ArrayUtility.zeroMemory(result);
-                throw e;
-            }
-        }), call);
+        // Zeroes result however the returned future fails, a cancellation during the copy included,
+        // and the plaintext of a response that arrives after one - whether the cancellation reached
+        // the call first (send's discard) or only the future returned here (revealing's).
+        Consumer<DecryptResponse> discard = response -> scrub(response.getPlaintext());
+        return KeyWrapperFutures.revealing(send(() -> client.decryptCallable().futureCall(request), discard), result, (response, error) -> {
+            if (error != null)
+                throw translate(error, "unwrap");
+            return copyRevealed(response, result);
+        }, discard);
     }
 
     /**
@@ -281,7 +281,7 @@ public final class GoogleKmsKeyWrapperImpl implements KeyWrapper {
      */
     @Override
     public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-        // wrapAsync copies the DEK before it returns, so it can be zeroed straight away.
+        // The DEK is zeroed once the wrap has completed, however it ends.
         return LocalKeyGeneration.generateAndWrap(this, GENERATED_KEY_LENGTH, result);
     }
 
@@ -455,6 +455,12 @@ public final class GoogleKmsKeyWrapperImpl implements KeyWrapper {
     // The client's future as a CompletableFuture, or a failed one if the call threw instead of
     // returning one. Cancelling it cancels the client's future, and with it the gRPC call.
     private static <T> CompletableFuture<T> send(Supplier<ApiFuture<T>> call) {
+        return send(call, null);
+    }
+
+    // As send, with discard given a response that arrives once the future was already completed -
+    // cancelled, that is - and so reaches nobody; null when a response holds nothing to zero.
+    private static <T> CompletableFuture<T> send(Supplier<ApiFuture<T>> call, Consumer<T> discard) {
         ApiFuture<T> sent;
         try {
             sent = Objects.requireNonNull(call.get(), "The Cloud KMS client returned no future.");
@@ -466,7 +472,8 @@ public final class GoogleKmsKeyWrapperImpl implements KeyWrapper {
         ApiFutures.addCallback(sent, new ApiFutureCallback<T>() {
             @Override
             public void onSuccess(T value) {
-                future.complete(value);
+                if (!future.complete(value) && discard != null && value != null)
+                    discard.accept(value);
             }
 
             @Override

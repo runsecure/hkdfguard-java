@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
@@ -299,19 +300,69 @@ class AesGcmCryptoProviderImplTest {
     }
 
     @Test
-    void backgroundRefresh_SwapsInANewSession_AndRetiresTheOldOneOnlyOneIntervalLater() {
-        var wrapper = new FakeKeyWrapper(FakeKeyWrapper.randomKey());
+    void backgroundRefresh_KeepsTheSessionAndItsCiphers_AndZeroesTheKeyItRevealed() {
+        var wrapper = new FakeKeyWrapper();
         try (var provider = create(wrapper, 1)) {
             var first = provider.currentSession();
+            var plaintext = utf8("across a refresh");
+            var ciphertext = new byte[provider.getEncryptedAllocationLength(plaintext.length)];
+            provider.encrypt(plaintext.clone(), ciphertext);
 
-            sleep(1300); // one refresh: first is retired, not yet closed
-            var second = provider.currentSession();
-            assertNotSame(first, second);
+            sleep(2300); // two refreshes
+            assertTrue(wrapper.unwrapCallCount() >= 3);
+
+            // The same session, with the one cipher it built: no second copy of the key or of its
+            // key schedule was made.
+            assertSame(first, provider.currentSession());
             assertFalse(first.isClosed());
+            assertEquals(1, first.instanceCount());
+            // The first reveal's array is the session's key; every refresh's is zeroed.
+            assertSame(first.key(), wrapper.unwrapResults.get(0));
+            assertFalse(ArrayUtilityProbe.isZero(first.key()));
+            for (var i = 1; i < wrapper.unwrapResults.size(); i++)
+                assertTrue(ArrayUtilityProbe.isZero(wrapper.unwrapResults.get(i)), "refresh " + i + " left its key in memory");
 
-            sleep(1000); // the next refresh closes it
-            assertTrue(first.isClosed());
-            assertFalse(provider.currentSession().isClosed());
+            var decrypted = new byte[plaintext.length];
+            provider.decrypt(ciphertext, decrypted);
+            assertArrayEquals(plaintext, decrypted);
+        }
+    }
+
+    @Test
+    void aRefreshThatRevealsADifferentKey_IsAFailedRefresh_AndThatKeyIsNeverUsed() {
+        var logger = new RecordingLogger();
+        var wrapper = new FakeKeyWrapper();
+        try (var provider = create(wrapper, 1, 2, logger)) {
+            var session = provider.currentSession();
+            var plaintext = utf8("under the real key");
+            var ciphertext = new byte[provider.getEncryptedAllocationLength(plaintext.length)];
+            provider.encrypt(plaintext.clone(), ciphertext);
+
+            wrapper.revealAnotherKey = true;
+            sleep(1400); // one refresh, refused
+
+            var failures = withEventId(logger, HkdfGuardLog.KEY_REFRESH_FAILED);
+            assertEquals(1, failures.size());
+            assertInstanceOf(CryptographicException.class, failures.get(0).exception());
+            assertTrue(failures.get(0).exception().getMessage().contains("different key"));
+            // The key in use is unchanged, and the other one is gone.
+            assertSame(session, provider.currentSession());
+            assertTrue(ArrayUtilityProbe.isZero(wrapper.unwrapResults.get(wrapper.unwrapResults.size() - 1)));
+            var decrypted = new byte[plaintext.length];
+            provider.decrypt(ciphertext, decrypted);
+            assertArrayEquals(plaintext, decrypted);
+
+            sleep(1000); // a second: the policy suspends key access, as for any failed refresh
+            assertTrue(provider.isKeyAccessSuspended());
+            assertTrue(session.isClosed());
+
+            // The right key again: service resumes on a session of its own, under the same key.
+            wrapper.revealAnotherKey = false;
+            sleep(1100);
+            assertFalse(provider.isKeyAccessSuspended());
+            assertNotSame(session, provider.currentSession());
+            provider.decrypt(ciphertext, decrypted);
+            assertArrayEquals(plaintext, decrypted);
         }
     }
 
@@ -349,18 +400,18 @@ class AesGcmCryptoProviderImplTest {
     }
 
     @Test
-    void close_AfterRefreshes_ClosesTheRetiredSessionAsWellAsTheCurrentOne() {
+    void close_AfterRefreshes_ClosesTheSession_AndLeavesNoRevealedKey() {
         var wrapper = new FakeKeyWrapper();
         var provider = create(wrapper, 1);
 
-        // Two ticks: the first retires the initial session, the second closes it and retires the
-        // first refresh's - leaving one current and one retiring at close.
-        sleep(2500);
+        sleep(2500); // two ticks
         assertTrue(wrapper.unwrapCallCount() >= 3);
         var current = provider.currentSession();
 
         assertDoesNotThrow(provider::close);
         assertTrue(current.isClosed());
+        for (var revealed : wrapper.unwrapResults)
+            assertTrue(ArrayUtilityProbe.isZero(revealed));
         assertThrows(IllegalStateException.class, () -> provider.encrypt(new byte[] {1}, new byte[64]));
     }
 
@@ -739,19 +790,20 @@ class AesGcmCryptoProviderImplTest {
     }
 
     @Test
-    void failClosed_AfterASuccessfulRefresh_ClosesTheRetiredSessionToo() {
+    void failClosed_AfterASuccessfulRefresh_LeavesNoRevealedKey() {
         var wrapper = new FakeKeyWrapper(FakeKeyWrapper.randomKey());
         try (var provider = await(AesGcmCryptoProviderImpl.createAsync(wrapper, wrapped(), 1, 1))) {
             var first = provider.currentSession();
-            sleep(1300); // tick ~1 s succeeds: the first session is retired
+            sleep(1300); // tick ~1 s succeeds: the session carries on
             assertTrue(wrapper.unwrapCallCount() >= 2);
-            var second = provider.currentSession();
+            assertSame(first, provider.currentSession());
             wrapper.throwOnUnwrap = new CryptographicException("KEK revoked");
             sleep(1000); // tick ~2 s fails: suspend
 
             assertTrue(provider.isKeyAccessSuspended());
             assertTrue(first.isClosed());
-            assertTrue(second.isClosed());
+            for (var revealed : wrapper.unwrapResults)
+                assertTrue(ArrayUtilityProbe.isZero(revealed));
             assertThrows(CryptographicException.class, () -> provider.encrypt(utf8("x"), new byte[64]));
         }
     }

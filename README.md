@@ -105,7 +105,10 @@ int length = protector.decrypt(encrypted, result);
   live copy of a secret but not copies a compacting GC may have left. Native KMS buffers are
   off-heap and zeroed before release. BouncyCastle's AES cipher also keeps an expanded key schedule,
   from which the key can be recovered; closing a session releases it rather than overwriting it, so
-  it stays in the heap until the collector reuses that memory. Process hardening, which blocks core
+  it stays in the heap until the collector reuses that memory. A key ring's background refresh
+  adds no such copy: the key it reveals is compared with the one in use (by a per-process HMAC) and
+  zeroed, and the session and its ciphers carry on. A refresh that reveals a different key is a
+  failed refresh, counted by the refresh-failure policy, and that key is never used. Process hardening, which blocks core
   dumps and debugger attachment, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
   with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. Event 11,

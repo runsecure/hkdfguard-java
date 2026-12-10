@@ -407,6 +407,41 @@ class AwsKmsKeyWrapperImplTest {
     }
 
     @Test
+    void cancellingAnUnwrap_CancelsTheKmsRequest_AndZeroesTheResult() {
+        var kms = new FakeKms();
+        var wrapper = new AwsKmsKeyWrapperImpl(kms, KEY_ARN, CONTEXT);
+        var wrapped = new byte[WrappedKeyLimits.MAX_BYTES];
+        int length = await(wrapper.wrapAsync(random(32), wrapped));
+        kms.deferred = true;
+        var result = filled(32, 0xAA);
+
+        var future = wrapper.unwrapAsync(Arrays.copyOf(wrapped, length), result);
+        assertTrue(future.cancel(true));
+
+        assertTrue(kms.futures.getLast().isCancelled());
+        assertTrue(ArrayUtility.isNullOrEmpty(result));
+    }
+
+    @Test
+    void anUnwrapResponseNobodyWaitsFor_IsZeroed_AndNeverCopied() throws Exception {
+        var kms = new FakeKms();
+        var wrapper = new AwsKmsKeyWrapperImpl(kms, KEY_ARN, CONTEXT);
+        var wrapped = new byte[WrappedKeyLimits.MAX_BYTES];
+        int length = await(wrapper.wrapAsync(random(32), wrapped));
+        kms.deferred = true;
+        var result = filled(32, 0xAA);
+
+        // Completed by the caller, not cancelled: the KMS call runs on and answers.
+        var future = wrapper.unwrapAsync(Arrays.copyOf(wrapped, length), result);
+        assertTrue(future.completeExceptionally(new IllegalStateException("abandoned")));
+        kms.futures.getLast().get(5, TimeUnit.SECONDS);
+
+        assertEquals(1, kms.decryptPlaintexts.size());
+        assertTrue(ArrayUtility.isNullOrEmpty(kms.decryptPlaintexts.getFirst().asByteArrayUnsafe()));
+        assertTrue(ArrayUtility.isNullOrEmpty(result));
+    }
+
+    @Test
     void cancellingTheFuture_CancelsTheKmsRequest() throws Exception {
         var kms = new FakeKms();
         kms.deferred = true;

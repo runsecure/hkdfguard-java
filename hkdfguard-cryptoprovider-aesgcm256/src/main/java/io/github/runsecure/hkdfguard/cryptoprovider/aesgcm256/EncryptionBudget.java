@@ -62,12 +62,21 @@ final class EncryptionBudget {
      * DEK - two key rings built from one key file draw on one count, not two.
      */
     static EncryptionBudget forKey(byte[] key) {
+        return BY_KEY.computeIfAbsent(Hex.toHexString(fingerprint(key)), ignored -> new EncryptionBudget());
+    }
+
+    /**
+     * What tells one key from another in this process without keeping either: an HMAC of the key
+     * under a key generated for this process, so it means nothing in any other process or after a
+     * restart. A provider compares the key each refresh reveals with it.
+     */
+    static byte[] fingerprint(byte[] key) {
         var mac = new HMac(SHA256Digest.newInstance());
         mac.init(new KeyParameter(REGISTRY_KEY));
         mac.update(key, 0, key.length);
         var id = new byte[mac.getMacSize()];
         mac.doFinal(id, 0);
-        return BY_KEY.computeIfAbsent(Hex.toHexString(id), ignored -> new EncryptionBudget());
+        return id;
     }
 
     long getWarningThreshold() {

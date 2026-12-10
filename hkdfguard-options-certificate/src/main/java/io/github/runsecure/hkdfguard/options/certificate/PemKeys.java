@@ -87,11 +87,16 @@ final class PemKeys {
         var der = block(pem, label);
         if (der == null) {
             var other = password == null ? ENCRYPTED : PLAIN;
-            if (block(pem, other) != null)
+            // Decoded only to learn that it is there - and, when a password was configured, the key
+            // itself, in the clear: zeroed before the refusal.
+            var otherDer = block(pem, other);
+            if (otherDer != null) {
+                ArrayUtility.zeroMemory(otherDer);
                 throw new CryptographicException(password == null
                         ? "The key in '" + path + "' is encrypted, but no File.PasswordSecretName names its password."
                         : "The key in '" + path + "' isn't encrypted, but File.PasswordSecretName names a password: encrypt it as PKCS#8 "
                                 + "(openssl pkcs8 -topk8 -v2 aes-256-cbc), or unset the password and set File.AllowUnprotectedPrivateKey.");
+            }
             throw new CryptographicException("'" + path + "' holds no PEM \"" + label + "\" block: the key must be PKCS#8"
                     + (password == null ? "" : ", encrypted") + " (convert a PKCS#1 or SEC1 key with openssl pkcs8 -topk8).");
         }

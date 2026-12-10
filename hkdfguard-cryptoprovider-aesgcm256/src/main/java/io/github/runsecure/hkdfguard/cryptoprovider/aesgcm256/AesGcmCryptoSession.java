@@ -43,6 +43,8 @@ import org.slf4j.Logger;
  * zeroed. Re-keying overwrites the GHASH tables in place, but BouncyCastle builds a new AES key
  * schedule array on every keying, so the old schedule is released, not overwritten: it stays in
  * the heap until the garbage collector reuses that memory, and the key can be recovered from it.
+ * That is one schedule per cipher built, for the life of the session: a provider's background
+ * refresh keeps its session rather than building another, so refreshing adds none.
  */
 final class AesGcmCryptoSession implements AutoCloseable {
     static final int TAG_SIZE = 16;

@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.integration.configurationresolver;
 
 import static io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.bytes;
 import static io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.chars;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -338,6 +339,35 @@ class ResolvingProtectedCacheCollectionTest {
         assertThrows(IllegalStateException.class, () -> failing.decrypt("conn", new char[8]));
         assertInstanceOf(IllegalStateException.class, failure(() -> failing.decryptAsync("conn", new char[8])));
         assertInstanceOf(IllegalStateException.class, failure(() -> failing.findMaxDecryptedLengthAsync("conn")));
+    }
+
+    @Test
+    void sourceThatThrowsWhileATemplateIsSized_FailsTheLookup_AndTheTemplateIsZeroed() {
+        // Holds the template, hands it over, then fails when asked about the first value it names.
+        var templates = new java.util.concurrent.CopyOnWriteArrayList<byte[]>();
+        var failing = new PlainSource() {
+            @Override
+            public int decrypt(String name, byte[] result) {
+                if (name.equals("conn"))
+                    templates.add(result);
+                return super.decrypt(name, result);
+            }
+
+            @Override
+            public OptionalInt findMaxDecryptedLength(String name) {
+                if (name.equals("host"))
+                    throw new IllegalStateException("the store is down");
+                return super.findMaxDecryptedLength(name);
+            }
+        }.with("conn", "Host=${host};Password=literal-s3cret");
+        var resolving = new ResolvingProtectedCacheCollection(ring).add(failing);
+
+        assertThrows(IllegalStateException.class, () -> resolving.decrypt("conn", new char[64]));
+        assertInstanceOf(IllegalStateException.class, failure(() -> resolving.decryptAsync("conn", new char[64])));
+
+        assertEquals(2, templates.size());
+        for (var template : templates)
+            assertArrayEquals(new byte[template.length], template, "the decrypted template was left in memory");
     }
 
     @Test

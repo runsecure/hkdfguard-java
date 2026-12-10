@@ -517,6 +517,19 @@ class GoogleKmsKeyWrapperImplTest {
     }
 
     @Test
+    void cancellingAnUnwrap_ZeroesTheResult() throws InterruptedException {
+        kms.hang = true;
+        var wrapper = wrapper(KEY_NAME, CONTEXT);
+        var result = filled(32, 0xAA);
+
+        var future = wrapper.unwrapAsync(new byte[64], result);
+        assertTrue(future.cancel(true));
+
+        assertTrue(kms.cancelled.await(5, TimeUnit.SECONDS), "Cloud KMS never saw the call cancelled.");
+        assertTrue(ArrayUtility.isNullOrEmpty(result));
+    }
+
+    @Test
     void cancellingTheFuture_CancelsTheKmsRequest() throws InterruptedException {
         kms.hang = true;
         var wrapper = wrapper(KEY_NAME, CONTEXT);

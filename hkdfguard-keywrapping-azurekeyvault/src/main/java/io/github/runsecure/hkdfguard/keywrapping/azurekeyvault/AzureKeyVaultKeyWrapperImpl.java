@@ -315,7 +315,7 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
      */
     @Override
     public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-        // wrapAsync copies the DEK before it returns, so it can be zeroed straight away.
+        // The DEK is zeroed once the wrap has completed, however it ends.
         return LocalKeyGeneration.generateAndWrap(this, GENERATED_KEY_LENGTH, result);
     }
 

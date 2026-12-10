@@ -383,8 +383,7 @@ public final class HashiCorpVaultTransitKeyWrapperImpl implements KeyWrapper, Au
     @Override
     public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
         Objects.requireNonNull(result, "result");
-        // wrapAsync encodes the DEK into its request body before it returns, so it can be zeroed
-        // straight away.
+        // The DEK is zeroed once the wrap has completed, however it ends.
         if (hasContext)
             return LocalKeyGeneration.generateAndWrap(this, GENERATED_KEY_LENGTH, result);
 

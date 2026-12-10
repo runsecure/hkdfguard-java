@@ -15,6 +15,7 @@ import io.github.runsecure.hkdfguard.diagnostics.SpanScope;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -28,17 +29,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Tracks one cached {@link AesGcmCryptoSession}, bound to a single wrapped DEK. A background virtual
- * thread, ticking every expirySeconds, proactively reveals the DEK fresh (via
- * {@code keyWrapper.unwrapAsync(wrapped, ...)}) and builds the next session before the current one
- * expires, then swaps it in - so encrypt/decrypt never pay the unwrap cost themselves; only
- * {@link #createAsync} does, once. The replaced session is kept for one more interval before being
- * closed (zeroing its key), so an operation that captured it just before the swap completes
- * normally. Thread-safe: only createAsync and the single background loop ever reveal the key.
+ * Tracks one cached {@link AesGcmCryptoSession}, bound to a single wrapped DEK. A background
+ * thread, ticking every expirySeconds, reveals the DEK again (via
+ * {@code keyWrapper.unwrapAsync(wrapped, ...)}) - so encrypt/decrypt never pay the unwrap cost
+ * themselves; only {@link #createAsync} does, once. Thread-safe: only createAsync and the single
+ * background loop ever reveal the key.
  * <p>
  * A refresh re-reveals the <em>same</em> DEK, so it is a periodic re-check that the KEK is still
- * accessible, not a bound on how long the DEK value exists in memory. What happens when that check
- * fails is the refresh-failure policy: by default,
+ * accessible, not a bound on how long the DEK value exists in memory. The key it reveals is compared
+ * with the one the provider was created with (by a per-process HMAC of each, never the keys
+ * themselves) and zeroed: the session in use, and the ciphers it has keyed, carry on, so a refresh
+ * leaves no further copy of the key or its AES key schedule behind. A new session is built from the
+ * revealed key only to resume after key access was suspended. A refresh that reveals a
+ * <em>different</em> key - a key wrapper or KMS answering wrongly - is a failed refresh: values
+ * encrypted under it would be stamped with this key's version and never decrypt again. What happens
+ * when a refresh fails is the refresh-failure policy: by default,
  * {@link RefreshFailurePolicy#DEFAULT_MAX_REFRESH_FAILURES} consecutive failures close every session
  * (zeroing the DEK) and suspend encrypt/decrypt - they throw {@link CryptographicException} - until
  * a later refresh succeeds and operation resumes. Passing a null {@code maxRefreshFailures} instead
@@ -78,18 +83,17 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
     private volatile boolean closing;
     // Set if the refresh loop ever ends other than by close: nothing re-checks the KEK after that.
     private volatile boolean refreshLoopTerminated;
+    // Replaced only after a suspension closed it: a refresh that reveals the same key keeps it.
     private volatile AesGcmCryptoSession current;
-    // The session a refresh replaced. encrypt/decrypt read current without a lock, so a call that
-    // captured the old session just before a swap may still be using it; it's closed one interval
-    // later, on the next swap (or on close), rather than immediately.
-    private AesGcmCryptoSession retiring;
+    // EncryptionBudget.fingerprint of the key the provider was created with.
+    private final byte[] keyFingerprint;
     // A reveal a refresh stopped waiting for, while it may still be running. Touched only by the
     // refresh thread. See refresh.
-    private CompletableFuture<AesGcmCryptoSession> abandonedReveal;
+    private CompletableFuture<byte[]> abandonedReveal;
 
     // Construction always goes through createAsync, so the first key reveal is never blocked on.
     private AesGcmCryptoProviderImpl(KeyWrapper keyWrapper, byte[] wrapped, int expirySeconds, Integer maxRefreshFailures,
-                                     EncryptionBudget budget, AesGcmCryptoSession firstSession, Logger logger) {
+                                     EncryptionBudget budget, AesGcmCryptoSession firstSession, byte[] keyFingerprint, Logger logger) {
         this.keyWrapper = keyWrapper;
         this.wrapped = wrapped;
         this.interval = Duration.ofSeconds(expirySeconds);
@@ -97,6 +101,7 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
         this.budget = budget;
         this.logger = logger;
         this.current = firstSession;
+        this.keyFingerprint = keyFingerprint;
 
         // A platform thread: a refresh calls the key wrapper, which may block in native code, and
         // takes the gate's monitor - either pins a virtual thread's carrier on Java 21.
@@ -158,18 +163,31 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
         validate(expirySeconds, maxRefreshFailures);
         var effectiveLogger = logger != null ? logger : LoggerFactory.getLogger(AesGcmCryptoProviderImpl.class);
 
-        var reveal = revealAsync(keyWrapper, wrapped, budget, effectiveLogger);
+        var reveal = revealAsync(keyWrapper, wrapped).thenApply(key -> {
+            try {
+                // Becomes the session's key, and lives as long as the session does.
+                var fingerprint = EncryptionBudget.fingerprint(key);
+                return new First(new AesGcmCryptoSession(key, budget != null ? budget : EncryptionBudget.forKey(key), effectiveLogger), fingerprint);
+            } catch (RuntimeException | Error e) {
+                ArrayUtility.zeroMemory(key);
+                throw e;
+            }
+        });
         var created = reveal.thenApply(first -> new AesGcmCryptoProviderImpl(keyWrapper, wrapped, expirySeconds, maxRefreshFailures,
-                first.budget(), first, effectiveLogger));
+                first.session().budget(), first.session(), first.fingerprint(), effectiveLogger));
         // If no provider ever takes the first session - the caller cancelled (or completed) the
         // returned future while the key was being revealed, or the constructor failed - nothing else
         // would close it, and the revealed key would stay in memory until garbage collection. Close it
         // as soon as it arrives instead. A provider that was created owns it, and closes it itself.
         created.whenComplete((provider, error) -> {
             if (provider == null)
-                reveal.thenAccept(AesGcmCryptoSession::close);
+                reveal.thenAccept(first -> first.session().close());
         });
         return created;
+    }
+
+    // The first session, and the fingerprint of its key.
+    private record First(AesGcmCryptoSession session, byte[] fingerprint) {
     }
 
     /**
@@ -228,9 +246,10 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
             }
 
             // Once it starts, the session zeroes plaintext itself, on success and on every failure.
-            // -1 means it was retired and closed after it was read here, before it started -
-            // nothing was touched, so go round again for the session that replaced it. current is
-            // never set to a closed session, so this ends.
+            // -1 means it was closed (key access suspended) after it was read here, before it
+            // started - nothing was touched, so go round again: for the session a resumed provider
+            // has by now, or the refusal session() gives. current is never set to a closed session,
+            // so this ends.
             var written = session.tryEncrypt(plaintext, aad, result);
             if (written >= 0)
                 return written;
@@ -244,7 +263,7 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
 
     @Override
     public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
-        // As encrypt: a session retired between reading it and starting is skipped for the current one.
+        // As encrypt: a session closed between reading it and starting is skipped for the current one.
         while (true) {
             var written = session().tryDecrypt(ciphertext, aad, result);
             if (written >= 0)
@@ -282,12 +301,9 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
         return Math.max(0, length - EXTRA_ALLOCATION_LENGTH);
     }
 
-    // Reveals the DEK through the key wrapper and builds a session around it. Shared by the first
-    // reveal and every background refresh. A null budget means the process-wide one for whichever
-    // key is revealed.
-    private static CompletableFuture<AesGcmCryptoSession> revealAsync(KeyWrapper keyWrapper, byte[] wrapped,
-                                                                      EncryptionBudget budget, Logger logger) {
-        // Becomes the session's key and lives until the next refresh.
+    // Reveals the DEK through the key wrapper: an array of exactly KEY_LENGTH bytes that the caller
+    // owns, and zeroes or hands to a session. Shared by the first reveal and every background refresh.
+    private static CompletableFuture<byte[]> revealAsync(KeyWrapper keyWrapper, byte[] wrapped) {
         var key = new byte[KEY_LENGTH];
         CompletableFuture<Integer> unwrap;
         try {
@@ -303,18 +319,13 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
                 throw error instanceof CompletionException completion ? completion : new CompletionException(error);
             }
 
-            try {
-                // A wrapper that reveals fewer bytes (e.g. a misconfigured KMS returning a 128-bit
-                // data key) would otherwise leave the rest of the key zero and silently weaken
-                // every session.
-                if (written == null || written != KEY_LENGTH)
-                    throw new CryptographicException("Key wrapper revealed " + written + " bytes; a " + KEY_LENGTH + "-byte DEK is required.");
-
-                return new AesGcmCryptoSession(key, budget != null ? budget : EncryptionBudget.forKey(key), logger);
-            } catch (RuntimeException e) {
+            // A wrapper that reveals fewer bytes (e.g. a misconfigured KMS returning a 128-bit data
+            // key) would otherwise leave the rest of the key zero and silently weaken every session.
+            if (written == null || written != KEY_LENGTH) {
                 ArrayUtility.zeroMemory(key);
-                throw e;
+                throw new CryptographicException("Key wrapper revealed " + written + " bytes; a " + KEY_LENGTH + "-byte DEK is required.");
             }
+            return key;
         });
     }
 
@@ -337,55 +348,66 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
         // native one does), and neither a deadline nor close's interrupt reaches a thread stuck in a
         // native call. A platform thread, since a virtual one would pin its carrier for as long as
         // the call hangs.
-        var pending = new CompletableFuture<AesGcmCryptoSession>();
+        var pending = new CompletableFuture<byte[]>();
         var revealThread = Thread.ofPlatform().daemon().name("hkdfguard-aesgcm-reveal").start(() -> {
             try {
-                revealAsync(keyWrapper, wrapped, budget, logger).whenComplete((session, error) -> {
+                revealAsync(keyWrapper, wrapped).whenComplete((key, error) -> {
                     if (error != null)
                         pending.completeExceptionally(error);
                     else
-                        pending.complete(session);
+                        pending.complete(key);
                 });
             } catch (Throwable t) {
                 pending.completeExceptionally(t);
             }
         });
 
-        AesGcmCryptoSession fresh;
+        byte[] key;
         try {
-            fresh = pending.get(interval.toNanos(), TimeUnit.NANOSECONDS);
+            key = pending.get(interval.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             abandon(pending, revealThread);
             throw new TimeoutException("The key wrapper did not reveal the key within " + interval.toSeconds() + " seconds.");
         } catch (InterruptedException e) {
-            // close interrupted the wait: a session the wrapper still produces is never used.
+            // close interrupted the wait: a key the wrapper still reveals is never used.
             abandon(pending, revealThread);
             throw e;
         }
 
-        synchronized (gate) {
-            // close may have run while the key was being revealed (from inside the key wrapper,
-            // say): never put a session back into a closed provider.
-            if (closing) {
-                fresh.close();
-                return;
-            }
+        try {
+            // The same key, or the refresh fails: a different one would encrypt values under a key
+            // that isn't this ring version's, which nothing could decrypt once an honest refresh
+            // followed. Compared by fingerprint, so the provider keeps no copy of the key to compare.
+            if (!MessageDigest.isEqual(EncryptionBudget.fingerprint(key), keyFingerprint))
+                throw new CryptographicException("The key wrapper revealed a different key from the one this provider was created with."
+                        + " The refresh is refused and that key is not used: check the key wrapper and its KMS.");
 
-            var outgoing = current;
-            current = fresh;
-            var stale = retiring;
-            retiring = outgoing;
-            if (stale != null)
-                stale.close();
+            synchronized (gate) {
+                // close may have run while the key was being revealed (from inside the key wrapper,
+                // say): never put a session back into a closed provider.
+                if (closing)
+                    return;
+
+                // The session in use already holds this key, and its ciphers are keyed with it:
+                // keeping them leaves no second copy of the key, or of its AES key schedule, behind.
+                if (current != null)
+                    return;
+
+                // Suspended: resume with a session of its own, which owns the key from here on.
+                current = new AesGcmCryptoSession(key, budget, logger);
+                key = null;
+            }
+        } finally {
+            ArrayUtility.zeroMemory(key);
         }
     }
 
     // Remembers a reveal nobody waits for any more, and zeroes whatever key it eventually reveals.
     // The reveal's thread is interrupted, so a key wrapper that honours interruption (a Java KMS
     // client) gives up promptly; a native call ignores it and is simply left to finish.
-    private void abandon(CompletableFuture<AesGcmCryptoSession> pending, Thread revealThread) {
+    private void abandon(CompletableFuture<byte[]> pending, Thread revealThread) {
         abandonedReveal = pending;
-        pending.thenAccept(AesGcmCryptoSession::close);
+        pending.thenAccept(ArrayUtility::zeroMemory);
         revealThread.interrupt();
     }
 
@@ -495,16 +517,10 @@ public final class AesGcmCryptoProviderImpl implements CryptoProvider {
                 : "fail open (the last good key stays in use)";
     }
 
-    // Fail closed: zero every revealed copy of the DEK and refuse operations until a refresh
-    // succeeds. The next successful refresh swaps a fresh session in and resumes service.
+    // Fail closed: zero the revealed DEK and refuse operations until a refresh succeeds. The next
+    // successful refresh builds a session from the key it reveals and resumes service.
     private void suspendKeyAccess() {
         synchronized (gate) {
-            // Null unless a refresh has succeeded since the last swap.
-            if (retiring != null) {
-                retiring.close();
-                retiring = null;
-            }
-
             // Null if a failure streak already suspended, or the refresh loop has terminated.
             var outgoing = current;
             current = null;
