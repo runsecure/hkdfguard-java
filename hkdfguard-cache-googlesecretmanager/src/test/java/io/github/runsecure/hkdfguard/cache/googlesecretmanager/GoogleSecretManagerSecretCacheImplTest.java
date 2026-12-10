@@ -259,12 +259,28 @@ class GoogleSecretManagerSecretCacheImplTest {
     }
 
     @Test
-    void aPayloadWithoutAChecksum_IsAccepted() {
+    void aPayloadWithoutAChecksum_IsRefused_AndZeroed() {
         var cache = create();
         google.set("item", "value");
         google.tamper = r -> r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
 
+        var e = assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
+        assertTrue(e.getMessage().contains("CRC32C"));
+        assertFalse(e.getMessage().contains("value"));
+        assertTheOneResponseWasZeroed();
+
+        // Nothing was cached: once the checksum is back, the secret is fetched and served.
+        google.tamper = null;
         assertEquals("value", decryptString(cache, "item"));
+    }
+
+    @Test
+    void anEmptyPayloadWithoutAChecksum_IsRefused() {
+        var cache = create();
+        google.set("empty", new byte[0]);
+        google.tamper = r -> r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("empty", new byte[16]));
     }
 
     @Test

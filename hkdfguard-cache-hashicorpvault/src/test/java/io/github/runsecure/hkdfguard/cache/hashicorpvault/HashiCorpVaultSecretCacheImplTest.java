@@ -734,6 +734,23 @@ class HashiCorpVaultSecretCacheImplTest {
             assertEquals(0, cache.decrypt("item#" + key, new byte[16]), key);
     }
 
+    // The same bodies, refused the same way, as the pipeline writer's test of this name.
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"data\":{\"data\":{\"a\":\"1\"}},\"data\":{\"data\":{\"b\":\"2\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"},\"data\":{\"b\":\"2\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"},\"data\":null}}",
+        "{\"data\":null,\"data\":{\"data\":{\"a\":\"1\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"}},\"data\":{\"metadata\":{}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"}}}{\"data\":{\"data\":{\"b\":\"2\"}}}"})
+    void aDataObjectGivenTwice_IsRefused_AsThePipelineWriterRefusesIt(String body) {
+        var cache = create();
+        vault.answer = new Answer(200, body);
+
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item#a", new byte[16]));
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item#b", new byte[16]));
+    }
+
     @Test
     void aDuplicatedKey_IsRefused() {
         var cache = create();

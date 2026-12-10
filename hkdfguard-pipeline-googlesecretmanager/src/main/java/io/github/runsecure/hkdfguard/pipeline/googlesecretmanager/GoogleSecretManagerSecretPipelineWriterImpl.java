@@ -60,8 +60,9 @@ import java.util.zip.CRC32C;
  * failure (permission denied, a disabled or destroyed latest version, Google unreachable, no
  * credentials) fails the pull as the client's {@link ApiException}.
  * <p>
- * A payload whose CRC32C doesn't match the checksum Google returns, or a response naming a
- * different secret, is refused with a {@link CryptographicException}. The payload is encrypted
+ * A payload whose CRC32C doesn't match the checksum Google returns, or that comes without one, or a
+ * response naming a different secret, is refused with a {@link CryptographicException}; a response
+ * message over 1 MiB is refused before it is read. The payload is encrypted
  * straight from the {@link ByteString} gRPC parsed it into, which is then zeroed, refused or not; the
  * writer's client also parses each response from a buffer it zeroes afterwards (see
  * ReceiveBufferScrubber), as hkdfguard-cache-googlesecretmanager's does. What can't be zeroed is
@@ -300,13 +301,19 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     }
 
     // The response must be a version of the secret asked for (its project comes back as a number,
-    // so only the secret ID can be compared), and match its checksum when it has one.
+    // so only the secret ID can be compared), and its payload must match its checksum - which
+    // Secret Manager always sends, so a payload without one isn't trusted to be whole. A response
+    // with no payload at all has nothing to check, and hands nothing over.
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
             throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
 
-        if (response.getPayload().hasDataCrc32C() && response.getPayload().getDataCrc32C() != crc32c(payload))
+        if (!response.hasPayload())
+            return;
+        if (!response.getPayload().hasDataCrc32C())
+            throw new CryptographicException("The payload of secret '" + name + "' came without its CRC32C, so can't be checked.");
+        if (response.getPayload().getDataCrc32C() != crc32c(payload))
             throw new CryptographicException("The payload of secret '" + name + "' doesn't match its CRC32C: it was corrupted in transit.");
     }
 

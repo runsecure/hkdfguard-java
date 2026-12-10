@@ -33,7 +33,10 @@ import reactor.core.publisher.Mono;
  * and SecretClient is given an empty object in its place - nothing the writer needs is in the
  * response, as with the .NET pipeline writer. An HTTP client that buffers the body regardless hands
  * it over as an array this policy can reach, and that array is zeroed once the capture has it. Any
- * other status is buffered as azure-core would have buffered it, for SecretClient's error handling.
+ * other status is buffered as azure-core would have buffered it, for SecretClient's error handling. A
+ * 404 is also looked at, to tell the read whether it is Key Vault's own (see
+ * {@link KeyVaultResponses#isSecretNotFound}). The asynchronous pipeline, which the writer's own
+ * client never takes, collects the body under the same size limit.
  */
 final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
     /** The Context key a read's {@link Capture} travels under. */
@@ -60,6 +63,7 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
     static final class Capture {
         private final BodyCapture body;
         private volatile boolean captured;
+        private volatile boolean secretNotFound;
 
         Capture(BodyCapture body) {
             this.body = Objects.requireNonNull(body, "body");
@@ -68,6 +72,14 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
         /** Whether a 200 response passed through this policy, so its body went to the capture. */
         boolean captured() {
             return captured;
+        }
+
+        /**
+         * Whether the last response that passed through this policy was Key Vault's own 404 for a
+         * secret that doesn't exist, rather than some other 404 (a proxy's, a gateway's).
+         */
+        boolean secretNotFound() {
+            return secretNotFound;
         }
 
         private void take(byte[] response, int length) {
@@ -92,9 +104,14 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
         var response = next.processSync();
         if (capture == null)
             return response;
-        if (response.getStatusCode() != 200)
-            return response.buffer();
+        if (response.getStatusCode() != 200) {
+            var buffered = response.buffer();
+            capture.secretNotFound = buffered.getStatusCode() == 404
+                    && KeyVaultResponses.isSecretNotFound(buffered.getBodyAsBinaryData().toBytes());
+            return buffered;
+        }
 
+        capture.secretNotFound = false;
         try (response) {
             var body = response.getBodyAsBinaryData();
             if (body.isReplayable()) {
@@ -123,19 +140,31 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
             return next.process();
 
         return next.process().flatMap(response -> {
-            if (response.getStatusCode() != 200)
-                return Mono.just(response.buffer());
-
-            // The body's array is the HTTP client's buffer, or one aggregated for this call; either
-            // way it is this policy's to zero.
-            return response.getBodyAsByteArray().defaultIfEmpty(new byte[0]).map(bytes -> {
-                try (response) {
-                    capture.take(bytes, bytes.length);
-                    return (HttpResponse) new CapturedResponse(response);
-                } finally {
-                    ArrayUtility.zeroMemory(bytes);
+            if (response.getStatusCode() != 200) {
+                var buffered = response.buffer();
+                if (buffered.getStatusCode() != 404) {
+                    capture.secretNotFound = false;
+                    return Mono.just(buffered);
                 }
-            });
+                return buffered.getBodyAsByteArray().defaultIfEmpty(new byte[0]).map(bytes -> {
+                    capture.secretNotFound = KeyVaultResponses.isSecretNotFound(bytes);
+                    return buffered;
+                });
+            }
+
+            capture.secretNotFound = false;
+
+            // Collected piece by piece into an array of this policy's own, so a body of any size
+            // is refused at the limit the synchronous path has, not aggregated whole first.
+            return Mono.using(() -> new KeyVaultResponses.BoundedBody(ResponseBody.MAX_LENGTH),
+                    body -> response.getBody().doOnNext(body::add).then(Mono.fromSupplier(() -> {
+                        capture.take(body.buffer(), body.length());
+                        return (HttpResponse) new CapturedResponse(response);
+                    })),
+                    body -> {
+                        body.close();
+                        response.close();
+                    });
         });
     }
 

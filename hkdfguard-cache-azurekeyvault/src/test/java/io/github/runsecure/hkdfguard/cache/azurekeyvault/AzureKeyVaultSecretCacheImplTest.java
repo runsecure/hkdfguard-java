@@ -20,6 +20,7 @@ import com.azure.core.http.policy.HttpResponseLoggingContext;
 import com.azure.core.util.logging.ClientLogger;
 import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheCollectionImpl;
@@ -300,6 +301,64 @@ class AzureKeyVaultSecretCacheImplTest {
         vault.failWith = null;
         assertEquals("value", decryptString(cache, "item"));
         assertEquals(2, vault.gets.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "<html><body><h1>404 Not Found</h1></body></html>",
+        "",
+        "{\"error\":{\"code\":\"ResourceNotFound\",\"message\":\"No such host.\"}}",
+        "{\"message\":\"SecretNotFound\"}"})
+    void a404ThatIsNotKeyVaults_Propagates_AndIsNotRememberedAsMissing(String body) {
+        var cache = create();
+        vault.set("item", "value");
+        vault.notFoundBody = body;
+
+        var thrown = assertThrows(HttpResponseException.class, () -> cache.decrypt("item", new byte[16]));
+        assertEquals(404, thrown.getResponse().getStatusCode());
+        assertFailsWith(HttpResponseException.class, cache.decryptAsync("item", new byte[16]));
+
+        vault.notFoundBody = null;
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(3, vault.gets.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "\"https://hkdfguard-test.vault.azure.net/secrets/other/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/secrets/item-2/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/keys/item/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/secrets\"",
+        "null"})
+    void aResponseForAnotherSecret_IsRefused_AndNothingIsCached(String id) {
+        var cache = create();
+        vault.set("item", "value");
+        vault.rawBody = "{\"value\":\"another secret's value\",\"id\":" + id + "}";
+
+        var e = assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[64]));
+        assertFalse(e.getMessage().contains("another secret's value"));
+        assertTrue(e.getMessage().contains("'item'"));
+
+        vault.rawBody = null;
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(2, vault.gets.size());
+    }
+
+    @Test
+    void aResponseWithoutAnIdentifier_IsRefused() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"x\"}";
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
+        assertThrows(CryptographicException.class, () -> cache.findMaxDecryptedLength("item"));
+    }
+
+    @Test
+    void aResponseNamingTheSecretInAnotherCase_IsAccepted() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"value\",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/db-password/0123456789abcdef0123456789abcdef\"}";
+
+        assertEquals("value", decryptString(cache, "Db-Password"));
     }
 
     @Test

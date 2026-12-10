@@ -5,6 +5,8 @@ import com.azure.core.http.policy.HttpLogDetailLevel;
 import com.azure.core.http.policy.HttpLogOptions;
 import com.azure.security.keyvault.secrets.SecretClient;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
+import com.azure.security.keyvault.secrets.models.KeyVaultSecret;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheCollectionImpl;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
@@ -31,9 +33,11 @@ import org.slf4j.Logger;
  * under its name and each member under "name#key" - "Db-Login#password" - all from one call (see
  * {@link RemoteSecretCache}). Keys are matched exactly, though secret names aren't.
  * <p>
- * A secret that doesn't exist (404) or whose value is empty is reported missing. Any other failure
- * (access denied, a disabled secret, the vault unreachable, a credential that can't get a token)
- * propagates as the Azure SDK's exception.
+ * A secret that doesn't exist (Key Vault's own 404, whose error code is SecretNotFound) or whose
+ * value is empty is reported missing. Any other failure (access denied, a disabled secret, the vault
+ * unreachable, a credential that can't get a token, a 404 that isn't Key Vault's - a proxy's, say)
+ * propagates as the Azure SDK's exception. A response whose {@code id} doesn't name the secret asked
+ * for is refused with a {@link CryptographicException}, and nothing from it is cached.
  * <p>
  * The secret never becomes a String. The cache builds its own SecretClient with a pipeline policy
  * that reads the response body off the network into an array of the library's own, takes the value
@@ -144,17 +148,27 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
     @Override
     protected void fetch(String name, SecretValueSink value) {
         // The value reaches the sink through the capture policy; what SecretClient returns holds it
-        // blanked, so it isn't read here.
+        // blanked, so only its identifier is read here.
         var capture = new SecretCapturePolicy.Capture(value);
+        KeyVaultSecret secret;
         try {
-            client.getSecretWithResponse(name, "", SecretCapturePolicy.context(capture));
+            secret = client.getSecretWithResponse(name, "", SecretCapturePolicy.context(capture)).getValue();
         } catch (HttpResponseException e) {
-            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404)
+            // Missing only when Key Vault says so itself: a 404 from anything else on the way (a
+            // proxy, a gateway, a wrong host) says nothing about the secret, and reporting it
+            // missing would let it be remembered as missing.
+            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404 && capture.secretNotFound())
                 return;
             throw e;
         }
 
         if (!capture.captured())
             throw new IllegalStateException("Key Vault's response didn't pass through the cache's capture policy.");
+
+        // Thrown after the value reached the sink, which caches nothing from a fetch that fails.
+        var id = secret == null ? null : secret.getId();
+        if (!KeyVaultResponses.names(id, name))
+            throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
+                    + (id == null ? "a secret that has no identifier." : "'" + id + "'."));
     }
 }

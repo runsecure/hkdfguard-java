@@ -16,9 +16,11 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.policy.HttpLogDetailLevel;
 import com.azure.core.http.policy.HttpLogOptions;
 import com.azure.core.util.Context;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.SecretPipelineWriter;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.pipeline.ResponseBody;
 import io.github.runsecure.hkdfguard.pipeline.contract.SecretPipelineWriterContractTest;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -136,10 +138,67 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
 
     @Test
     void aResponseWithoutAStringValue_HoldsNothing() {
-        vault.rawBody = "{\"value\":5,\"id\":\"x\"}";
+        vault.rawBody = "{\"value\":5,\"id\":\"" + SecretsHttpStub.VAULT + "/secrets/Item/0123456789abcdef0123456789abcdef\"}";
         try (var writer = createWriter("Item")) {
             assertPullFails(NoSuchElementException.class, writer);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        ",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Other/0123456789abcdef0123456789abcdef\"",
+        ",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Item-2/0123456789abcdef0123456789abcdef\"",
+        ",\"id\":\"https://hkdfguard-test.vault.azure.net/keys/Item/0123456789abcdef0123456789abcdef\"",
+        ",\"id\":\"x\"",
+        ",\"id\":null",
+        ",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Item/1\",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Other/1\"",
+        ",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Other/1\",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Item/1\"",
+        ""})
+    void aResponseForAnotherSecret_IsRefused_AndNothingIsHandedOn(String id) {
+        vault.rawBody = "{\"value\":\"another secret's value\"" + id + "}";
+        try (var writer = createWriter("Item")) {
+            var e = assertPullFails(CryptographicException.class, writer);
+
+            assertFalse(e.getMessage().contains("another secret's value"));
+            assertTrue(writer.getProtectedSecrets().isEmpty());
+        }
+    }
+
+    @Test
+    void aResponseNamingTheSecretInAnotherCase_IsAccepted() {
+        vault.rawBody = "{\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/item/1\",\"value\":\"s3cret\"}";
+        try (var writer = createWriter("Item")) {
+            pull(writer);
+
+            assertEquals("s3cret", decrypt(writer.getProtectedSecrets().get("Item"), "Item"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"<html><body><h1>404 Not Found</h1></body></html>", "", "{\"error\":{\"code\":\"ResourceNotFound\"}}"})
+    void a404ThatIsNotKeyVaults_IsAFailure_NotAMissingSecret(String body) {
+        vault.set("Item", "s3cret");
+        vault.notFoundBody = body;
+        try (var writer = createWriter("Item")) {
+            var e = assertPullFails(HttpResponseException.class, writer);
+
+            assertEquals(404, e.getResponse().getStatusCode());
+        }
+    }
+
+    @Test
+    void theAsyncPipeline_RefusesABodyAtTheSizeLimit_AsTheSyncPipelineDoes() {
+        var pipeline = pipeline();
+        vault.rawBody = "{\"value\":\"" + "x".repeat(ResponseBody.MAX_LENGTH) + "\"}";
+        var capture = new PipelineSecretCapturePolicy.Capture((body, length) -> {
+            throw new AssertionError("A body at the limit is refused before it is handed over.");
+        });
+
+        var e = assertThrows(InvalidSecretDataException.class,
+                () -> pipeline.send(getSecret("Item"), PipelineSecretCapturePolicy.context(capture)).block());
+        assertTrue(e.getMessage().contains(Integer.toString(ResponseBody.MAX_LENGTH)));
+        assertThrows(InvalidSecretDataException.class, () -> pipeline.sendSync(getSecret("Item"), PipelineSecretCapturePolicy.context(capture)));
+        assertFalse(capture.captured());
     }
 
     @Test

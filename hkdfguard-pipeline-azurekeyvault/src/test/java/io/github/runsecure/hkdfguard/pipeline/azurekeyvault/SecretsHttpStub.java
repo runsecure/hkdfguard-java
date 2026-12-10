@@ -76,6 +76,9 @@ final class SecretsHttpStub implements HttpClient {
     /** When set, an authorized Get Secret is answered with this body as it is. */
     volatile String rawBody;
 
+    /** When set, an authorized Get Secret is answered 404 with this body, as something that isn't Key Vault would. */
+    volatile String notFoundBody;
+
     /** Runs inside every authorized Get Secret before it answers, e.g. to hold it open. */
     volatile Runnable onGet;
 
@@ -135,6 +138,12 @@ final class SecretsHttpStub implements HttpClient {
         var run = onGet;
         if (run != null)
             run.run();
+
+        var notFound = notFoundBody;
+        if (notFound != null) {
+            var body = notFound.getBytes(StandardCharsets.UTF_8);
+            return new StubResponse(request, 404, new HttpHeaders().set(HttpHeaderName.CONTENT_TYPE, "text/html"), body, false);
+        }
 
         if (failWith != null)
             return error(request, failWith, failWith == 403 ? "Forbidden" : "InternalServerError");

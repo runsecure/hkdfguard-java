@@ -169,16 +169,26 @@ class GoogleSecretManagerSecretPipelineWriterImplTest extends SecretPipelineWrit
     }
 
     @Test
-    void aResponseWithoutAPayload_HoldsNothing_AndOneWithoutAChecksum_IsAccepted() {
+    void aResponseWithoutAPayload_HoldsNothing() {
         google.set("none", "x");
-        google.set("unchecked", "s3cret");
-        google.tamper = r -> r.getName().contains("/none/")
-                ? r.toBuilder().clearPayload().build()
-                : r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
-        try (var writer = create(protector, List.of("none", "unchecked"))) {
+        google.set("item", "s3cret");
+        google.tamper = r -> r.getName().contains("/none/") ? r.toBuilder().clearPayload().build() : r;
+        try (var writer = create(protector, List.of("none", "item"))) {
             assertPullFails(NoSuchElementException.class, writer);
 
-            assertEquals("s3cret", decrypt(writer.getProtectedSecrets().get("unchecked"), "unchecked"));
+            assertEquals("s3cret", decrypt(writer.getProtectedSecrets().get("item"), "item"));
+        }
+    }
+
+    @Test
+    void aPayloadWithoutAChecksum_IsRefused_AndZeroed() {
+        google.set("item", "s3cret");
+        google.tamper = r -> r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
+        try (var writer = create(protector, List.of("item"))) {
+            assertPullFails(CryptographicException.class, writer);
+
+            assertTrue(writer.getProtectedSecrets().isEmpty());
+            assertZeroed(google.responses.get(0).getPayload().getData());
         }
     }
 

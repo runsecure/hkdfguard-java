@@ -51,8 +51,9 @@ import org.slf4j.Logger;
  * A secret that doesn't exist, or has no versions (NOT_FOUND), or whose value is empty is reported
  * missing. Any other failure (permission denied, a disabled or destroyed latest version, Google
  * unreachable, no credentials) propagates as the client's {@link ApiException}. A payload whose
- * CRC32C doesn't match the checksum Google returns, or a response naming a different secret, is
- * refused with a {@link CryptographicException}.
+ * CRC32C doesn't match the checksum Google returns, or that comes without one, or a response naming
+ * a different secret, is refused with a {@link CryptographicException}; a response message over
+ * 1 MiB is refused before it is read.
  * <p>
  * The secret never becomes a String. Its payload arrives as protobuf bytes: the cache encrypts them
  * straight from the {@link ByteString} they were parsed into and then zeroes it, refused or not
@@ -301,13 +302,19 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
     }
 
     // The response must be a version of the secret asked for (its project comes back as a number,
-    // so only the secret ID can be compared), and match its checksum when it has one.
+    // so only the secret ID can be compared), and its payload must match its checksum - which
+    // Secret Manager always sends, so a payload without one isn't trusted to be whole. A response
+    // with no payload at all has nothing to check, and hands nothing over.
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
             throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
 
-        if (response.getPayload().hasDataCrc32C() && response.getPayload().getDataCrc32C() != crc32c(payload))
+        if (!response.hasPayload())
+            return;
+        if (!response.getPayload().hasDataCrc32C())
+            throw new CryptographicException("The payload of secret '" + name + "' came without its CRC32C, so can't be checked.");
+        if (response.getPayload().getDataCrc32C() != crc32c(payload))
             throw new CryptographicException("The payload of secret '" + name + "' doesn't match its CRC32C: it was corrupted in transit.");
     }
 

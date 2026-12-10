@@ -71,7 +71,8 @@ public final class SecretJsonBody {
      *
      * @throws IllegalArgumentException   textProperty, or a name in objectPath, is null or empty
      * @throws InvalidSecretDataException as for
-     *                                    {@link #capture(InputStream, SecretValueSink, String, String)}
+     *                                    {@link #capture(InputStream, SecretValueSink, String, String)},
+     *                                    or an object holds the next name in objectPath more than once
      */
     public static byte[] capture(InputStream body, SecretValueSink value, List<String> objectPath, String textProperty, String base64Property) {
         if (textProperty == null || textProperty.isEmpty())
@@ -91,7 +92,8 @@ public final class SecretJsonBody {
      * @throws IllegalArgumentException   a name in objectPath is null or empty
      * @throws InvalidSecretDataException body isn't a JSON object, or is {@link #MAX_BODY_LENGTH}
      *                                    bytes or more; or the object holds a member name more than
-     *                                    once
+     *                                    once, or an object on the way to it holds the next name in
+     *                                    objectPath more than once
      * @throws UncheckedIOException       reading body failed
      */
     public static void captureKeys(InputStream body, SecretValueSink value, List<String> objectPath) {
@@ -183,10 +185,16 @@ public final class SecretJsonBody {
             return;
         }
 
+        // A name on the path that the object holds twice is refused: which of the two a reader takes
+        // would otherwise be the reader's choice, and the pipeline writers must choose as this does.
+        var seen = false;
         while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
             if (!objectPath.isEmpty()) {
                 var isParent = reader.valueTextEquals(objectPath.get(0));
                 reader.read();
+                if (isParent && seen)
+                    throw new InvalidSecretDataException("The response body holds '" + objectPath.get(0) + "' more than once.");
+                seen |= isParent;
                 if (isParent && reader.token() == Token.START_OBJECT)
                     readObject(reader, objectPath.subList(1, objectPath.size()), target);
                 else

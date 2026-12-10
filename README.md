@@ -1228,7 +1228,10 @@ var secrets = new AzureKeyVaultSecretCacheImpl(builder, ring);
 
 `GetSecret` reads the secret's current version; the application needs only the **Key Vault
 Secrets User** role (`get`), never `list`. Names are 1-127 ASCII letters, digits and hyphens,
-compared ignoring case as Key Vault compares them. The cache builds its own `SecretClient` from the
+compared ignoring case as Key Vault compares them. A secret is reported missing only on Key Vault's
+own 404 (error code `SecretNotFound`): a 404 from anything else on the way - a proxy, a gateway -
+propagates as the SDK's `HttpResponseException`, and is not remembered as a miss. A response whose
+`id` doesn't name the secret asked for is refused with a `CryptographicException`. The cache builds its own `SecretClient` from the
 builder you pass - set the HTTP client, retry options and so on there - and changes that builder:
 it adds its capture policy, clears any `HttpPipeline` set on it (which would replace that policy),
 and sets HTTP log options that never log bodies (the environment's level, with `BODY` becoming
@@ -1246,8 +1249,9 @@ try (var secrets = GoogleSecretManagerSecretCacheImpl.create("my-project", ring,
 `AccessSecretVersion` reads the secret's `latest` version; the application needs only the
 **Secret Manager Secret Accessor** role. Secret IDs match exactly: anything but 1-255 ASCII
 letters, digits, hyphens and underscores returns 0 without a call. A payload whose CRC32C doesn't
-match the checksum Google returns, or a response naming another secret, is refused with a
-`CryptographicException`. For your own credentials or endpoint, pass `SecretManagerServiceSettings`
+match the checksum Google returns, or that comes without one, or a response naming another secret,
+is refused with a `CryptographicException`; a response message over 1 MiB is refused before it is
+read (Secret Manager's payloads are at most 64 KiB). For your own credentials or endpoint, pass `SecretManagerServiceSettings`
 to the constructor: its transport must be an `InstantiatingGrpcChannelProvider` (the default),
 which the cache keeps as configured and adds its interceptor to. The cache owns the client it
 builds, so close it.

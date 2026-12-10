@@ -54,6 +54,9 @@ import java.util.concurrent.TimeoutException;
  * for KV version 2, its latest version), so the token's policy needs only {@code read}, never
  * {@code list}.
  * <p>
+ * A response that holds its {@code data} object twice, or anything after its JSON, is refused with
+ * an InvalidSecretDataException, as hkdfguard-cache-hashicorpvault's cache refuses it.
+ * <p>
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, is missing. A KV version 2 engine read as version 1
  * isn't: Vault's 404 then warns that the path is invalid for a versioned engine, and the pull fails
@@ -277,13 +280,15 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         try {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
                 throw new InvalidSecretDataException("Vault's response isn't a JSON object.");
-            if (!moveToObject(reader, dataPath))
+            // The whole body is walked, as the cache walks it, so both refuse the same responses.
+            var range = findObject(reader, dataPath);
+            if (reader.read())
+                throw new InvalidSecretDataException("Vault's response holds more than one JSON value.");
+            if (range == null)
                 return values;
 
             // The data object, copied whole for protectKeys to read; zeroed once it has.
-            var start = reader.tokenStart();
-            reader.skip();
-            var data = Arrays.copyOfRange(json, start, reader.bytesConsumed());
+            var data = Arrays.copyOfRange(json, range[0], range[1]);
             try {
                 protectKeys(data, data.length, requests, values);
             } finally {
@@ -296,23 +301,35 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         }
     }
 
-    // Leaves the reader at the start of the object path leads to; false if it leads to none.
-    private static boolean moveToObject(JsonReader reader, List<String> path) {
-        for (var name : path) {
-            var found = false;
-            while (!found && nextProperty(reader)) {
-                var isNext = reader.valueTextEquals(name);
-                reader.read();
-                if (isNext && reader.token() == Token.START_OBJECT)
-                    found = true;
-                else
-                    reader.skip();
+    // Reads the object reader is at the start of to its end, and returns where in the body the object
+    // path leads to starts and ends, or null if it leads to none. A name on the path that the object
+    // holds twice is refused, as SecretJsonBody refuses it for the cache: which of the two a reader
+    // takes would otherwise be the reader's choice.
+    private static int[] findObject(JsonReader reader, List<String> path) {
+        int[] range = null;
+        var seen = false;
+        while (nextProperty(reader)) {
+            var isNext = reader.valueTextEquals(path.get(0));
+            reader.read();
+            if (!isNext) {
+                reader.skip();
+                continue;
             }
+            if (seen)
+                throw new InvalidSecretDataException("Vault's response holds '" + path.get(0) + "' more than once.");
+            seen = true;
 
-            if (!found)
-                return false;
+            if (reader.token() != Token.START_OBJECT) {
+                reader.skip();
+            } else if (path.size() > 1) {
+                range = findObject(reader, path.subList(1, path.size()));
+            } else {
+                var start = reader.tokenStart();
+                reader.skip();
+                range = new int[] {start, reader.bytesConsumed()};
+            }
         }
-        return true;
+        return range;
     }
 
     private static boolean nextProperty(JsonReader reader) {

@@ -6,6 +6,7 @@ import com.azure.core.http.policy.HttpLogOptions;
 import com.azure.security.keyvault.secrets.SecretClient;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
@@ -42,8 +43,11 @@ import java.util.Objects;
  * text. Each secret's current version is read with Get Secret, so the principal needs only
  * {@code get} on secrets (the Key Vault Secrets User role), never {@code list}. Key Vault compares
  * names ignoring case; so do file names, so two names differing only in case are refused. A secret
- * that doesn't exist (404) is missing; any other failure (access denied, a disabled secret, the vault
- * unreachable, a credential that can't get a token) fails the pull as the Azure SDK's exception.
+ * that doesn't exist (Key Vault's own 404, whose error code is SecretNotFound) is missing; any other
+ * failure (access denied, a disabled secret, the vault unreachable, a credential that can't get a
+ * token, a 404 that isn't Key Vault's - a proxy's, say) fails the pull as the Azure SDK's exception,
+ * and a response whose {@code id} doesn't name the secret asked for fails it with a
+ * {@link CryptographicException}.
  * <p>
  * The writer's SecretClient has a pipeline policy that reads the response body off the network into
  * an array of the library's own, encrypts the secret in it, and hands SecretClient an empty object in
@@ -126,9 +130,11 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
     /**
      * {@inheritDoc}
      *
-     * @throws HttpResponseException      any Key Vault failure but 404 (access denied, a disabled
-     *                                    secret, the vault unreachable); a credential that can't get
-     *                                    a token throws its own exception
+     * @throws HttpResponseException      any failure but Key Vault's own 404, whose error code is
+     *                                    SecretNotFound (access denied, a disabled secret, the vault
+     *                                    unreachable, a 404 that isn't Key Vault's); a credential
+     *                                    that can't get a token throws its own exception
+     * @throws CryptographicException     the response's {@code id} doesn't name the secret asked for
      * @throws InvalidSecretDataException the response isn't Key Vault's JSON, or a JSON object value
      *                                    holds a key twice
      */
@@ -139,12 +145,14 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
         var read = newValues();
         var capture = new PipelineSecretCapturePolicy.Capture((body, length) -> {
             read.clear();
-            protectValues(body, length, requests, read);
+            protectValues(name, body, length, requests, read);
         });
         try {
             client.getSecretWithResponse(name, "", PipelineSecretCapturePolicy.context(capture));
         } catch (HttpResponseException e) {
-            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404)
+            // Missing only when Key Vault says so itself: a 404 from anything else on the way (a
+            // proxy, a gateway, a wrong host) says nothing about the secret.
+            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404 && capture.secretNotFound())
                 return; // missing: nothing handed over
             throw e;
         }
@@ -154,17 +162,27 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
         values.putAll(read);
     }
 
-    // Encrypts the top-level value of a Get Secret body, and each requested key it holds.
-    private void protectValues(byte[] body, int length, List<SecretRequest> requests, Map<String, String> values) {
+    // Encrypts the top-level value of a Get Secret body, and each requested key it holds, and refuses
+    // a body whose id doesn't name the secret asked for - readSecret then hands nothing on.
+    private void protectValues(String name, byte[] body, int length, List<SecretRequest> requests, Map<String, String> values) {
         var reader = new JsonReader(body, length);
         try {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
                 throw new InvalidSecretDataException("The response body isn't a JSON object.");
 
             var found = false;
+            String id = null;
+            var ids = 0;
             while (nextProperty(reader)) {
                 var isValue = reader.valueTextEquals("value");
+                var isId = !isValue && reader.valueTextEquals("id");
                 reader.read();
+                if (isId) {
+                    ids++;
+                    id = reader.token() == Token.STRING ? reader.getString() : null;
+                    reader.skip();
+                    continue;
+                }
                 if (!isValue || reader.token() != Token.STRING) {
                     reader.skip();
                     continue;
@@ -180,6 +198,11 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
                 } finally {
                     ArrayUtility.zeroMemory(text);
                 }
+            }
+
+            if (ids != 1 || !KeyVaultResponses.names(id, name)) {
+                throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
+                        + (ids == 0 ? "a secret that has no identifier." : ids > 1 ? "more than one identifier." : "'" + id + "'."));
             }
         } catch (JsonReader.Malformed e) {
             // Not chained: what the reader rejected may be in the secret.

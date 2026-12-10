@@ -279,6 +279,17 @@ class SecretJsonBodyTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"{\"data\":{\"k\":\"a\"},\"data\":{\"j\":\"b\"}}", "{\"data\":null,\"data\":{\"k\":\"a\"}}", "{\"data\":{\"k\":\"a\"},\"data\":5}"})
+    void aNameOnThePathGivenTwice_IsRefused_WhateverEachHolds(String body) {
+        var cache = createCache();
+        cache.onFetch = (name, sink) -> SecretJsonBody.captureKeys(stream(body), sink, List.of("data"));
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item#k", new byte[16]));
+
+        cache.onFetch = (name, sink) -> SecretJsonBody.capture(stream(body.replace("\"k\"", "\"value\"")), sink, List.of("data"), "value", null);
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("other", new byte[16]));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"{\"data\":{\"k\":\"a\"},\"data\":{\"k\":\"b\"}}", "{\"data\":{\"k\":\"a\",\"k\":\"b\"}}", "{\"data\":{\"k\":\"a\",}}", "[\"data\"]",
             "{\"data\":{\"k\":\"a\"}}{\"data\":{\"k\":\"b\"}}", "{\"data\":{\"k\":\"a\"}}]"})
     void captureKeys_RefusesABodyThatCantBeTrusted_AndCachesNothing(String body) {

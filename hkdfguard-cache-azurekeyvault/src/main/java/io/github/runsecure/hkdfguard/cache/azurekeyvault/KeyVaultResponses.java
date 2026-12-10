@@ -1,0 +1,147 @@
+package io.github.runsecure.hkdfguard.cache.azurekeyvault;
+
+import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.remote.JsonReader;
+import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+
+/**
+ * What the cache checks about a Key Vault response before trusting it: that a 404 is Key Vault's own
+ * "no such secret", that a secret's {@code id} names the secret asked for, and that a body arriving
+ * in pieces stays under a fixed size. The same class is in hkdfguard-pipeline-azurekeyvault.
+ */
+final class KeyVaultResponses {
+    /** The error code of Key Vault's 404 for a secret (or version) that doesn't exist. */
+    static final String SECRET_NOT_FOUND = "SecretNotFound";
+
+    // An error body holds no secret and is short; a longer one isn't looked at.
+    private static final int MAX_ERROR_BODY_LENGTH = 64 * 1024;
+
+    private KeyVaultResponses() {
+    }
+
+    /**
+     * Whether body is Key Vault's error for a missing secret:
+     * {@code {"error":{"code":"SecretNotFound",...}}}. A 404 with any other body - a proxy's page, a
+     * gateway's error, another service's JSON - says nothing about the secret.
+     */
+    static boolean isSecretNotFound(byte[] body) {
+        if (body == null || body.length == 0 || body.length > MAX_ERROR_BODY_LENGTH)
+            return false;
+
+        var reader = new JsonReader(body, body.length);
+        try {
+            if (!reader.read() || reader.token() != Token.START_OBJECT)
+                return false;
+
+            var found = false;
+            while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
+                var isError = reader.valueTextEquals("error");
+                reader.read();
+                if (!isError || reader.token() != Token.START_OBJECT) {
+                    reader.skip();
+                    continue;
+                }
+                while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
+                    var isCode = reader.valueTextEquals("code");
+                    reader.read();
+                    if (isCode && reader.token() == Token.STRING && reader.valueTextEquals(SECRET_NOT_FOUND))
+                        found = true;
+                    else if (isCode)
+                        return false; // a second code, or one that isn't a string
+                    reader.skip();
+                }
+            }
+            return found && !reader.read();
+        } catch (JsonReader.Malformed e) {
+            return false;
+        }
+    }
+
+    /**
+     * The secret name in a secret's identifier, {@code https://{vault}/secrets/{name}[/{version}]},
+     * or null when id isn't one.
+     */
+    static String secretName(String id) {
+        if (id == null)
+            return null;
+
+        String path;
+        try {
+            path = URI.create(id).getRawPath();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (path == null)
+            return null;
+
+        var segments = path.split("/", -1);
+        if (segments.length < 3 || segments.length > 4 || !segments[0].isEmpty() || !"secrets".equals(segments[1]) || segments[2].isEmpty())
+            return null;
+        return segments[2];
+    }
+
+    /** Whether id is the identifier of the secret called name, names compared as Key Vault does: ignoring ASCII case. */
+    static boolean names(String id, String name) {
+        // Valid names are ASCII, so ignoring case is ignoring ASCII case.
+        return name.equalsIgnoreCase(secretName(id));
+    }
+
+    /**
+     * A body collected from the pieces a reactive response delivers, into one array of the
+     * library's own that {@link #close} zeroes, and refused once it reaches maxLength - where
+     * azure-core's own aggregation (HttpResponse.getBodyAsByteArray) has no limit.
+     */
+    static final class BoundedBody implements AutoCloseable {
+        private static final int INITIAL_BUFFER_LENGTH = 16 * 1024;
+
+        private final int maxLength;
+        private byte[] buffer = new byte[INITIAL_BUFFER_LENGTH];
+        private int length;
+
+        BoundedBody(int maxLength) {
+            this.maxLength = maxLength;
+        }
+
+        /**
+         * Appends what remains of chunk, and zeroes it in chunk's own array when that can be reached.
+         *
+         * @throws InvalidSecretDataException the body is maxLength bytes or more
+         */
+        void add(ByteBuffer chunk) {
+            var count = chunk.remaining();
+            if (count >= maxLength - length)
+                throw new InvalidSecretDataException("The response body is " + maxLength + " bytes or more.");
+
+            if (count > buffer.length - length) {
+                var larger = Arrays.copyOf(buffer, Math.min(Math.max(buffer.length * 2, length + count), maxLength));
+                ArrayUtility.zeroMemory(buffer);
+                buffer = larger;
+            }
+
+            var position = chunk.position();
+            chunk.get(buffer, length, count);
+            length += count;
+            if (chunk.hasArray())
+                Arrays.fill(chunk.array(), chunk.arrayOffset() + position, chunk.arrayOffset() + position + count, (byte) 0);
+        }
+
+        /** The array collected into: its first {@link #length()} bytes are the body. */
+        byte[] buffer() {
+            return buffer;
+        }
+
+        int length() {
+            return length;
+        }
+
+        /** Zeroes the body. */
+        @Override
+        public void close() {
+            ArrayUtility.zeroMemory(buffer);
+        }
+    }
+}

@@ -169,6 +169,35 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         }
     }
 
+    // The same bodies, refused the same way, as the cache's test of this name.
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"data\":{\"data\":{\"a\":\"1\"}},\"data\":{\"data\":{\"b\":\"2\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"},\"data\":{\"b\":\"2\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"},\"data\":null}}",
+        "{\"data\":null,\"data\":{\"data\":{\"a\":\"1\"}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"}},\"data\":{\"metadata\":{}}}",
+        "{\"data\":{\"data\":{\"a\":\"1\"}}}{\"data\":{\"data\":{\"b\":\"2\"}}}"})
+    void aDataObjectGivenTwice_IsRefused_AsTheCacheRefusesIt(String body) {
+        vault.answer = new Answer(200, body);
+        for (var key : List.of("item#a", "item#b")) {
+            try (var writer = create(protector, List.of(key), null)) {
+                assertPullFails(InvalidSecretDataException.class, writer);
+                assertTrue(writer.getProtectedSecrets().isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void aBodyWithMoreAfterItsDataObject_IsStillRead() {
+        vault.answer = new Answer(200, "{\"request_id\":\"r\",\"data\":{\"metadata\":{\"version\":3},\"data\":{\"a\":\"1\"},\"other\":[{\"data\":1}]},\"warnings\":null}\n");
+        try (var writer = create(protector, List.of("item#a"), null)) {
+            pull(writer);
+
+            assertEquals("1", decrypt(writer.getProtectedSecrets().get("item__a"), "item__a"));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"[]", "", "{\"data\":"})
     void aSuccessThatIsntVaultsJson_IsRefused(String body) {
