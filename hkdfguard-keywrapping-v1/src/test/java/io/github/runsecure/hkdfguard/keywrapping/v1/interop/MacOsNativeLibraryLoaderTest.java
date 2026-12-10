@@ -287,12 +287,7 @@ class MacOsNativeLibraryLoaderTest {
                 org.junit.jupiter.params.provider.Arguments.of("cmdsize not a multiple of 8", patch(good, 36, 70)),
                 org.junit.jupiter.params.provider.Arguments.of("cmdsize past the commands", patch(good, 36, 0x7FFF_FFF8)),
                 org.junit.jupiter.params.provider.Arguments.of("sizeofcmds past the data", patch(good, 20, 0x7FFF_FFF8)),
-                org.junit.jupiter.params.provider.Arguments.of("ncmds larger than sizeofcmds allows", patch(good, 16, 1000)),
-                org.junit.jupiter.params.provider.Arguments.of("fat without an arm64 slice", fat(new int[] {X86_64}, dylib(0x0902, X86_64))),
-                org.junit.jupiter.params.provider.Arguments.of("fat with an arm64 slice outside the data",
-                        patch(fat(new int[] {ARM64}, good), 16, 0x0100_0000, java.nio.ByteOrder.BIG_ENDIAN)),
-                org.junit.jupiter.params.provider.Arguments.of("fat claiming more slices than fit",
-                        patch(fat(new int[] {ARM64}, good), 4, 1000, java.nio.ByteOrder.BIG_ENDIAN)));
+                org.junit.jupiter.params.provider.Arguments.of("ncmds larger than sizeofcmds allows", patch(good, 16, 1000)));
     }
 
     @ParameterizedTest(name = "{0}")
@@ -303,11 +298,31 @@ class MacOsNativeLibraryLoaderTest {
         assertTrue(ex.getMessage().contains("version can be read"), ex.getMessage());
     }
 
-    @Test
-    void readLibraryVersion_ReadsTheArm64SliceOfAUniversalFile() {
-        var universal = fat(new int[] {X86_64, ARM64}, dylib(0x0800, X86_64), dylib(0x0902));
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> universalFiles() {
+        var current = dylib(0x0902);
+        return java.util.stream.Stream.of(
+                org.junit.jupiter.params.provider.Arguments.of("one current arm64 slice", fat(new int[] {ARM64}, current)),
+                org.junit.jupiter.params.provider.Arguments.of("x86_64 and a current arm64 slice", fat(new int[] {X86_64, ARM64}, dylib(0x0800, X86_64), current)),
+                // The case the refusal is for: the first arm64 entry is current, and dyld may map the second.
+                org.junit.jupiter.params.provider.Arguments.of("a current arm64 slice before an old one", fat(new int[] {ARM64, ARM64}, current, dylib(0x0800))),
+                org.junit.jupiter.params.provider.Arguments.of("no arm64 slice", fat(new int[] {X86_64}, dylib(0x0902, X86_64))),
+                org.junit.jupiter.params.provider.Arguments.of("FAT_MAGIC_64", patch(fat(new int[] {ARM64}, current), 0, 0xCAFEBABF, java.nio.ByteOrder.BIG_ENDIAN)),
+                org.junit.jupiter.params.provider.Arguments.of("only the magic", new byte[] {(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE}));
+    }
 
-        assertEquals(0x0902, MacOsNativeLibraryLoader.readLibraryVersion(universal));
+    @ParameterizedTest(name = "{0}")
+    @org.junit.jupiter.params.provider.MethodSource("universalFiles")
+    void verifyVersion_RefusesAUniversalFile_WhateverItsSlicesHold(String why, byte[] data) {
+        assertTrue(MacOsNativeLibraryLoader.isUniversal(data), why);
+        assertEquals(null, MacOsNativeLibraryLoader.readLibraryVersion(data), why);
+        var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyVersion("/x.dylib", data));
+        assertTrue(ex.getMessage().contains("universal (fat)"), ex.getMessage());
+    }
+
+    @Test
+    void aThinLibrary_IsNotUniversal() {
+        assertFalse(MacOsNativeLibraryLoader.isUniversal(dylib(0x0902)));
+        assertFalse(MacOsNativeLibraryLoader.isUniversal(new byte[0]));
     }
 
     @Test
@@ -518,36 +533,127 @@ class MacOsNativeLibraryLoaderTest {
 
     // --- What dyld loads ------------------------------------------------------------------------
 
+    // Root-owned search directories, beside a system install.
+    private static Map<String, UnixFileStatus> withSearchDirectories() {
+        var fs = systemInstall();
+        fs.put("/opt", dir(ROOT, WHEEL, MODE_755));
+        fs.put("/opt/lib", dir(ROOT, WHEEL, MODE_755));
+        fs.put("/usr", dir(ROOT, WHEEL, MODE_755));
+        fs.put("/usr/local", dir(ROOT, WHEEL, MODE_755));
+        fs.put("/usr/local/lib", dir(ROOT, WHEEL, MODE_755));
+        return fs;
+    }
+
+    private static void shadowing(String variable, String value, Map<String, UnixFileStatus> fs, List<Long> owners) {
+        MacOsNativeLibraryLoader.refuseShadowing(name -> name.equals(variable) ? value : null, fs::containsKey, fs::get, owners);
+    }
+
+    private static void shadowing(String variable, String value) {
+        shadowing(variable, value, withSearchDirectories(), SYSTEM_OWNERS);
+    }
+
     @ParameterizedTest
-    @CsvSource(nullValues = "NULL", value = {"NULL", "''", "/opt/lib:/usr/local/lib"})
-    void refuseShadowing_AllowsLoading_WhenNothingOnDyldLibraryPathHasTheLibrarysName(String searchPath) {
-        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.refuseShadowing(name -> name.equals("DYLD_LIBRARY_PATH") ? searchPath : null, path -> false));
+    @CsvSource(nullValues = "NULL", value = {
+            "DYLD_LIBRARY_PATH,NULL", "DYLD_LIBRARY_PATH,''", "DYLD_LIBRARY_PATH,/opt/lib:/usr/local/lib", "DYLD_LIBRARY_PATH,/opt/lib/::/usr//local/lib",
+            "DYLD_LIBRARY_PATH,/", "DYLD_FALLBACK_LIBRARY_PATH,/usr/local/lib:/opt/lib"})
+    void refuseShadowing_AllowsLoading_WhenEverySearchDirectoryIsProtectedAndHoldsNoLibraryOfThatName(String variable, String searchPath) {
+        assertDoesNotThrow(() -> shadowing(variable, searchPath));
     }
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
             "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX"})
     void refuseShadowing_Refuses_WhenADyldVariableThatInjectsOrSubstitutesCodeIsSet(String variable) {
-        var ex = assertThrows(SecurityException.class, () ->
-                MacOsNativeLibraryLoader.refuseShadowing(name -> name.equals(variable) ? "/tmp/inject.dylib" : null, path -> false));
+        var ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/tmp/inject.dylib"));
 
         assertTrue(ex.getMessage().contains(variable));
         assertTrue(MacOsNativeLibraryLoader.REFUSED_DYLD_VARIABLES.contains(variable));
         // Set but empty is the same as unset.
-        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.refuseShadowing(name -> name.equals(variable) ? "" : null, path -> false));
+        assertDoesNotThrow(() -> shadowing(variable, ""));
     }
 
     @ParameterizedTest
     @CsvSource({
-            "/tmp/decoy,/tmp/decoy/libhkdfguard.dylib",
-            "/opt/lib:/tmp/decoy/:/usr/local/lib,/tmp/decoy/libhkdfguard.dylib", // any entry; a trailing slash is fine
+            "DYLD_LIBRARY_PATH,/opt/lib,/opt/lib/libhkdfguard.dylib",
+            "DYLD_LIBRARY_PATH,/usr/local/lib:/opt/lib/,/opt/lib/libhkdfguard.dylib", // any entry; a trailing slash is fine
+            "DYLD_FALLBACK_LIBRARY_PATH,/opt/lib,/opt/lib/libhkdfguard.dylib",
     })
-    void refuseShadowing_Refuses_WhenADyldLibraryPathDirectoryHoldsALibraryOfTheSameName(String searchPath, String decoy) {
-        var ex = assertThrows(SecurityException.class, () ->
-                MacOsNativeLibraryLoader.refuseShadowing(name -> name.equals("DYLD_LIBRARY_PATH") ? searchPath : null, decoy::equals));
+    void refuseShadowing_Refuses_WhenASearchDirectoryHoldsALibraryOfTheSameName(String variable, String searchPath, String decoy) {
+        var fs = withSearchDirectories();
+        fs.put(decoy, file(ROOT, WHEEL, MODE_644));
 
-        assertTrue(ex.getMessage().contains(decoy));
-        assertTrue(ex.getMessage().contains("DYLD_LIBRARY_PATH"));
+        var ex = assertThrows(SecurityException.class, () -> shadowing(variable, searchPath, fs, SYSTEM_OWNERS));
+
+        assertTrue(ex.getMessage().contains(decoy), ex.getMessage());
+        assertTrue(ex.getMessage().contains(variable), ex.getMessage());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"})
+    void refuseShadowing_Refuses_ASearchDirectoryAnotherUserCanWrite(String variable) {
+        // dyld looks in these directories for the libraries the native library uses, by leaf name.
+        var userOwned = withSearchDirectories();
+        userOwned.put("/opt/homebrew", dir(USER, ADMIN, MODE_755));
+        userOwned.put("/opt/homebrew/lib", dir(USER, ADMIN, MODE_755));
+        var ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/usr/local/lib:/opt/homebrew/lib", userOwned, SYSTEM_OWNERS));
+        assertTrue(ex.getMessage().contains(variable) && ex.getMessage().contains("'/opt/homebrew/lib'") && ex.getMessage().contains("owned by uid " + USER), ex.getMessage());
+
+        var worldWritable = withSearchDirectories();
+        worldWritable.put("/opt/lib", dir(ROOT, WHEEL, 01777));
+        ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/opt/lib", worldWritable, SYSTEM_OWNERS));
+        assertTrue(ex.getMessage().contains("writable by every user"), ex.getMessage());
+
+        // A directory above it counts too.
+        var parent = withSearchDirectories();
+        parent.put("/opt", dir(ROOT, STAFF, MODE_775));
+        ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/opt/lib", parent, SYSTEM_OWNERS));
+        assertTrue(ex.getMessage().contains("'/opt' is writable by group " + STAFF), ex.getMessage());
+
+        var acl = withSearchDirectories();
+        acl.put("/opt/lib", dir(ROOT, WHEEL, MODE_755).withAclWriters(List.of(new UnixAclWriter(UnixAclWriter.Kind.USER, OTHER_USER))));
+        ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/opt/lib", acl, SYSTEM_OWNERS));
+        assertTrue(ex.getMessage().contains("access control list"), ex.getMessage());
+    }
+
+    @Test
+    void refuseShadowing_TrustsTheSameOwnersAsTheInstall() {
+        var fs = withSearchDirectories();
+        fs.put("/Users", dir(ROOT, ADMIN, MODE_755));
+        fs.put(HOME, dir(USER, STAFF, MODE_755));
+        fs.put(HOME + "/lib", dir(USER, STAFF, MODE_755));
+
+        // Beside a per-user install, the user's own directory is no weaker than the install.
+        assertDoesNotThrow(() -> shadowing("DYLD_LIBRARY_PATH", HOME + "/lib", fs, USER_OWNERS));
+        assertThrows(SecurityException.class, () -> shadowing("DYLD_LIBRARY_PATH", HOME + "/lib", fs, SYSTEM_OWNERS));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"lib,not an absolute path", "./lib,not an absolute path", "@loader_path/lib,not an absolute path",
+            "/opt/lib/../other,component", "/opt/./lib,component"})
+    void refuseShadowing_Refuses_ASearchDirectoryThatIsRelativeOrIndirect(String directory, String why) {
+        var ex = assertThrows(SecurityException.class, () -> shadowing("DYLD_LIBRARY_PATH", "/opt/lib:" + directory));
+
+        assertTrue(ex.getMessage().contains("'" + directory + "'") && ex.getMessage().contains(why), ex.getMessage());
+    }
+
+    @Test
+    void refuseShadowing_Refuses_ASearchDirectoryReachedThroughASymbolicLink() {
+        var fs = withSearchDirectories();
+        fs.put("/tmp", new UnixFileStatus(ROOT, WHEEL, 0755, UnixFileType.SYMBOLIC_LINK));
+
+        var ex = assertThrows(SecurityException.class, () -> shadowing("DYLD_LIBRARY_PATH", "/tmp/lib", fs, SYSTEM_OWNERS));
+
+        assertTrue(ex.getMessage().contains("'/tmp' is not a directory (it is a symbolic link)"), ex.getMessage());
+    }
+
+    @Test
+    void refuseShadowing_JudgesAMissingSearchDirectory_ByTheNearestDirectoryThatExists() {
+        // Nothing at /opt/lib/extra/deeper: only /opt/lib's writers could create it.
+        assertDoesNotThrow(() -> shadowing("DYLD_LIBRARY_PATH", "/opt/lib/extra/deeper"));
+
+        var fs = withSearchDirectories();
+        fs.put("/opt/lib", dir(OTHER_USER, STAFF, MODE_755));
+        assertThrows(SecurityException.class, () -> shadowing("DYLD_LIBRARY_PATH", "/opt/lib/extra/deeper", fs, SYSTEM_OWNERS));
     }
 
     @Test
@@ -557,11 +663,91 @@ class MacOsNativeLibraryLoaderTest {
         MacOsNativeLibraryLoader.refuseShadowing(name -> {
             asked.add(name);
             return null;
-        }, path -> true);
+        }, path -> true, path -> null, SYSTEM_OWNERS);
 
         var expected = new ArrayList<>(MacOsNativeLibraryLoader.REFUSED_DYLD_VARIABLES);
-        expected.add("DYLD_LIBRARY_PATH");
+        expected.addAll(MacOsNativeLibraryLoader.DYLD_SEARCH_PATH_VARIABLES);
         assertEquals(expected, asked);
+        assertEquals(List.of("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"), MacOsNativeLibraryLoader.DYLD_SEARCH_PATH_VARIABLES);
+    }
+
+    // --- The same file from the first check to the load ----------------------------------------
+
+    private static MacOsNative.FileIdentity identity(long inode, long changed) {
+        return new MacOsNative.FileIdentity(1, inode, 4096, 1_000, changed);
+    }
+
+    // The file, v1, .hkdfguard, the home directory, /Users and /.
+    private static List<MacOsNative.FileIdentity> identities() {
+        return List.of(identity(10, 5), identity(11, 5), identity(12, 5), identity(13, 5), identity(14, 5), identity(15, 5));
+    }
+
+    private static List<MacOsNative.FileIdentity> with(int index, MacOsNative.FileIdentity changed) {
+        var copy = new ArrayList<>(identities());
+        copy.set(index, changed);
+        return copy;
+    }
+
+    @Test
+    void identify_DescribesTheFileAndEveryDirectoryAboveIt_FileFirst() {
+        var asked = new ArrayList<String>();
+
+        var identities = MacOsNativeLibraryLoader.identify(MacOsNativeLibraryLoader.userPath(HOME), path -> {
+            asked.add(path);
+            return identity(asked.size(), 0);
+        });
+
+        assertEquals(List.of(HOME + "/.hkdfguard/v1/libhkdfguard.dylib", HOME + "/.hkdfguard/v1", HOME + "/.hkdfguard", HOME, "/Users", "/"), asked);
+        assertEquals(6, identities.size());
+        assertEquals(1, identities.get(0).inode());
+    }
+
+    @Test
+    void verifyUnchanged_Accepts_WhenNothingOnThePathChanged() {
+        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyUnchanged(MacOsNativeLibraryLoader.userPath(HOME), identities(), identities()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,/.hkdfguard/v1/libhkdfguard.dylib", "1,/.hkdfguard/v1", "2,/.hkdfguard"})
+    void verifyUnchanged_Refuses_WhenTheFileOrAnInstallDirectoryWasSwappedAndPutBack(int index, String suffix) {
+        var path = MacOsNativeLibraryLoader.userPath(HOME);
+        // The same inode again, but renamed away and back in between: only its change time shows it.
+        var putBack = with(index, identity(10 + index, 6));
+
+        var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), putBack));
+
+        assertTrue(ex.getMessage().contains("'" + HOME + suffix + "' was replaced, renamed or written"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("unloaded"), ex.getMessage());
+    }
+
+    @Test
+    void verifyUnchanged_Refuses_WhenTheFileIsAnotherFile_OrWasWritten() {
+        var path = MacOsNativeLibraryLoader.userPath(HOME);
+
+        assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(0, identity(99, 5))));
+        assertThrows(SecurityException.class,
+                () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(0, new MacOsNative.FileIdentity(1, 10, 4097, 1_000, 5))));
+        assertThrows(SecurityException.class,
+                () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(0, new MacOsNative.FileIdentity(1, 10, 4096, 2_000, 5))));
+        assertThrows(SecurityException.class,
+                () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(0, new MacOsNative.FileIdentity(2, 10, 4096, 1_000, 5))));
+    }
+
+    @Test
+    void verifyUnchanged_LetsTheDirectoriesAboveTheInstallChangeTheirTimes_ButNotBeReplaced() {
+        var path = MacOsNativeLibraryLoader.userPath(HOME);
+
+        // A home directory changes whenever anything is created in it.
+        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(3, identity(13, 6))));
+        var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), with(3, identity(99, 5))));
+        assertTrue(ex.getMessage().contains("'" + HOME + "' was replaced"), ex.getMessage());
+    }
+
+    @Test
+    void verifyUnchanged_Refuses_WhenThePathLostAComponent() {
+        var path = MacOsNativeLibraryLoader.userPath(HOME);
+
+        assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyUnchanged(path, identities(), identities().subList(0, 5)));
     }
 
     @Test

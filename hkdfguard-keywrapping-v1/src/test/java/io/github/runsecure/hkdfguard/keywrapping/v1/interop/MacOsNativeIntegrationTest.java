@@ -99,6 +99,44 @@ class MacOsNativeIntegrationTest {
     }
 
     @Test
+    void identity_TellsAFileThatWasRenamedAwayAndBack_FromOneLeftAlone(@TempDir Path directory) throws IOException {
+        // The swap the loader looks for: the same inode under the same name again, with nothing
+        // but its change time, and its directory's times, to show it ever moved.
+        var install = Files.createDirectories(directory.toRealPath().resolve("HkdfGuard/v1"));
+        var path = Files.write(install.resolve(MacOsNativeLibraryLoader.FILE_NAME), new byte[] {1, 2, 3}).toString();
+        var before = MacOsNativeLibraryLoader.identify(path, MacOsNative::identity);
+        assertEquals(3, before.get(0).size());
+        assertEquals(Files.getLastModifiedTime(Path.of(path)).to(java.util.concurrent.TimeUnit.NANOSECONDS), before.get(0).modifiedNanos());
+        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyUnchanged(path, before, MacOsNativeLibraryLoader.identify(path, MacOsNative::identity)));
+
+        Files.move(Path.of(path), install.resolve("aside"));
+        Files.move(install.resolve("aside"), Path.of(path));
+
+        var after = MacOsNativeLibraryLoader.identify(path, MacOsNative::identity);
+        assertTrue(before.get(0).sameFile(after.get(0)));
+        assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyUnchanged(path, before, after));
+    }
+
+    @Test
+    void identity_OfNothing_Throws() {
+        assertThrows(java.io.UncheckedIOException.class, () -> MacOsNative.identity("/definitely/not/here"));
+    }
+
+    @Test
+    void theEnvironmentTheseTestsRunIn_PassesTheDyldChecks() {
+        // Against the real filesystem: whatever DYLD_LIBRARY_PATH this run has must pass, or
+        // theInstalledLibrary_LoadsOnce_AndAnswersCalls could not.
+        NativeTestEnvironment.assumeMacOsLibraryInstalled();
+        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.refuseShadowing(System::getenv, candidate -> Files.exists(Path.of(candidate)), path -> {
+            try {
+                return io.github.runsecure.hkdfguard.platform.unix.UnixFiles.statusOrNull(path);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        }, List.of(0L, MacOsNative.effectiveUserId())));
+    }
+
+    @Test
     void probeDistinguishesMissingFromPresent() {
         assertEquals(0, MacOsNative.probe("/"));
         assertEquals(2, MacOsNative.probe("/definitely/not/here")); // ENOENT

@@ -368,9 +368,17 @@ location and ownership checks - which read each component's extended ACL too, so
 letting anyone but its trusted owners modify it fails, as group write would - and the Developer ID
 signature, the library's own version - its `LC_ID_DYLIB` current version, in the Mach-O header
 the signature covers - must be at least `MINIMUM_LIBRARY_VERSION` (0.9.2), so an older release,
-though genuinely signed, is refused. On
+though genuinely signed, is refused. The file must be a thin arm64 library, as every release is: a
+universal (fat) file is refused, because the table that says which slice dyld loads is covered by
+no signature, so the slice whose version was read need not be the one loaded. On
 Windows the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
 is refused.
+
+These checks name the file by path, and `dlopen` opens the path again. So the loader records which
+file the path names (device and inode), its size and its times of last change, and the same for
+the install's two directories, before the first check, and compares them after loading; if anything
+was replaced, renamed or written in between, the library is unloaded and the load refused. Loading
+during an install or update can fail this way once; the next call checks again.
 
 Certificate revocation is not checked on macOS. Apple's code-signing check can be told to require
 it, but then a host that can't reach Apple's servers couldn't load the library, turning a network
@@ -380,8 +388,15 @@ version refuses older genuine releases. The accepted risk is a stolen HkdfGuard 
 certificate: whoever holds it, and can also write an install location (an administrator for the
 system install, the same user for a per-user one), could sign and plant a library of their own,
 whatever version it claims. The answer to such a compromise is Apple revoking the certificate and a
-new release; until consumers update, the system install's admin-only location is the barrier, so
-prefer it to a per-user install in production.
+new release; until consumers update, the system install's admin-only location is the barrier.
+
+A per-user install is not protected from other code running as the same user, with or without a
+stolen certificate. That user owns the file, so such code can put another file at the path between
+the signature check and the load. The comparison above detects a swap that is undone afterwards
+(only root can set a change time back), but the checks and the load are still separate steps, and
+code running as the user can interfere with the process in other ways. Treat the per-user install
+as a convenience for development, and use the system install, which only an administrator can
+write, in production.
 
 On **Linux**, `LinuxNativeLibraryLoader` uses the package's file in the Debian multiarch directory
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`) if it is there, otherwise the one in
@@ -415,7 +430,15 @@ enforces. Before loading, it requires all of the following:
 
 On macOS the loader also refuses while `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`,
 `DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH` or `DYLD_IMAGE_SUFFIX` is set: each
-makes dyld inject code or substitute a library the native library calls with every DEK. The same
+makes dyld inject code or substitute a library the native library calls with every DEK.
+`DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` may be set, but dyld looks in their
+directories, by file name, for the libraries the native library uses, so every directory they name
+must be as well protected as the install: an absolute path with no `.` or `..` component and no
+symbolic link, with it and every directory above it passing the ownership and write checks the
+install's own path must pass - owned by root, or by the current user when the per-user install is
+the one in use, and writable by no one else, by mode bits or ACL. A directory that doesn't exist is judged by the nearest one above
+it that does. None may hold a `libhkdfguard.dylib`. So `/opt/homebrew/lib`, which a user owns,
+refuses the load of a system install. The same
 limit applies - dyld acts on them at process start - and the real protection is a host signed with
 the Hardened Runtime, which makes dyld ignore them.
 

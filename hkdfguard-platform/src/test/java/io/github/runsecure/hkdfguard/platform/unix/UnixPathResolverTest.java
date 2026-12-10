@@ -154,6 +154,25 @@ class UnixPathResolverTest {
     }
 
     @Test
+    void aTrailingSlashOrDot_AfterAFile_IsNotADirectory_AsItIsToTheKernel() throws IOException {
+        assertEquals(new Resolution.NotADirectory("/etc/app/key"), standard().resolve("/etc/app/key/"));
+        assertEquals(new Resolution.NotADirectory("/etc/app/key"), standard().resolve("/etc/app/key/."));
+        // After a directory both are harmless.
+        assertEquals(new Resolution.Resolved("/etc/app", UnixFileType.DIRECTORY), standard().resolve("/etc/app/"));
+        assertEquals(new Resolution.Resolved("/etc/app", UnixFileType.DIRECTORY), standard().resolve("/etc//app/./"));
+    }
+
+    @Test
+    void aLinkWithAnEmptyTarget_NamesNothing_RatherThanItsOwnDirectory() throws IOException {
+        // The kernel answers ENOENT. Skipping the empty target's components would resolve the
+        // link to the directory holding it - a trusted directory standing in for a file.
+        var fs = standard().link("/etc/app/empty", "", TRUSTED);
+
+        assertEquals(new Resolution.Missing("/etc/app/empty"), fs.resolve("/etc/app/empty"));
+        assertEquals(new Resolution.Missing("/etc/app/empty"), fs.resolve("/etc/app/empty/key"));
+    }
+
+    @Test
     void aRelativePath_IsAnArgumentError() {
         assertThrows(IllegalArgumentException.class, () -> standard().resolve("etc/app/key"));
     }

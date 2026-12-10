@@ -23,7 +23,7 @@ import java.nio.file.NoSuchFileException;
 /**
  * The macOS system calls {@link MacOsNativeLibraryLoader}'s checks rely on, bound through the FFM
  * API: lstat for ownership, permissions and type (hkdfguard-platform's UnixFiles, shared with the
- * key-file checks); geteuid and getpwuid_r for the user's home; dlopen/dlsym/dlclose, and dladdr for
+ * key-file checks), and again for which file a path names and when it last changed; geteuid and getpwuid_r for the user's home; dlopen/dlsym/dlclose, and dladdr for
  * which file dyld really loaded; and the Security framework's static code signature check. Every
  * library is named by absolute path. Bound only on first use, so inert off macOS.
  */
@@ -57,6 +57,7 @@ final class MacOsNative {
         static final MethodHandle DLCLOSE = bind(LIBRARY, "dlclose", FunctionDescriptor.of(JAVA_INT, ADDRESS));
         static final MethodHandle DLERROR = bind(LIBRARY, "dlerror", FunctionDescriptor.of(ADDRESS));
         static final MethodHandle DLADDR = bind(LIBRARY, "dladdr", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        static final MethodHandle LSTAT = bind(LIBRARY, "lstat", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle GETPWUID_R = bind(LIBRARY, "getpwuid_r",
                 FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
     }
@@ -101,6 +102,48 @@ final class MacOsNative {
         if (status == null)
             throw new UncheckedIOException(new NoSuchFileException(path, null, "lstat('" + path + "') found nothing there."));
         return status;
+    }
+
+    // struct stat on arm64 (sys/stat.h, 64-bit inodes): st_dev i32 @0, st_ino u64 @8, st_mtimespec @48
+    // and st_ctimespec @64 (each tv_sec i64, tv_nsec i64), st_size i64 @96; 144 bytes.
+    private static final int STAT_BUFFER_SIZE = 256;
+
+    /**
+     * Which file a path names, and when it and its directory entry last changed (lstat: the path
+     * itself, never what a symbolic link points to). Only root can set a change time, so one that
+     * is unchanged means the file was neither written nor renamed in between.
+     *
+     * @param device       st_dev
+     * @param inode        st_ino
+     * @param size         st_size
+     * @param modifiedNanos st_mtimespec, in nanoseconds
+     * @param changedNanos  st_ctimespec, in nanoseconds
+     */
+    record FileIdentity(long device, long inode, long size, long modifiedNanos, long changedNanos) {
+        /** The same file, whatever has happened to its content, name or times. */
+        boolean sameFile(FileIdentity other) {
+            return device == other.device && inode == other.inode;
+        }
+    }
+
+    /**
+     * lstat's identity of a path.
+     *
+     * @throws UncheckedIOException lstat failed, or nothing is there
+     */
+    static FileIdentity identity(String path) {
+        try (var arena = Arena.ofConfined()) {
+            var buffer = arena.allocate(STAT_BUFFER_SIZE, 8);
+            if ((int) LibSystem.LSTAT.invokeExact(arena.allocateFrom(path), buffer) != 0)
+                throw new UncheckedIOException(new NoSuchFileException(path, null, "lstat('" + path + "') failed."));
+            return new FileIdentity(buffer.get(JAVA_INT, 0), buffer.get(JAVA_LONG, 8), buffer.get(JAVA_LONG, 96),
+                    Math.addExact(Math.multiplyExact(buffer.get(JAVA_LONG, 48), 1_000_000_000L), buffer.get(JAVA_LONG, 56)),
+                    Math.addExact(Math.multiplyExact(buffer.get(JAVA_LONG, 64), 1_000_000_000L), buffer.get(JAVA_LONG, 72)));
+        } catch (UncheckedIOException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     // struct passwd on arm64 (pwd.h): pw_name @0, pw_passwd @8, pw_uid @16, pw_gid @20, pw_change @24,

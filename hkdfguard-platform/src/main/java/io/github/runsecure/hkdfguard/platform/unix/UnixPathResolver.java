@@ -55,11 +55,17 @@ public final class UnixPathResolver {
         record RootUnreadable() implements Resolution {
         }
 
-        /** Nothing is at {@code component}; everything above it passed. */
+        /**
+         * Nothing is at {@code component}, or it is a symbolic link with an empty target, which
+         * names nothing; everything above it passed.
+         */
         record Missing(String component) implements Resolution {
         }
 
-        /** The path continues through {@code component}, which is not a directory. */
+        /**
+         * The path continues through {@code component}, which is not a directory - if only with a
+         * trailing slash or a "." component.
+         */
         record NotADirectory(String component) implements Resolution {
         }
 
@@ -111,11 +117,13 @@ public final class UnixPathResolver {
 
         while (!pending.isEmpty()) {
             var name = pending.pop();
-            if (name.isEmpty() || name.equals("."))
-                continue;
-
+            // Checked before "" and "." are skipped: a trailing slash, or a "." component, after
+            // something that isn't a directory is ENOTDIR to the kernel too.
             if (resolvedType != UnixFileType.DIRECTORY)
                 return new Resolution.NotADirectory(resolved);
+
+            if (name.isEmpty() || name.equals("."))
+                continue;
 
             if (name.equals("..")) {
                 // resolved never contains a symbolic link, so its parent is its lexical parent.
@@ -137,6 +145,10 @@ public final class UnixPathResolver {
                 var target = readLink.readLink(candidate);
                 if (target == null)
                     return new Resolution.UnreadableLink(candidate);
+                // The kernel answers ENOENT for a link to "". Its components would all be
+                // skipped here, leaving the link's own directory as what it resolves to.
+                if (target.isEmpty())
+                    return new Resolution.Missing(candidate);
                 if (target.startsWith("/"))
                     resolved = "/";
                 pushComponents(pending, target);

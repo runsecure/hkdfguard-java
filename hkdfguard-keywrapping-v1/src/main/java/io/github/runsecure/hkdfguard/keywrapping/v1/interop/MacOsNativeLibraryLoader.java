@@ -39,13 +39,29 @@ import java.util.function.ToIntFunction;
  * - signed through Apple's CA by the HkdfGuard team.</li>
  * <li><b>Version.</b> The library's own version - LC_ID_DYLIB's current version, in the Mach-O header
  * the signature covers - must be at least {@link #MINIMUM_LIBRARY_VERSION}, so an older release,
- * though genuinely signed, can't be put in place of a current one.</li>
+ * though genuinely signed, can't be put in place of a current one. The file must be a thin arm64
+ * library, as every release is: a universal (fat) file is refused, because which of its slices
+ * dyld maps is decided by a header no signature covers.</li>
  * <li><b>What dyld loaded.</b> dlopen of an absolute path first looks for the path's leaf name in
- * every DYLD_LIBRARY_PATH directory. So the loader refuses before dlopen if a DYLD_LIBRARY_PATH
- * directory holds a {@link #FILE_NAME}, and after dlopen asks dyld (dladdr) which file it mapped;
- * anything but the verified path is unloaded and refused.</li>
+ * every DYLD_LIBRARY_PATH directory, and dyld looks there, by leaf name, for the libraries the
+ * native library itself uses. So every DYLD_LIBRARY_PATH and DYLD_FALLBACK_LIBRARY_PATH directory
+ * must be as well protected as the install - an absolute path, no symbolic links, owned and
+ * writable as the install's own path must be - and none may hold a {@link #FILE_NAME}. After
+ * dlopen the loader asks dyld (dladdr) which file it mapped; anything but the verified path is
+ * unloaded and refused.</li>
+ * <li><b>The same file throughout.</b> The checks above are made on a path, and dlopen opens that
+ * path again. So the file and its install directories are identified (device, inode, size, and
+ * the times of last change) before the first check and again after dlopen; any difference unloads
+ * the library and refuses it.</li>
  * </ol>
  * Any failed check throws; there is deliberately no other fallback and no override.
+ * <p>
+ * <b>What a per-user install does not give.</b> The current user owns a per-user install, so these
+ * checks can't hold against other code running as that user: it can replace the file between a
+ * check and the load (the last check narrows that to a swap it can't hide, short of changing the
+ * clock, but does not make the checks and the load one operation), and it can change this process
+ * in other ways besides. Only the system install, which an administrator alone can write, is
+ * protected from the account the service runs as.
  */
 final class MacOsNativeLibraryLoader {
     static final String FILE_NAME = "libhkdfguard.dylib";
@@ -125,10 +141,14 @@ final class MacOsNativeLibraryLoader {
 
         var choice = choosePath(MacOsNative::probe, MacOsNative.accountHomeDirectory());
         List<Long> trustedOwners = choice.isSystem() ? List.of(0L) : List.of(0L, MacOsNative.effectiveUserId());
+        // Every check below names the file by path, and so does dlopen: what the path named
+        // before the first of them must be what it still names after the last.
+        var before = identify(choice.path(), MacOsNative::identity);
         verifyLocation(choice.path(), MacOsNative::status, trustedOwners);
         verifySignature(choice.path(), MacOsNative::checkCodeSignature);
         verifyVersion(choice.path(), readHead(choice.path()));
-        refuseShadowing(System::getenv, candidate -> Files.exists(Path.of(candidate)));
+        refuseShadowing(System::getenv, candidate -> Files.exists(Path.of(candidate), java.nio.file.LinkOption.NOFOLLOW_LINKS),
+                MacOsNativeLibraryLoader::statusOrNull, trustedOwners);
 
         // dyld may still map a different file than the path asks for, so the loaded image is
         // checked and, if it isn't the verified file, unloaded.
@@ -140,6 +160,7 @@ final class MacOsNativeLibraryLoader {
         try {
             var probe = MacOsNative.symbol(loaded, PROBE_EXPORT);
             verifyLoadedImage(choice.path(), probe == null ? null : MacOsNative.imagePath(probe));
+            verifyUnchanged(choice.path(), before, identify(choice.path(), MacOsNative::identity));
         } catch (RuntimeException e) {
             MacOsNative.close(loaded);
             throw e;
@@ -147,6 +168,56 @@ final class MacOsNativeLibraryLoader {
 
         handle = loaded;
         return handle;
+    }
+
+    /** How many directories above the file are the install's own: v1 and the HkdfGuard directory. */
+    static final int INSTALL_DIRECTORY_DEPTH = 2;
+
+    /**
+     * The identity of the file at {@code path} and of every directory above it, the file first and
+     * "/" last.
+     *
+     * @param getIdentity lstat's identity of a path
+     */
+    static List<MacOsNative.FileIdentity> identify(String path, Function<String, MacOsNative.FileIdentity> getIdentity) {
+        var identities = new java.util.ArrayList<MacOsNative.FileIdentity>();
+        for (var component = path; component != null; component = parentOf(component))
+            identities.add(getIdentity.apply(component));
+        return List.copyOf(identities);
+    }
+
+    /**
+     * Requires that {@code path} named the same, unchanged file when the checks began as it does
+     * now that dyld has loaded it. {@code before} and {@code after} are {@link #identify}'s answers
+     * at those two moments.
+     * <p>
+     * The file and the install's own directories ({@link #INSTALL_DIRECTORY_DEPTH} of them) must be
+     * identical, times included: writing a file changes its times, renaming a file or directory
+     * changes its change time and its directory's modification time, and nobody but root can set
+     * a change time back. The directories above the install - a home directory, /Library - change
+     * whenever anything is created in them, so they need only be the same directories.
+     *
+     * @throws SecurityException something on the path was replaced, renamed or written
+     */
+    static void verifyUnchanged(String path, List<MacOsNative.FileIdentity> before, List<MacOsNative.FileIdentity> after) {
+        var component = path;
+        for (var i = 0; i < before.size(); i++, component = parentOf(component)) {
+            var same = i < after.size()
+                    && (i <= INSTALL_DIRECTORY_DEPTH ? before.get(i).equals(after.get(i)) : before.get(i).sameFile(after.get(i)));
+            if (!same)
+                throw new SecurityException("'" + component + "' was replaced, renamed or written while '" + path
+                        + "' was being verified and loaded, so what was loaded may not be what was verified; it has been unloaded and the HkdfGuard native library was not loaded."
+                        + " If the library was being installed or updated just now, try again.");
+        }
+    }
+
+    // lstat's status of a path, or null if nothing is there.
+    private static UnixFileStatus statusOrNull(String path) {
+        try {
+            return io.github.runsecure.hkdfguard.platform.unix.UnixFiles.statusOrNull(path);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     /**
@@ -221,12 +292,15 @@ final class MacOsNativeLibraryLoader {
     }
 
     /**
-     * Refuses a library older than {@link #MINIMUM_LIBRARY_VERSION}, or one whose version can't be
-     * read. {@code head} is the start of the verified file (see {@link #readHead}).
+     * Refuses a library older than {@link #MINIMUM_LIBRARY_VERSION}, one whose version can't be
+     * read, or a universal (fat) file. {@code head} is the start of the verified file (see
+     * {@link #readHead}).
      *
-     * @throws SecurityException the version is missing, unreadable or too old
+     * @throws SecurityException the file is universal, or the version is missing, unreadable or too old
      */
     static void verifyVersion(String path, byte[] head) {
+        if (isUniversal(head))
+            throw new SecurityException("'" + path + "' is a universal (fat) file. Every release of the HkdfGuard native library is a thin arm64 library, and which slice of a universal file dyld loads is decided by a header no signature covers; refusing to load it.");
         var version = readLibraryVersion(head);
         if (version == null)
             throw new SecurityException("'" + path + "' is not an arm64 Mach-O library whose version can be read; refusing to load it.");
@@ -258,36 +332,26 @@ final class MacOsNativeLibraryLoader {
     private static final int DYLIB_COMMAND_SIZE = 24;     // current_version is at offset 16
 
     /**
-     * The current version in an arm64 Mach-O library's LC_ID_DYLIB, from {@code data}, the start of
-     * the file; null if it is malformed, not arm64, has no LC_ID_DYLIB, or its header and load
-     * commands don't fit in {@code data}. A universal (fat) file is read through its arm64 slice.
-     * Every length is checked before it is used.
+     * Whether {@code data}, the start of a file, begins a universal (fat) file. Such a file is a
+     * table of slices, each a Mach-O file with its own signature; nothing signs the table, so an
+     * entry can be labelled for one CPU subtype and hold another's code, and dyld chooses a slice
+     * by those labels. Reading "the arm64 slice" here could therefore read a different one than
+     * dyld maps - a current release beside an old one, say.
      */
-    static Integer readLibraryVersion(byte[] data) {
-        if (data.length < 8)
-            return null;
-        var big = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.BIG_ENDIAN);
-        var magic = big.getInt(0);
-        if (magic == FAT_MAGIC || magic == FAT_MAGIC_64) {
-            var entrySize = magic == FAT_MAGIC ? 20 : 32;
-            var count = Integer.toUnsignedLong(big.getInt(4));
-            if (count > (data.length - 8L) / entrySize)
-                return null;
-            for (var i = 0; i < count; i++) {
-                var entry = 8 + i * entrySize;
-                if (big.getInt(entry) != CPU_TYPE_ARM64)
-                    continue;
-                var offset = magic == FAT_MAGIC ? Integer.toUnsignedLong(big.getInt(entry + 8)) : big.getLong(entry + 8);
-                if (offset < 0 || offset >= data.length)
-                    return null;
-                return readThinLibraryVersion(java.util.Arrays.copyOfRange(data, (int) offset, data.length));
-            }
-            return null;
-        }
-        return readThinLibraryVersion(data);
+    static boolean isUniversal(byte[] data) {
+        if (data.length < 4)
+            return false;
+        var magic = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.BIG_ENDIAN).getInt(0);
+        return magic == FAT_MAGIC || magic == FAT_MAGIC_64;
     }
 
-    private static Integer readThinLibraryVersion(byte[] data) {
+    /**
+     * The current version in a thin arm64 Mach-O library's LC_ID_DYLIB, from {@code data}, the start
+     * of the file; null if it is malformed, not arm64, universal, has no LC_ID_DYLIB, or its header
+     * and load commands don't fit in {@code data}. Every length is checked before it is used.
+     */
+    static Integer readLibraryVersion(byte[] data) {
+
         if (data.length < MACH_HEADER_64_SIZE)
             return null;
         var le = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -338,9 +402,21 @@ final class MacOsNativeLibraryLoader {
             "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX");
 
     /**
-     * Refuses, before anything is loaded, if one of {@link #REFUSED_DYLD_VARIABLES} is set, or a
-     * DYLD_LIBRARY_PATH directory contains a file named {@link #FILE_NAME}: dyld would load that in
-     * place of the verified path.
+     * The dyld variables that name directories dyld searches by leaf name: DYLD_LIBRARY_PATH before
+     * a library's own path, DYLD_FALLBACK_LIBRARY_PATH when nothing is at it.
+     */
+    static final java.util.List<String> DYLD_SEARCH_PATH_VARIABLES = java.util.List.of("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH");
+
+    /**
+     * Refuses, before anything is loaded, if one of {@link #REFUSED_DYLD_VARIABLES} is set, or one
+     * of {@link #DYLD_SEARCH_PATH_VARIABLES} names a directory that holds a file named
+     * {@link #FILE_NAME} - dyld would load that in place of the verified path - or one that is less
+     * well protected than the install itself: dyld looks there, by leaf name, for the libraries the
+     * native library uses too, so whoever can write it can substitute one. Each directory must be
+     * an absolute path with no "." or ".." component and no symbolic link, and it and every
+     * directory above it must pass {@link #verifyComponent} for {@code trustedOwners}. A directory
+     * that doesn't exist is judged by the nearest one above it that does, whose writers are who
+     * could create it.
      * <p>
      * A guard against a misconfigured environment, not against whoever controls it: dyld acts on
      * these variables when the process starts, so code they injected has already run - and can hide
@@ -348,27 +424,66 @@ final class MacOsNativeLibraryLoader {
      * them, is what keeps that code out.
      *
      * @param getEnvironmentVariable reads an environment variable; null if unset
-     * @param exists                 whether a path exists
-     * @throws SecurityException a refused variable is set, or a shadowing library was found
+     * @param exists                 whether anything is at a path (a symbolic link counts)
+     * @param getStatusOrNull        lstat's status of a path; null if nothing is there
+     * @param trustedOwners          who may own a search directory: the install's own trusted owners
+     * @throws SecurityException a refused variable is set, a shadowing library was found, or a
+     *                           search directory is not protected
      */
-    static void refuseShadowing(Function<String, String> getEnvironmentVariable, Predicate<String> exists) {
+    static void refuseShadowing(Function<String, String> getEnvironmentVariable, Predicate<String> exists,
+                                Function<String, UnixFileStatus> getStatusOrNull, Collection<Long> trustedOwners) {
         for (var name : REFUSED_DYLD_VARIABLES) {
             var value = getEnvironmentVariable.apply(name);
             if (value != null && !value.isEmpty())
                 throw new SecurityException(name + " is set, so dyld may inject code into this process or substitute a library the HkdfGuard native library uses; refusing to load it. Unset " + name + ".");
         }
 
-        var searchPath = getEnvironmentVariable.apply("DYLD_LIBRARY_PATH");
-        if (searchPath == null || searchPath.isEmpty())
-            return;
-
-        for (var directory : searchPath.split(":")) {
-            if (directory.isEmpty())
+        for (var variable : DYLD_SEARCH_PATH_VARIABLES) {
+            var searchPath = getEnvironmentVariable.apply(variable);
+            if (searchPath == null || searchPath.isEmpty())
                 continue;
 
-            var candidate = stripTrailingSlashes(directory) + "/" + FILE_NAME;
-            if (exists.test(candidate))
-                throw new SecurityException("'" + candidate + "' is on DYLD_LIBRARY_PATH and would be loaded in place of the verified HkdfGuard native library; refusing to load. Remove it from DYLD_LIBRARY_PATH.");
+            for (var directory : searchPath.split(":")) {
+                if (directory.isEmpty())
+                    continue;
+
+                verifySearchDirectory(variable, directory, getStatusOrNull, trustedOwners);
+
+                var candidate = stripTrailingSlashes(directory) + "/" + FILE_NAME;
+                if (exists.test(candidate))
+                    throw new SecurityException("'" + candidate + "' is on " + variable + " and would be loaded in place of the verified HkdfGuard native library; refusing to load. Remove it from " + variable + ".");
+            }
+        }
+    }
+
+    // One DYLD_LIBRARY_PATH or DYLD_FALLBACK_LIBRARY_PATH directory: see refuseShadowing.
+    private static void verifySearchDirectory(String variable, String directory, Function<String, UnixFileStatus> getStatusOrNull,
+                                              Collection<Long> trustedOwners) {
+        var remedy = " dyld looks there for the libraries the HkdfGuard native library uses, so it is not loaded. Remove the directory from " + variable
+                + ", or unset " + variable + ".";
+        if (!directory.startsWith("/"))
+            throw new SecurityException(variable + " names '" + directory + "', which is not an absolute path, so what it names depends on the working directory or the executable."
+                    + remedy);
+        for (var component : directory.split("/")) {
+            if (component.equals(".") || component.equals(".."))
+                throw new SecurityException(variable + " names '" + directory + "', which has a \".\" or \"..\" component; name the directory itself." + remedy);
+        }
+
+        // One slash between components: lstat of "link/" would describe what the link points to.
+        var normalized = stripTrailingSlashes(directory.replaceAll("/+", "/"));
+        for (var component = normalized.isEmpty() ? "/" : normalized; component != null; component = parentOf(component)) {
+            var status = getStatusOrNull.apply(component);
+            if (status == null)
+                continue; // Not there: whoever can write the nearest directory above it could create it.
+
+            if (status.type() != UnixFileType.DIRECTORY)
+                throw new SecurityException(variable + " names '" + directory + "', and '" + component + "' is not a directory (it is a " + describe(status.type())
+                        + "); name a directory by its real path, without symbolic links." + remedy);
+            try {
+                verifyComponent(component, status, trustedOwners);
+            } catch (SecurityException e) {
+                throw new SecurityException(variable + " names '" + directory + "', which is less protected than the library's own location: " + e.getMessage() + remedy, e);
+            }
         }
     }
 
@@ -386,7 +501,7 @@ final class MacOsNativeLibraryLoader {
 
         if (!loadedPath.equals(expectedPath))
             throw new SecurityException("dyld loaded '" + loadedPath + "' in place of the verified '" + expectedPath
-                    + "' (DYLD_LIBRARY_PATH, most likely); it has been unloaded and the HkdfGuard native library was not loaded.");
+                    + "' (DYLD_LIBRARY_PATH or DYLD_FALLBACK_LIBRARY_PATH, most likely); it has been unloaded and the HkdfGuard native library was not loaded.");
     }
 
     /**
