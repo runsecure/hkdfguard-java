@@ -44,6 +44,17 @@ class NativeProcessHardeningTest {
     }
 
     @Test
+    void leavesLaterThreadsOpen_OnlyOnWindowsWithoutTheStrictFlag() {
+        var strict = AbstractHkdfGuardKmsLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE;
+
+        assertTrue(NativeProcessHardening.leavesLaterThreadsOpen(io.github.runsecure.hkdfguard.platform.OsPlatform.WINDOWS, 0));
+        assertEquals(false, NativeProcessHardening.leavesLaterThreadsOpen(io.github.runsecure.hkdfguard.platform.OsPlatform.WINDOWS, strict));
+        for (var platform : io.github.runsecure.hkdfguard.platform.OsPlatform.values())
+            if (platform != io.github.runsecure.hkdfguard.platform.OsPlatform.WINDOWS)
+                assertEquals(false, NativeProcessHardening.leavesLaterThreadsOpen(platform, 0), platform.toString());
+    }
+
+    @Test
     void apply_ByDefault_PassesNoFlags() {
         var library = new FakeHkdfGuardKmsLibrary();
 

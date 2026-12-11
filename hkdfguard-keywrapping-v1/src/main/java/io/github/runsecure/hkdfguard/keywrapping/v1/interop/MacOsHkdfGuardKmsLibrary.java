@@ -28,6 +28,12 @@ public final class MacOsHkdfGuardKmsLibrary extends NativeKmsLibrary {
         };
     }
 
+    // hkdfguard.h: a payload is fingerprint, suite id, salt, nonce, ciphertext and tag, in that order.
+    @Override
+    public byte[] kekFingerprintOf(byte[] wrapped, int length) {
+        return leadingFingerprint(wrapped, length);
+    }
+
     @Override
     protected KmsFunctions bind() {
         var handle = MacOsNativeLibraryLoader.load();

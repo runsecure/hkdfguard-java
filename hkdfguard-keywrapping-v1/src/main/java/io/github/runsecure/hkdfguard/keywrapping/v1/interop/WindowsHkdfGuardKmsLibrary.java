@@ -26,6 +26,12 @@ public final class WindowsHkdfGuardKmsLibrary extends NativeKmsLibrary {
         };
     }
 
+    // hkdfguard.h and wire_format.h: the fingerprint is the last 32 of a payload's 132 bytes.
+    @Override
+    public byte[] kekFingerprintOf(byte[] wrapped, int length) {
+        return trailingFingerprint(wrapped, length);
+    }
+
     @Override
     protected KmsFunctions bind() {
         var handle = WindowsNativeLibraryLoader.load();

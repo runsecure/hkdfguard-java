@@ -22,6 +22,36 @@ import java.util.Objects;
 public abstract class AbstractHkdfGuardKmsLibrary {
     public static final int DEK_LENGTH = 32;
 
+    /** The length of a KEK's fingerprint, as every platform's wrapped payload carries it. */
+    public static final int KEK_FINGERPRINT_LENGTH = 32;
+
+    /**
+     * The fingerprint of the KEK a wrapped payload was made under, as the payload itself records
+     * it: every platform's payload carries one, which the native library checks against the
+     * service's KEK before it unwraps. Read here, without a native call, from where this platform's
+     * hkdfguard.h puts it. It identifies a KEK; it is not secret.
+     *
+     * @param wrapped a wrapped payload
+     * @param length  how many of wrapped's bytes the payload is
+     * @return a copy of the fingerprint; null if this binding doesn't know where its platform's
+     *         payload holds one, or the payload is too short to hold one
+     */
+    public byte[] kekFingerprintOf(byte[] wrapped, int length) {
+        return null;
+    }
+
+    /** {@link #kekFingerprintOf} for a payload that begins with the fingerprint (macOS). */
+    protected static byte[] leadingFingerprint(byte[] wrapped, int length) {
+        Objects.requireNonNull(wrapped, "wrapped");
+        return length <= KEK_FINGERPRINT_LENGTH || length > wrapped.length ? null : Arrays.copyOfRange(wrapped, 0, KEK_FINGERPRINT_LENGTH);
+    }
+
+    /** {@link #kekFingerprintOf} for a payload that ends with the fingerprint (Linux, Windows). */
+    protected static byte[] trailingFingerprint(byte[] wrapped, int length) {
+        Objects.requireNonNull(wrapped, "wrapped");
+        return length <= KEK_FINGERPRINT_LENGTH || length > wrapped.length ? null : Arrays.copyOfRange(wrapped, length - KEK_FINGERPRINT_LENGTH, length);
+    }
+
     // Status codes, exactly as every platform's hkdfguard.h defines them (HKDFGUARD_OK and
     // HKDFGUARD_ERR_*). Each platform band refines one of the common codes above it. Codes not
     // listed here (-7, -14..-15, -21..-31, -40..-63, ...) are reserved.

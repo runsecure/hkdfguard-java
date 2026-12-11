@@ -261,4 +261,158 @@ class NativeHkdfKeyWrapperV1ImplTest {
     void thePublicConstructor_BindsThisPlatformsLibrary_WithoutLoadingIt() {
         assertNotNull(new NativeHkdfKeyWrapperV1Impl("test.service"));
     }
+
+    // A payload as the fake emits it: some ciphertext, then the 32-byte fingerprint of its KEK.
+    private static byte[] payloadUnder(byte[] fingerprint) {
+        var payload = new byte[8 + fingerprint.length];
+        Arrays.fill(payload, 0, 8, (byte) 0x5A);
+        System.arraycopy(fingerprint, 0, payload, 8, fingerprint.length);
+        return payload;
+    }
+
+    private static byte[] fingerprint(int fill) {
+        var fingerprint = new byte[AbstractHkdfGuardKmsLibrary.KEK_FINGERPRINT_LENGTH];
+        Arrays.fill(fingerprint, (byte) fill);
+        return fingerprint;
+    }
+
+    private static boolean isAllZero(byte[] bytes) {
+        for (var b : bytes)
+            if (b != 0)
+                return false;
+        return true;
+    }
+
+    @Test
+    void pinned_WrapAndGenerateAndUnwrap_UnderThePinnedKek_Succeed() throws Exception {
+        var library = new FakeHkdfGuardKmsLibrary();
+        var pin = fingerprint(0x11);
+        library.wrapPayloadToEmit = payloadUnder(pin);
+        library.generateAndWrapPayloadToEmit = payloadUnder(pin);
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, pin);
+
+        assertEquals(40, wrapper.wrapAsync(new byte[] {1, 2, 3}, new byte[64]).get());
+        assertEquals(40, wrapper.generateAndWrapAsync(new byte[64]).get());
+        assertEquals(40, wrapper.unwrapAsync(payloadUnder(pin), new byte[64]).get());
+    }
+
+    @Test
+    void pinned_WrapAsync_WhenTheServiceResolvesToAnotherKek_FailsAndZeroesThePayload() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        library.wrapPayloadToEmit = payloadUnder(fingerprint(0x22));
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, fingerprint(0x11));
+        var result = new byte[64];
+
+        var failure = assertInstanceOf(CryptographicException.class, failureOf(wrapper.wrapAsync(new byte[] {1, 2, 3}, result)));
+
+        assertTrue(failure.getMessage().contains("resolves to a KEK other than the one this wrapper is pinned to"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("22".repeat(32)), failure.getMessage());
+        assertTrue(failure.getMessage().contains("11".repeat(32)), failure.getMessage());
+        assertTrue(isAllZero(result), "a payload sealed to another KEK is not handed back");
+    }
+
+    @Test
+    void pinned_GenerateAndWrapAsync_WhenTheServiceResolvesToAnotherKek_FailsAndZeroesThePayload() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        library.generateAndWrapPayloadToEmit = payloadUnder(fingerprint(0x22));
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, fingerprint(0x11));
+        var result = new byte[64];
+
+        assertInstanceOf(CryptographicException.class, failureOf(wrapper.generateAndWrapAsync(result)));
+
+        assertTrue(isAllZero(result));
+    }
+
+    @Test
+    void pinned_UnwrapAsync_OfAPayloadUnderAnotherKek_FailsWithoutCallingTheLibrary() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, fingerprint(0x11));
+        var result = new byte[64];
+        Arrays.fill(result, (byte) 7);
+
+        assertInstanceOf(CryptographicException.class, failureOf(wrapper.unwrapAsync(payloadUnder(fingerprint(0x22)), result)));
+
+        assertEquals(0, library.unwrapCallCount);
+        assertTrue(isAllZero(result));
+    }
+
+    @Test
+    void pinned_WhenThePayloadCannotNameItsKek_FailsClosed() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        var pin = fingerprint(0x11);
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, pin);
+
+        // Too short to hold a fingerprint.
+        library.wrapPayloadToEmit = new byte[] {1, 2, 3, 4};
+        var result = new byte[64];
+        var tooShort = assertInstanceOf(CryptographicException.class, failureOf(wrapper.wrapAsync(new byte[] {9}, result)));
+        assertTrue(tooShort.getMessage().contains("doesn't say which KEK"), tooShort.getMessage());
+        assertTrue(isAllZero(result));
+
+        // A binding that doesn't know its platform's layout.
+        library.fingerprintAt = FakeHkdfGuardKmsLibrary.FingerprintAt.NOWHERE;
+        assertInstanceOf(CryptographicException.class, failureOf(wrapper.unwrapAsync(payloadUnder(pin), new byte[64])));
+        assertEquals(0, library.unwrapCallCount);
+
+        // A length the library reports beyond the buffer is never read past.
+        library.fingerprintAt = FakeHkdfGuardKmsLibrary.FingerprintAt.END;
+        library.wrapPayloadToEmit = payloadUnder(pin);
+        library.bytesWrittenOverride = 65;
+        assertInstanceOf(CryptographicException.class, failureOf(wrapper.wrapAsync(new byte[] {9}, new byte[64])));
+    }
+
+    @Test
+    void pinned_AFailedNativeCall_KeepsItsOwnError() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        library.wrapDekStatus = -7;
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, fingerprint(0x11));
+
+        var failure = failureOf(wrapper.wrapAsync(new byte[] {1}, new byte[64]));
+
+        assertEquals("Native KMS wrap failed for service 'service.pin' with status -7.", failure.getMessage());
+    }
+
+    @Test
+    void pinned_KeepsItsOwnCopyOfTheFingerprint() throws Exception {
+        var library = new FakeHkdfGuardKmsLibrary();
+        var pin = fingerprint(0x11);
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.pin", library, pin);
+        Arrays.fill(pin, (byte) 0x22);
+
+        assertEquals(40, wrapper.unwrapAsync(payloadUnder(fingerprint(0x11)), new byte[64]).get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 31, 33, 64})
+    void pinned_RefusesAFingerprintOfTheWrongLength(int length) {
+        var library = new FakeHkdfGuardKmsLibrary();
+
+        assertThrows(IllegalArgumentException.class, () -> new NativeHkdfKeyWrapperV1Impl("service.pin", library, new byte[length]));
+    }
+
+    @Test
+    void unpinned_AcceptsWhicheverKekTheServiceResolvesTo() throws Exception {
+        var library = new FakeHkdfGuardKmsLibrary();
+        library.wrapPayloadToEmit = payloadUnder(fingerprint(0x22));
+        var wrapper = new NativeHkdfKeyWrapperV1Impl("service.any", library);
+
+        assertEquals(40, wrapper.wrapAsync(new byte[] {1}, new byte[64]).get());
+    }
+
+    @Test
+    void theFingerprint_IsReadFromWhereThePlatformsPayloadHoldsIt() {
+        var library = new FakeHkdfGuardKmsLibrary();
+        var payload = new byte[48];
+        for (var i = 0; i < payload.length; i++)
+            payload[i] = (byte) i;
+
+        assertArrayEquals(Arrays.copyOfRange(payload, 16, 48), library.kekFingerprintOf(payload, 48));
+        // Only the payload's own bytes count, not the rest of the buffer.
+        assertArrayEquals(Arrays.copyOfRange(payload, 8, 40), library.kekFingerprintOf(payload, 40));
+        library.fingerprintAt = FakeHkdfGuardKmsLibrary.FingerprintAt.START;
+        assertArrayEquals(Arrays.copyOfRange(payload, 0, 32), library.kekFingerprintOf(payload, 48));
+        // A fingerprint and nothing else is no payload.
+        assertEquals(null, library.kekFingerprintOf(payload, 32));
+        assertEquals(null, library.kekFingerprintOf(payload, 49));
+    }
 }

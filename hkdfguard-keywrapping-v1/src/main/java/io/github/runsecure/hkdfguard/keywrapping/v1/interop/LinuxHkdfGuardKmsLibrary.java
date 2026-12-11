@@ -25,6 +25,12 @@ public final class LinuxHkdfGuardKmsLibrary extends NativeKmsLibrary {
         };
     }
 
+    // hkdfguard.h and payload.rs: the fingerprint is a payload's last 32 bytes, after the ciphertext.
+    @Override
+    public byte[] kekFingerprintOf(byte[] wrapped, int length) {
+        return trailingFingerprint(wrapped, length);
+    }
+
     @Override
     protected KmsFunctions bind() {
         var library = LinuxNativeLibraryLoader.load();

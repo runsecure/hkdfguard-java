@@ -54,6 +54,21 @@ public final class NativeProcessHardening {
         // The options are checked before the native library is loaded.
         var flags = flagsOf(options);
         apply(NativeHost.library(), flags);
+        if (leavesLaterThreadsOpen(OsPlatform.current(), flags))
+            System.getLogger(NativeProcessHardening.class.getName()).log(System.Logger.Level.WARNING,
+                    "Process hardening was applied without REQUIRE_PROTECTED_SIGNATURE. On Windows that covers only the threads that "
+                            + "exist now; the JVM starts more whenever it needs them, and other processes of this user can still read and "
+                            + "change those. Pass ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE unless this process shares named "
+                            + "objects with others.");
+    }
+
+    /**
+     * Whether a successful call with {@code flags} on {@code platform} leaves threads started
+     * later open to other processes of the same user: Windows without the strict flag. A JVM can't
+     * avoid starting threads later, so there it is worth a warning.
+     */
+    static boolean leavesLaterThreadsOpen(OsPlatform platform, int flags) {
+        return platform == OsPlatform.WINDOWS && (flags & AbstractHkdfGuardKmsLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE) == 0;
     }
 
     /** The HKDFGUARD_HARDEN_* bits {@code options} set. */

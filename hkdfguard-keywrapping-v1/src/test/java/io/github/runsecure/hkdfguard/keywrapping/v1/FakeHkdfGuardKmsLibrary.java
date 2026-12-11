@@ -43,6 +43,20 @@ final class FakeHkdfGuardKmsLibrary extends AbstractHkdfGuardKmsLibrary {
     /** When set, every call throws this, as a binding whose library failed to load does. */
     RuntimeException throwOnCall;
 
+    /** Where this fake's payloads hold the KEK fingerprint: at the end, the start, or nowhere. */
+    enum FingerprintAt { END, START, NOWHERE }
+
+    FingerprintAt fingerprintAt = FingerprintAt.END;
+
+    @Override
+    public byte[] kekFingerprintOf(byte[] wrapped, int length) {
+        return switch (fingerprintAt) {
+            case END -> trailingFingerprint(wrapped, length);
+            case START -> leadingFingerprint(wrapped, length);
+            case NOWHERE -> null;
+        };
+    }
+
     int totalCalls() {
         return wrapCallCount + unwrapCallCount + generateAndWrapCallCount + openFileCallCount;
     }

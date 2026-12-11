@@ -211,6 +211,10 @@ public final class AzureKeyVaultKeyWrapperImpl implements KeyWrapper {
         var buffer = plaintext.clone();
         var calls = new Calls();
         var wrapClient = new Lease(wrappingKey);
+        // A Key Vault request, not a local operation, only because the SDK implements RSA1_5 and
+        // RSA-OAEP itself but not RSA-OAEP-256 (as of azure-security-keyvault-keys 4.12.1). Were it
+        // to wrap locally with the public key it caches, a rotated or disabled wrapping key version
+        // could go on wrapping. Check when the SDK moves; the README says the same.
         var wrap = calls.send(() -> wrapClient.client().wrapKey(KeyWrapAlgorithm.RSA_OAEP_256, buffer), "wrap", wrappingKey)
                 .whenComplete((wrapped, error) -> ArrayUtility.zeroMemory(buffer));
 

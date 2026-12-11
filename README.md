@@ -607,6 +607,9 @@ virtual-thread carriers, a framework's executors. Calling it first thing in `mai
 threads that exist then, not the ones added later, so **use `REQUIRE_PROTECTED_SIGNATURE` for a
 Windows service**: it closes later threads too.
 
+The plain call on Windows therefore logs a warning (through `System.Logger`, so wherever the
+application's logging sends it) saying that later threads stay open.
+
 The Spring Boot starter deliberately has no property for this: auto-configuration runs after
 Spring has started its own threads and loaded the application's classes, too late to be the
 "first thing at startup" it should be, so call it in `main` before `SpringApplication.run`.
@@ -708,6 +711,13 @@ var wrapper = new AzureKeyVaultKeyWrapperImpl(
 - The optional context is bound into the signature and must be given again, exactly, to reveal the
   DEK. It isn't secret. A wrapper made without one logs a warning (event 15): any application
   sharing the keys can then use its key files.
+- Wrapping is always a Key Vault request, and that rests on the Azure SDK. The SDK encrypts in the
+  process, with a public key it fetched once, for the algorithms it implements itself (RSA1_5 and
+  RSA-OAEP). It does not implement RSA-OAEP-256, so every wrap goes to Key Vault, which wraps under
+  the key's current version and refuses a disabled one. If a later SDK release adds RSA-OAEP-256
+  locally, a wrapper already running could keep wrapping under the version it first fetched, even
+  after that version is rotated or disabled. `azure-security-keyvault-keys` 4.12.1, which this
+  build pins, has no such implementation; check again when the Azure SDK BOM moves.
 - Key Vault has no "generate data key": `generateAndWrapAsync` generates the DEK in the process,
   wraps it and zeroes it. Plaintext the wrapper owns is zeroed - its copy of the key sent to be
   wrapped, and its copy of the revealed key. The SDK's request and response bodies, and the array
@@ -1439,6 +1449,67 @@ Each says what can happen, when, and what to do about it.
 - **A `clientCertificateKeyPem` is held for the options' life.** `VaultTlsOptions` keeps that key
   for as long as it lives, since each client built from it reads it again. Use
   `clientCertificateKeyFile`, which is read only while a client is built.
+
+**Native KEKs**
+
+- **A service name alone doesn't say which KEK you get.** The native library wraps under whichever
+  KEK the service name resolves to when it is called. Where another process can replace that KEK -
+  on macOS in the legacy keychain mode any process of the same user can delete the keychain item
+  and create its own under the same name, and on any platform so can whoever is able to provision
+  a service - new DEKs would be sealed to the replacement, whose owner can unwrap them. Existing
+  wrapped keys fail to unwrap (status -16), so it is noticed on the next read of an old key, not
+  on the next write of a new one. To refuse instead, pin the KEK:
+  `new NativeHkdfKeyWrapperV1Impl(serviceName, HexFormat.of().parseHex(fingerprint))`, with the
+  64 hex characters `hkdfguard provision` printed (or
+  `NativeHkdfKeyWrapperV1Impl.kekFingerprintOf(wrappedKey)` from a key file you trust). A pinned
+  wrapper fails a wrap whose result names another KEK, with the result erased, and refuses to
+  unwrap a payload made under another KEK without calling the native library. The check reads the
+  fingerprint the payload records; it costs no native call. The Spring Boot starter has no
+  property for it: declare the pinned wrapper as your own `KeyWrapper` bean.
+- **macOS: a machine KEK can be copied by anyone allowed to use it, and retiring it doesn't recall
+  a copy.** A machine-scope KEK is readable by the members of the group it was provisioned for,
+  which is what lets them use it. `hkdfguard retire` deletes the key; it can't reach a copy a
+  member took before. After removing someone from that group, provision a new service name and
+  re-wrap under it rather than relying on `retire`.
+- **The native tool's setup commands are slow on purpose.** `provision`, `retire` and reading a
+  KEK's fingerprint each take at least a second and hold a process-wide lock (see the native
+  libraries' READMEs for why). Wrapping and unwrapping aren't affected, and this library
+  never makes the setup calls.
+
+**Cryptography**
+
+- **A cloned or restored machine can repeat nonces: restart the application after either.**
+  Every encryption uses a random 96-bit nonce, and AES-GCM breaks if one key ever encrypts twice
+  with the same nonce. Cloning a running virtual machine, restoring a memory snapshot, or
+  checkpointing and restoring a container copies the random generator's state along with the keys
+  in memory, ephemeral keys included, so two copies can go on to produce the same nonces under the
+  same key. On Windows the JDK's default generator keeps its state in the process, so the copies
+  repeat until one is restarted. On Linux and macOS each nonce is drawn through the kernel's
+  generator, which a copy also shares until the kernel reseeds it; Linux 5.18 and later reseed at
+  once when the hypervisor reports the clone, and nothing else does so promptly. Start clones from
+  a stopped image, not a running one. After a restore or a clone of a running machine, restart the
+  process before it encrypts: that gives it new ephemeral keys and a freshly seeded generator.
+  Decryption is not affected.
+- **A value is bound to its name, not to where it is stored.** The file-per-secret folder, the
+  JSON secrets file, the pipeline's output and Spring configuration all bind a value to its name
+  with `ProtectedConfigurationPurpose.forKey(name)`, and to nothing else. A value encrypted for
+  `Db-Password` in one of them therefore decrypts as `Db-Password` in any other that uses the same
+  key ring. Someone who can write to one trusted store could copy in a value taken from another
+  under the same name. Give two different secrets two different names across every store that
+  shares a key ring, and keep write access to each store to the pipeline that deploys it. Binding
+  the store as well would change the encrypted format in every port, so it is not done yet.
+- **AES-GCM is BouncyCastle's software implementation, which is not constant-time.**
+  `AesGcmCryptoSession` uses BouncyCastle's `AESEngine` and its default GCM multiplier. Both look
+  values up in tables at positions that depend on the key, so how long an operation takes, and
+  which cache lines it touches, depend on the key too. The JDK's own `javax.crypto` AES-GCM uses
+  the processor's AES and carry-less multiply instructions where it has them, and does not. Using
+  this difference takes an attacker who runs code on the same machine, shares a processor cache
+  with the application and can observe a very large number of operations; over a network it is
+  not practical. Don't run the application on hardware shared with tenants you don't trust.
+  BouncyCastle's lightweight API is what lets the library hand over a key as an array it then
+  zeroes, re-key a cipher with zeros when a session closes, and reuse one keyed cipher for many
+  operations (see "Memory hygiene" under
+  [Differences from .NET, by design](#differences-from-net-by-design)).
 
 **Secret stores and key wrapping**
 
