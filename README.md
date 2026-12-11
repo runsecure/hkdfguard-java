@@ -1535,6 +1535,9 @@ certificate subjects are in this library and not yet in .NET's.
 ./mvnw verify        # mvnw.cmd on Windows
 ```
 
+Releases are published to Maven Central by `.github/workflows/release.yml` when a version tag is
+pushed: see [Publish a release to Maven Central](docs/how-to/publish-a-release.md).
+
 ## Native integration tests
 
 The native tests make real calls into this platform's KMS library: `NativeKeyWrappingIntegrationTest`
