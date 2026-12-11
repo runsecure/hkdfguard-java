@@ -1,0 +1,32 @@
+# Libraries on a build plugin's own class path that have a known advisory and are allowed to stay,
+# for scripts/scan-build-plugins.py (the "build-plugins" job of the dependency scan).
+#
+# None of these is part of the library or of what an application runs: they are what Maven plugins
+# load while building. Each line is
+#
+#     plugin-artifactId  group:artifact  version      # why it is allowed
+#
+# and any of the three may be "*". A line that no longer matches an advisory fails the scan, so
+# this file never outlives its reasons: when a plugin release brings a fixed version, delete the
+# line. Before adding one, prefer a newer plugin, or a fixed version set on the plugin's class path
+# (see maven-gpg-plugin and the plexus-utils overrides in the POM).
+
+# Never runs: no build, test or release here has a site phase. Pinned only because the enforcer's
+# requirePluginVersions asks for a version of every lifecycle plugin.
+maven-site-plugin     *  *
+
+# Runs only by hand, to update the Maven wrapper.
+maven-wrapper-plugin  *  *
+
+# Latest release (0.12.0). The POM sets skipUpload, so it only gathers the signed files into a
+# bundle: its HTTP client and JSON parser never talk to anything. The release workflow uploads the
+# bundle itself.
+central-publishing-maven-plugin  *  *
+
+# Latest releases of both plugins. The advisories are about reading untrusted input - compressed
+# data (aircompressor) and bean property names (commons-beanutils) - and these plugins only write
+# this build's own sources and javadoc into jars. Fixed versions are major releases their archiver
+# was not built against.
+maven-source-plugin   io.airlift:aircompressor            0.27
+maven-javadoc-plugin  io.airlift:aircompressor            0.27
+maven-javadoc-plugin  commons-beanutils:commons-beanutils 1.9.4

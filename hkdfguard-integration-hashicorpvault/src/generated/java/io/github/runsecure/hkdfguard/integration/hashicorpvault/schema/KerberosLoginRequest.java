@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#kerberosLoginAsync}. */
 public final class KerberosLoginRequest implements VaultModel {
-    private String authorization;
+    private char[] authorization;
 
     /** An empty model: set what it should hold. */
     public KerberosLoginRequest() {
@@ -18,20 +18,35 @@ public final class KerberosLoginRequest implements VaultModel {
     /**
      * SPNEGO Authorization header. Required.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getAuthorization() {
+    public char[] getAuthorization() {
         return authorization;
     }
 
     /**
      * SPNEGO Authorization header. Required.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public KerberosLoginRequest setAuthorization(char[] value) {
+        this.authorization = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setAuthorization(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public KerberosLoginRequest setAuthorization(String value) {
-        this.authorization = value;
+        this.authorization = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -54,7 +69,7 @@ public final class KerberosLoginRequest implements VaultModel {
     public static KerberosLoginRequest fromJson(JsonValue json) {
         json.requireObject("KerberosLoginRequest");
         var model = new KerberosLoginRequest();
-        model.authorization = json.member("authorization").readString();
+        model.authorization = json.member("authorization").readChars();
         return model;
     }
 }

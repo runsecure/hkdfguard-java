@@ -65,6 +65,15 @@ public final class JsonValue {
      */
     public static final int MAX_VALUES = 1_000_000;
 
+    /**
+     * The longest number read, in characters, whether written as a JSON number or (read leniently)
+     * in a string. Turning text into a number takes time that grows with the square of its length,
+     * so a response holding one number millions of digits long could keep a thread busy long after
+     * the request's deadline, which only covers reading the response. No number Vault sends comes
+     * near this.
+     */
+    public static final int MAX_NUMBER_LENGTH = 1000;
+
     /** A string. */
     public static JsonValue of(String value) {
         return new JsonValue(Kind.STRING, Objects.requireNonNull(value, "value"), false, null, null);
@@ -144,6 +153,8 @@ public final class JsonValue {
             case FALSE -> FALSE;
             case STRING -> new JsonValue(Kind.STRING, reader.getString(), false, null, null);
             case NUMBER -> {
+                if (reader.valueLength() > MAX_NUMBER_LENGTH)
+                    throw new VaultJsonException("The JSON holds a number over " + MAX_NUMBER_LENGTH + " characters long, which is more than is read.");
                 var raw = new byte[reader.valueLength()];
                 reader.copyRaw(raw);
                 yield new JsonValue(Kind.NUMBER, new String(raw, StandardCharsets.US_ASCII), false, null, null);
@@ -251,6 +262,15 @@ public final class JsonValue {
         };
     }
 
+    /**
+     * {@link #readString} as characters, for a model's member that holds a credential: the array is
+     * the model's own to zero. (The JSON text it was read from was a String already.)
+     */
+    public char[] readChars() {
+        var string = readString();
+        return string == null ? null : string.toCharArray();
+    }
+
     /** A number, or a string holding one, that fits an int; null for null. */
     public Integer readInteger() {
         var value = readLong();
@@ -276,6 +296,7 @@ public final class JsonValue {
             case NULL -> null;
             case NUMBER -> Double.parseDouble(text);
             case STRING -> {
+                checkNumberLength(text);
                 try {
                     yield Double.parseDouble(text.strip());
                 } catch (NumberFormatException e) {
@@ -463,9 +484,16 @@ public final class JsonValue {
         };
     }
 
+    // A string read as a number is held to the limit a JSON number is.
+    private static void checkNumberLength(String number) {
+        if (number.length() > MAX_NUMBER_LENGTH)
+            throw new VaultJsonException("Expected a number; the value is over " + MAX_NUMBER_LENGTH + " characters long, which is more than is read.");
+    }
+
     // An integer, written as a JSON number or (leniently) in a string: "12", "-3", "4.0" and "1e3"
     // are integers; "4.5" isn't.
     private static long parseLong(String number) {
+        checkNumberLength(number);
         try {
             return Long.parseLong(number);
         } catch (NumberFormatException e) {

@@ -18,7 +18,7 @@ public final class TransitEncryptRequest implements VaultModel {
     private Integer keyVersion;
     private String nonce;
     private Integer partialFailureResponseCode;
-    private String plaintext;
+    private char[] plaintext;
     private String type;
 
     /** An empty model: set what it should hold. */
@@ -168,20 +168,35 @@ public final class TransitEncryptRequest implements VaultModel {
     /**
      * Base64 encoded plaintext value to be encrypted
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getPlaintext() {
+    public char[] getPlaintext() {
         return plaintext;
     }
 
     /**
      * Base64 encoded plaintext value to be encrypted
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public TransitEncryptRequest setPlaintext(char[] value) {
+        this.plaintext = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setPlaintext(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public TransitEncryptRequest setPlaintext(String value) {
-        this.plaintext = value;
+        this.plaintext = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -251,7 +266,7 @@ public final class TransitEncryptRequest implements VaultModel {
         model.keyVersion = json.member("key_version").readInteger();
         model.nonce = json.member("nonce").readString();
         model.partialFailureResponseCode = json.member("partial_failure_response_code").readInteger();
-        model.plaintext = json.member("plaintext").readString();
+        model.plaintext = json.member("plaintext").readChars();
         model.type = json.member("type").readString();
         return model;
     }

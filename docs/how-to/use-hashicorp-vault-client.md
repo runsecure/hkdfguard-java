@@ -214,6 +214,28 @@ try {
 | Every request | | Sends `X-Vault-Request: true`, as the `vault` CLI does |
 | Typed endpoints | All 907 | The 103 `generator.json` names: logins and tokens, KV, cubbyhole, transit, and a few of `sys/` |
 
+Four things the generated methods do for you, each of which the .NET client does not (yet):
+
+- **Credentials in a request are `char[]`.** A request model holds what a login proves itself with
+  (`password`, `secret_id`, `jwt`, `token` and the like), a token named in a body, an OIDC
+  callback's `code`, a new token's chosen `id` and transit's `plaintext` as `char[]`. The model
+  keeps your array, not a copy, and writes it straight into the request body, which is zeroed once
+  sent - so the secret never becomes a `String` here. Zero your array after the call. Each such
+  member also has a `String` setter, for a secret that is a `String` already.
+- **A secrets engine's mount path can't be `sys`, `auth` or `identity`**, or under one of them.
+  Those are Vault's own APIs, and a KV read with the mount path `sys` would read Vault's
+  configuration. The call throws `IllegalArgumentException`. An auth method's mount path goes
+  under `/v1/auth/` and is not restricted.
+- **An empty path parameter is refused** with `IllegalArgumentException`: an empty key name would
+  turn reading a key into listing every key. The one exception is the folder a list method lists,
+  where `""` is the engine's root.
+- **An exception's `requestUri()` shows no query values** other than `list` and `version`; every
+  other value reads `REDACTED`. An OIDC callback's `code` and `state` travel in the query, and an
+  exception is logged far more widely than a request is.
+
+A response's JSON number, or a string read as one, may be at most 1,000 characters long
+(`JsonValue.MAX_NUMBER_LENGTH`); a longer one fails with `VaultJsonException`.
+
 Unlike the .NET client, a token's header value is one `String` per request that can't be zeroed:
 `java.net.http` takes a header's value only as a `String`. It is made for that request alone and
 referenced by nothing once the request has been sent.

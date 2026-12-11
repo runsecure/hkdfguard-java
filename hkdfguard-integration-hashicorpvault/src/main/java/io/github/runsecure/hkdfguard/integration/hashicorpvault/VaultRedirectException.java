@@ -31,7 +31,7 @@ public final class VaultRedirectException extends VaultRequestException {
         return reason;
     }
 
-    /** Where the redirect pointed, if that could be read; null otherwise. */
+    /** Where the redirect pointed, if that could be read; null otherwise. Its query values are hidden as {@link #requestUri}'s are. */
     public URI redirectLocation() {
         return redirectLocation;
     }
@@ -41,7 +41,7 @@ public final class VaultRedirectException extends VaultRequestException {
         return requestMethod;
     }
 
-    /** The URI of the redirected request. */
+    /** The URI of the redirected request. Of its query, only the values of {@code list} and {@code version} are kept; every other reads REDACTED, since a query can hold a credential. */
     public URI requestUri() {
         return requestUri;
     }

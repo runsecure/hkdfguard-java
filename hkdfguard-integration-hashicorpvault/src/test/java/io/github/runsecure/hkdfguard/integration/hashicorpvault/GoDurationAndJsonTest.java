@@ -98,6 +98,28 @@ class GoDurationAndJsonTest {
         assertThrows(VaultJsonException.class, () -> json.member("int").readInteger());
         assertThrows(VaultJsonException.class, () -> JsonValue.of("x").readDouble());
         assertThrows(VaultJsonException.class, () -> JsonValue.parse("true").readLong());
+    }
+
+    @Test
+    void aNumberLongerThanTheLimit_IsRefused_BeforeAnyTimeIsSpentParsingIt() {
+        var atLimit = "9".repeat(JsonValue.MAX_NUMBER_LENGTH);
+        var over = atLimit + "9";
+        // Long enough that turning it into a number would take minutes; refused at once.
+        var huge = "1".repeat(4_000_000);
+
+        assertEquals(new java.math.BigDecimal(atLimit), JsonValue.parse("{\"n\":" + atLimit + "}").member("n").asBigDecimal());
+        for (var number : java.util.List.of(over, huge, "-" + atLimit, "1." + atLimit, "1e" + atLimit)) {
+            var e = assertThrows(VaultJsonException.class, () -> JsonValue.parse("{\"data\":{\"n\":[" + number + "]}}"));
+            assertTrue(e.getMessage().contains("number over " + JsonValue.MAX_NUMBER_LENGTH), e.getMessage());
+        }
+
+        // A string is read leniently as a number, so it is held to the same limit when it is.
+        var text = JsonValue.parse("\"" + huge + "\"");
+        assertEquals(huge, text.readString());
+        assertThrows(VaultJsonException.class, text::readLong);
+        assertThrows(VaultJsonException.class, text::readInteger);
+        assertThrows(VaultJsonException.class, text::readDouble);
+        assertEquals(7L, JsonValue.parse("\" 7 \"").readLong());
         assertThrows(VaultJsonException.class, () -> JsonValue.parse("[]").readDouble());
     }
 

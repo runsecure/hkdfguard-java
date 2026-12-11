@@ -15,6 +15,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.AppRoleLo
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.KvV2ReadResponse;
 import java.io.ByteArrayInputStream;
 import java.nio.CharBuffer;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -539,6 +540,21 @@ class VaultClientTest {
             assertTrue(VaultClient.isErrorStatus(new CompletionException(e), status));
             assertFalse(VaultClient.isErrorStatus(e, status + 1));
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource(nullValues = "NULL", value = {
+        "https://v:8200/v1/a, https://v:8200/v1/a",
+        "https://v:8200/v1/a?list=true&version=3, https://v:8200/v1/a?list=true&version=3",
+        "https://v:8200/v1/a?code=abc&state=x%26y&list=true, https://v:8200/v1/a?code=REDACTED&state=REDACTED&list=true",
+        "https://v:8200/v1/a?token, https://v:8200/v1/a?token",
+        "https://v:8200/v1/a?token=, https://v:8200/v1/a?token=REDACTED",
+        "https://v:8200/v1/a?a=1&&b=2#frag, https://v:8200/v1/a?a=REDACTED&&b=REDACTED#frag",
+        "/v1/a?code=abc, /v1/a?code=REDACTED",
+    })
+    void forException_KeepsAQuerysNames_AndOnlyTheValuesThatSayNothing(String uri, String shown) {
+        assertEquals(shown, VaultClient.forException(URI.create(uri)).toString());
+        assertNull(VaultClient.forException(null));
     }
 
     @Test

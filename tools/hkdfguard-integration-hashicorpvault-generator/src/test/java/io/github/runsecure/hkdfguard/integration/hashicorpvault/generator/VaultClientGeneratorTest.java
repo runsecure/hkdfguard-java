@@ -504,6 +504,77 @@ class VaultClientGeneratorTest {
     private record Result(int code, String message) {
     }
 
+    @Test
+    void aSecretsEnginesMount_IsKeptOffVaultsOwnApis_AndOnlyAListedFolderMayBeEmpty() {
+        var secrets = VaultClientGenerator.generate(spec("""
+                "/{b_mount_path}/{path}": {
+                  "parameters": [{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "b_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "b"}}],
+                  "get": {"operationId": "b-read", "tags": ["secrets"], "responses": {"200": {"description": "OK"}}}
+                },
+                "/{b_mount_path}/{path}/": {
+                  "parameters": [{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "b_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "b"}}],
+                  "get": {"operationId": "b-list", "tags": ["secrets"],
+                          "parameters": [{"name": "list", "in": "query", "required": true, "schema": {"type": "string", "enum": ["true"]}}],
+                          "responses": {"200": {"description": "OK"}}}
+                },
+                "/auth/{c_mount_path}/role/{name}/": {
+                  "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "c_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "c"}}],
+                  "get": {"operationId": "c-read", "tags": ["secrets"], "responses": {"200": {"description": "OK"}}}
+                }
+                """, ""), null).get(P + "SecretsApi.java");
+
+        // Straight under /v1, where sys, auth and identity are: the mount path is checked.
+        assertContains("\"/v1/\" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" "
+                + "+ VaultClient.escapePathSegment(path);", secrets);
+        // What a list lists may be "", the root.
+        assertContains("VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" + VaultClient.escapePathSegmentOrEmpty(path) + \"/\";", secrets);
+        // Under /v1/auth/ it can reach nothing else; and a trailing '/' alone doesn't make a list.
+        assertContains("\"/v1/auth/\" + VaultClient.escapePathSegment(VaultClient.mountPathOr(options, \"c\")) + \"/role/\" "
+                + "+ VaultClient.escapePathSegment(name) + \"/\";", secrets);
+    }
+
+    @Test
+    void aRequestsSecretMembers_AreHeldAsCharacters_AndNothingElseIs() {
+        var files = VaultClientGenerator.generate(spec("", """
+                "ThingLoginRequest": {"type": "object", "required": ["password"], "properties": {
+                  "username": {"type": "string"}, "password": {"type": "string"}, "token": {"type": "string", "deprecated": true}}},
+                "ThingLoginResponse": {"type": "object", "properties": {"password": {"type": "string"}, "token": {"type": "string"}}},
+                "TransitEncryptRequest": {"type": "object", "properties": {"plaintext": {"type": "string"}, "context": {"type": "string"}}}
+                """), null);
+
+        var login = files.get(P + "schema/ThingLoginRequest.java");
+        assertContains("    private String username;\n    private char[] password;\n    private char[] token;\n", login);
+        assertContains("     * @return the value - the array this model holds, not a copy; null for none\n     */\n    public char[] getPassword() {", login);
+        assertContains("into the request when the method that sends this model is called; zero it after that.\n     *\n"
+                + "     * @param value the value; null for none (it's required, though)\n     * @return this model\n     */\n"
+                + "    public ThingLoginRequest setPassword(char[] value) {\n        this.password = value;", login);
+        assertContains("    public ThingLoginRequest setPassword(String value) {\n        this.password = value == null ? null : value.toCharArray();", login);
+        assertContains("     * @deprecated Deprecated by Vault.\n     */\n    @Deprecated\n    public ThingLoginRequest setToken(String value) {", login);
+        assertContains("writer.name(\"password\").value(this.password);", login);
+        assertContains("model.password = json.member(\"password\").readChars();", login);
+        assertContains("public ThingLoginRequest setUsername(String value) {\n        this.username = value;", login);
+        assertFalse(login.contains("setUsername(char[]"));
+
+        // A response is read from text that was a String already.
+        assertFalse(files.get(P + "schema/ThingLoginResponse.java").contains("char[]"));
+
+        var encrypt = files.get(P + "schema/TransitEncryptRequest.java");
+        assertContains("private char[] plaintext;", encrypt);
+        assertContains("private String context;", encrypt);
+    }
+
+    @Test
+    void aSecretMemberThatIsntAPlainString_StopsTheGenerator() {
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(spec("", """
+                "ThingLoginRequest": {"type": "object", "properties": {"password": {"type": "integer"}}}
+                """), null));
+
+        assertEquals("ThingLoginRequest.password is listed as a secret but is a Integer; only a plain string can be held as char[].", e.getMessage());
+    }
+
     private static Result run(Path currentDirectory, String... args) {
         var buffer = new ByteArrayOutputStream();
         try (var output = new PrintStream(buffer, true, StandardCharsets.UTF_8)) {

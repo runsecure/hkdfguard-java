@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#ldapLoginAsync}. */
 public final class LdapLoginRequest implements VaultModel {
-    private String password;
+    private char[] password;
 
     /** An empty model: set what it should hold. */
     public LdapLoginRequest() {
@@ -18,20 +18,35 @@ public final class LdapLoginRequest implements VaultModel {
     /**
      * Password for this user.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getPassword() {
+    public char[] getPassword() {
         return password;
     }
 
     /**
      * Password for this user.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public LdapLoginRequest setPassword(char[] value) {
+        this.password = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setPassword(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public LdapLoginRequest setPassword(String value) {
-        this.password = value;
+        this.password = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -54,7 +69,7 @@ public final class LdapLoginRequest implements VaultModel {
     public static LdapLoginRequest fromJson(JsonValue json) {
         json.requireObject("LdapLoginRequest");
         var model = new LdapLoginRequest();
-        model.password = json.member("password").readString();
+        model.password = json.member("password").readChars();
         return model;
     }
 }

@@ -541,15 +541,51 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         return start == end ? defaultMountPath : mountPath.substring(start, end);
     }
 
+    // What Vault itself serves directly under /v1/: never where a secrets engine is mounted.
+    private static final java.util.Set<String> RESERVED_MOUNTS = java.util.Set.of("sys", "auth", "identity");
+
+    /**
+     * {@link #mountPathOr} for a secrets engine, whose requests go to /v1/{mount path}/...: refused
+     * if the mount path is, or is under, sys, auth or identity. Those are Vault's own APIs, and a
+     * mount path there would turn a method for one engine's secrets into a way to call any of them -
+     * a KV read with the mount path "sys" reads Vault's configuration. A mount path often comes from
+     * configuration; this keeps what it can reach to secrets engines.
+     *
+     * @throws IllegalArgumentException the mount path is, or is under, sys, auth or identity
+     */
+    static String secretsMountPathOr(VaultRequestOptions options, String defaultMountPath) {
+        var mountPath = mountPathOr(options, defaultMountPath);
+        var end = mountPath.indexOf('/');
+        var first = end < 0 ? mountPath : mountPath.substring(0, end);
+        if (RESERVED_MOUNTS.contains(first))
+            throw new IllegalArgumentException("The mount path " + VaultResponseException.quote(mountPath, 256)
+                    + " is under '" + first + "', which is Vault's own API and never where a secrets engine is mounted.");
+        return mountPath;
+    }
+
     /**
      * value as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded
-     * as UTF-8, '/' included. Refused if value, read as a '/'-separated path (as a mount path is), has
+     * as UTF-8, '/' included. Refused if value is empty: the request would go to the path one level
+     * up, which is another endpoint (a key's name left empty turns reading that key into listing
+     * every key). Refused too if value, read as a '/'-separated path (as a mount path is), has
      * a "." or ".." segment: '.' isn't encoded, and a server or proxy that resolves dot segments -
      * some do so even after decoding %2F - would send the request to another path than the one named.
      *
-     * @throws IllegalArgumentException value has a "." or ".." segment
+     * @throws IllegalArgumentException value is empty, or has a "." or ".." segment
      */
     static String escapePathSegment(String value) {
+        if (value.isEmpty())
+            throw new IllegalArgumentException("A path parameter is empty, which would send the request to another path than the one meant.");
+        return escapePathSegmentOrEmpty(value);
+    }
+
+    /**
+     * {@link #escapePathSegment}, but "" is allowed: for the folder a list operation lists, where
+     * "" is the engine's root.
+     *
+     * @throws IllegalArgumentException value has a "." or ".." segment
+     */
+    static String escapePathSegmentOrEmpty(String value) {
         var start = 0;
         while (true) {
             var end = value.indexOf('/', start);
@@ -737,7 +773,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             // isn't Vault's answer: a failure, not a success with an empty or foreign body.
             var status = response.statusCode();
             if ((status < 200 || status > 299) && !path.equals(HEALTH_PATH))
-                throw VaultResponseException.create(status, content.array(), content.length(), sent.request().method(), sent.request().uri());
+                throw VaultResponseException.create(status, content.array(), content.length(), sent.request().method(), forException(sent.request().uri()));
 
             return VaultResponseReader.read(content.array(), content.length(), tokenProtector, reader,
                     isTokenLookup(path) ? TOKEN_LOOKUP_OMITTED : java.util.Set.of());
@@ -818,22 +854,22 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             location = null;
         }
         if (location == null)
-            throw new VaultRedirectException(status, "could not read the redirect location", null, request.method(), from);
+            throw new VaultRedirectException(status, "could not read the redirect location", null, request.method(), forException(from));
 
         if (!options.followRedirects())
-            throw new VaultRedirectException(status, "redirects are disabled", location, request.method(), from);
+            throw new VaultRedirectException(status, "redirects are disabled", forException(location), request.method(), forException(from));
         if (redirects <= 0)
-            throw new VaultRedirectException(status, "at most one redirect is allowed", location, request.method(), from);
+            throw new VaultRedirectException(status, "at most one redirect is allowed", forException(location), request.method(), forException(from));
 
         var scheme = location.getScheme() == null ? "" : location.getScheme().toLowerCase(Locale.ROOT);
         if (from.getScheme().equalsIgnoreCase("https") && !scheme.equals("https"))
-            throw new VaultRedirectException(status, "the redirect would cause a protocol downgrade", location, request.method(), from);
+            throw new VaultRedirectException(status, "the redirect would cause a protocol downgrade", forException(location), request.method(), forException(from));
         if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(location.getHost(), options)))
-            throw new VaultRedirectException(status, "the redirect would send the token over unencrypted http", location, request.method(), from);
+            throw new VaultRedirectException(status, "the redirect would send the token over unencrypted http", forException(location), request.method(), forException(from));
         var target = location;
         if (!sameOrigin(from, location) && options.redirectOrigins().stream().noneMatch(origin -> sameOrigin(origin, target)))
             throw new VaultRedirectException(status, "the redirect would send the token to another origin, which redirectOrigins doesn't list",
-                    location, request.method(), from);
+                    forException(location), request.method(), forException(from));
 
         return location;
     }
@@ -1014,6 +1050,40 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " must not hold credentials, a query or a fragment.");
 
         return scheme + "://" + address.getRawAuthority() + VaultHttp.trimTrailingSlashes(address.getRawPath());
+    }
+
+    // The query parameters whose values say nothing but which page or version was asked for.
+    private static final java.util.Set<String> SHOWN_QUERY_VALUES = java.util.Set.of("list", "version");
+
+    /**
+     * uri as an exception may carry it: the value of every query parameter but "list" and "version"
+     * replaced by "REDACTED". A query can hold a credential - an OIDC callback's code and state do -
+     * and an exception is logged, and travels, further than a request does. Null for null.
+     */
+    static URI forException(URI uri) {
+        var query = uri == null ? null : uri.getRawQuery();
+        if (query == null || query.isEmpty())
+            return uri;
+
+        var shown = new StringBuilder();
+        for (var parameter : query.split("&", -1)) {
+            if (!shown.isEmpty())
+                shown.append('&');
+            var equals = parameter.indexOf('=');
+            var name = equals < 0 ? parameter : parameter.substring(0, equals);
+            shown.append(name);
+            if (equals >= 0)
+                shown.append('=').append(SHOWN_QUERY_VALUES.contains(name) ? parameter.substring(equals + 1) : "REDACTED");
+        }
+        var text = uri.toString();
+        var start = text.indexOf('?');
+        var fragment = text.indexOf('#', start);
+        try {
+            return URI.create(text.substring(0, start + 1) + shown + (fragment < 0 ? "" : text.substring(fragment)));
+        } catch (IllegalArgumentException e) {
+            // Not a URI once rewritten (it was one before): show no query at all.
+            return URI.create(text.substring(0, start));
+        }
     }
 
     private static String withoutQuery(URI uri) {

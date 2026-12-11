@@ -57,6 +57,23 @@ public final class VaultClientGenerator {
     // vault-client-go's .openapi-generator-ignore: model_*2_request.go, ..., model_enterprise_stub*.
     private static final Pattern EXCLUDED_SCHEMA = Pattern.compile("(?:^EnterpriseStub)|(?:[234](?:Request|Response)$)");
 
+    // The members of request bodies that hold a credential or a secret, as "Schema.member": a
+    // model holds these as char[], which the caller can zero, where every other string is a String,
+    // which can't be. JsonWriter writes a char[] straight into the request body, itself zeroed once
+    // sent, so such a value never becomes a String here. Vault's spec doesn't say which members
+    // these are; this list does. A member it names must be a plain string.
+    private static final Pattern SECRET_MEMBER = Pattern.compile(
+            // What a login proves itself with.
+            "(?:\\w*LoginRequest\\.(?:password|secret_id|jwt|token|totp|authorization|signature|request_headers"
+                    + "|identity_request_headers|iam_request_headers)"
+                    // A token named in a body, an OIDC callback's proof, a token's chosen id, and what transit is asked to encrypt.
+                    + "|\\w*Request\\.token"
+                    + "|JwtOidcCallbackFormPostRequest\\.(?:code|id_token|client_nonce)"
+                    + "|JwtOidcRequestAuthorizationUrlRequest\\.client_nonce"
+                    + "|TokenCreate\\w*Request\\.id"
+                    + "|TransitEncryptRequest\\.plaintext)");
+    private static final JavaType SECRET = JavaType.of("char[]", "readChars");
+
     private static final Pattern PLACEHOLDER = Pattern.compile("([^{]*)\\{([^}]*)\\}");
 
     private VaultClientGenerator() {
@@ -458,7 +475,7 @@ public final class VaultClientGenerator {
             if (q.type().equals("String"))
                 code.append("        Objects.requireNonNull(").append(q.name()).append(", ").append(Java.literal(q.name())).append(");\n");
         }
-        code.append("        var requestPath = ").append(pathExpression(operation, mount, paths)).append(";\n");
+        code.append("        var requestPath = ").append(pathExpression(operation, mount, paths, lists)).append(";\n");
         code.append("        var query = VaultClient.queryParameters(options);\n");
         if (lists)
             code.append("        query.add(Map.entry(\"list\", \"true\"));\n");
@@ -508,7 +525,11 @@ public final class VaultClientGenerator {
 
     // "/v1" + the path, its placeholders filled in - each escaped as one segment, the mount path
     // with options' or the default - as vault-client-go's strings.Replace(..., url.PathEscape(...)).
-    private static String pathExpression(OpenApiSpec.Operation operation, OpenApiSpec.Parameter mount, List<Param> paths) {
+    // A secrets engine's mount path comes first, straight under /v1, where Vault's own APIs (sys,
+    // auth, identity) are too: it goes through secretsMountPathOr, which refuses those. A list
+    // operation's last parameter is the folder listed, and "" is the engine's root; any other
+    // parameter left empty would send the request one level up, so escapePathSegment refuses it.
+    private static String pathExpression(OpenApiSpec.Operation operation, OpenApiSpec.Parameter mount, List<Param> paths, boolean lists) {
         var parts = new ArrayList<String>();
         var literal = new StringBuilder("/v1");
         var matcher = PLACEHOLDER.matcher(operation.path() + "{}");
@@ -523,14 +544,17 @@ public final class VaultClientGenerator {
             literal.setLength(0);
 
             if (mount != null && name.equals(mount.name())) {
-                parts.add("VaultClient.escapePathSegment(VaultClient.mountPathOr(options, " + Java.literal(mountDefault(operation, mount)) + "))");
+                var first = operation.path().startsWith("/{" + name + "}");
+                parts.add("VaultClient.escapePathSegment(VaultClient." + (first ? "secretsMountPathOr" : "mountPathOr") + "(options, "
+                        + Java.literal(mountDefault(operation, mount)) + "))");
                 continue;
             }
             var parameter = paths.stream().filter(p -> p.parameter().name().equals(name)).findFirst();
             if (parameter.isEmpty())
                 throw new IllegalArgumentException("Operation " + operation.id() + "'s path " + operation.path() + " has a placeholder {"
                         + name + "} with no parameter.");
-            parts.add("VaultClient.escapePathSegment(" + parameter.get().name() + ")");
+            var listed = lists && operation.path().endsWith("{" + name + "}/");
+            parts.add("VaultClient." + (listed ? "escapePathSegmentOrEmpty" : "escapePathSegment") + "(" + parameter.get().name() + ")");
         }
 
         if (!literal.isEmpty())
@@ -630,7 +654,14 @@ public final class VaultClientGenerator {
             for (var i = 2; !usedFields.add(uniqueField); i++)
                 uniqueField = field + i;
             field = uniqueField;
-            properties.add(new Property(member.getKey(), unique, field, typeOf(name + "." + member.getKey(), member.getValue(), isRequest),
+            var propertyType = typeOf(name + "." + member.getKey(), member.getValue(), isRequest);
+            if (isRequest && SECRET_MEMBER.matcher(name + "." + member.getKey()).matches()) {
+                if (!propertyType.name().equals("String"))
+                    throw new IllegalArgumentException(name + "." + member.getKey() + " is listed as a secret but is a " + propertyType.name()
+                            + "; only a plain string can be held as char[].");
+                propertyType = SECRET;
+            }
+            properties.add(new Property(member.getKey(), unique, field, propertyType,
                     isRequest && required.contains(member.getKey()), Json.bool(member.getValue(), "deprecated"), member.getValue()));
         }
 
@@ -650,7 +681,10 @@ public final class VaultClientGenerator {
             body.append("    /**\n");
             body.append("     * ").append(doc).append('\n');
             body.append("     *\n");
-            body.append("     * @return the value; null for none\n");
+            var secret = property.type() == SECRET;
+            body.append(secret
+                    ? "     * @return the value - the array this model holds, not a copy; null for none\n"
+                    : "     * @return the value; null for none\n");
             if (property.deprecated())
                 body.append("     * @deprecated Deprecated by Vault.\n");
             body.append("     */\n");
@@ -662,6 +696,11 @@ public final class VaultClientGenerator {
 
             body.append("    /**\n");
             body.append("     * ").append(doc).append('\n');
+            if (secret) {
+                body.append("     * <p>\n");
+                body.append("     * A secret, so held as characters: the model keeps this array, not a copy. It is written\n");
+                body.append("     * into the request when the method that sends this model is called; zero it after that.\n");
+            }
             body.append("     *\n");
             body.append("     * @param value the value; null for none").append(property.required() ? " (it's required, though)" : "").append('\n');
             body.append("     * @return this model\n");
@@ -675,6 +714,25 @@ public final class VaultClientGenerator {
             body.append("        this.").append(property.field()).append(" = value;\n");
             body.append("        return this;\n");
             body.append("    }\n");
+
+            if (secret) {
+                body.append('\n');
+                body.append("    /**\n");
+                body.append("     * As {@link #set").append(property.accessor()).append("(char[])}, from a String - which, unlike a char[], stays in\n");
+                body.append("     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.\n");
+                body.append("     *\n");
+                body.append("     * @param value the value; null for none").append(property.required() ? " (it's required, though)" : "").append('\n');
+                body.append("     * @return this model\n");
+                if (property.deprecated())
+                    body.append("     * @deprecated Deprecated by Vault.\n");
+                body.append("     */\n");
+                if (property.deprecated())
+                    body.append("    @Deprecated\n");
+                body.append("    public ").append(type).append(" set").append(property.accessor()).append("(String value) {\n");
+                body.append("        this.").append(property.field()).append(" = value == null ? null : value.toCharArray();\n");
+                body.append("        return this;\n");
+                body.append("    }\n");
+            }
         }
 
         body.append('\n');

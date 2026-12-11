@@ -9,9 +9,9 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#jwtOidcCallbackFormPostAsync}. */
 public final class JwtOidcCallbackFormPostRequest implements VaultModel {
-    private String clientNonce;
-    private String code;
-    private String idToken;
+    private char[] clientNonce;
+    private char[] code;
+    private char[] idToken;
     private String state;
 
     /** An empty model: set what it should hold. */
@@ -21,60 +21,105 @@ public final class JwtOidcCallbackFormPostRequest implements VaultModel {
     /**
      * Not described by Vault's spec.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getClientNonce() {
+    public char[] getClientNonce() {
         return clientNonce;
     }
 
     /**
      * Not described by Vault's spec.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
      *
      * @param value the value; null for none
      * @return this model
      */
-    public JwtOidcCallbackFormPostRequest setClientNonce(String value) {
+    public JwtOidcCallbackFormPostRequest setClientNonce(char[] value) {
         this.clientNonce = value;
         return this;
     }
 
     /**
-     * Not described by Vault's spec.
-     *
-     * @return the value; null for none
-     */
-    public String getCode() {
-        return code;
-    }
-
-    /**
-     * Not described by Vault's spec.
+     * As {@link #setClientNonce(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
-    public JwtOidcCallbackFormPostRequest setCode(String value) {
-        this.code = value;
+    public JwtOidcCallbackFormPostRequest setClientNonce(String value) {
+        this.clientNonce = value == null ? null : value.toCharArray();
         return this;
     }
 
     /**
      * Not described by Vault's spec.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getIdToken() {
-        return idToken;
+    public char[] getCode() {
+        return code;
+    }
+
+    /**
+     * Not described by Vault's spec.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public JwtOidcCallbackFormPostRequest setCode(char[] value) {
+        this.code = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setCode(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public JwtOidcCallbackFormPostRequest setCode(String value) {
+        this.code = value == null ? null : value.toCharArray();
+        return this;
     }
 
     /**
      * Not described by Vault's spec.
      *
+     * @return the value - the array this model holds, not a copy; null for none
+     */
+    public char[] getIdToken() {
+        return idToken;
+    }
+
+    /**
+     * Not described by Vault's spec.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public JwtOidcCallbackFormPostRequest setIdToken(char[] value) {
+        this.idToken = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setIdToken(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
+     *
      * @param value the value; null for none
      * @return this model
      */
     public JwtOidcCallbackFormPostRequest setIdToken(String value) {
-        this.idToken = value;
+        this.idToken = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -123,9 +168,9 @@ public final class JwtOidcCallbackFormPostRequest implements VaultModel {
     public static JwtOidcCallbackFormPostRequest fromJson(JsonValue json) {
         json.requireObject("JwtOidcCallbackFormPostRequest");
         var model = new JwtOidcCallbackFormPostRequest();
-        model.clientNonce = json.member("client_nonce").readString();
-        model.code = json.member("code").readString();
-        model.idToken = json.member("id_token").readString();
+        model.clientNonce = json.member("client_nonce").readChars();
+        model.code = json.member("code").readChars();
+        model.idToken = json.member("id_token").readChars();
         model.state = json.member("state").readString();
         return model;
     }

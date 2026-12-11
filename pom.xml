@@ -379,6 +379,14 @@
              to the lifecycle by itself (clean, resources, install, deploy, site), whose versions
              would otherwise come from whichever Maven runs the build. The enforcer's
              requirePluginVersions rule below fails a build that uses one without a version. -->
+        <!-- Not part of any build: the dependency scan's build-plugins job runs its
+             resolve-plugins goal to list what every plugin here loads
+             (scripts/scan-build-plugins.py). -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-dependency-plugin</artifactId>
+          <version>3.11.0</version>
+        </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-clean-plugin</artifactId>

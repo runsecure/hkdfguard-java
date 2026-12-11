@@ -14,7 +14,7 @@ public final class TokenCreateAgainstRoleRequest implements VaultModel {
     private String displayName;
     private String entityAlias;
     private String explicitMaxTtl;
-    private String id;
+    private char[] id;
     private String lease;
     private Map<String, Object> meta;
     private Boolean noDefaultPolicy;
@@ -93,20 +93,35 @@ public final class TokenCreateAgainstRoleRequest implements VaultModel {
     /**
      * Value for the token
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getId() {
+    public char[] getId() {
         return id;
     }
 
     /**
      * Value for the token
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public TokenCreateAgainstRoleRequest setId(char[] value) {
+        this.id = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setId(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public TokenCreateAgainstRoleRequest setId(String value) {
-        this.id = value;
+        this.id = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -366,7 +381,7 @@ public final class TokenCreateAgainstRoleRequest implements VaultModel {
         model.displayName = json.member("display_name").readString();
         model.entityAlias = json.member("entity_alias").readString();
         model.explicitMaxTtl = json.member("explicit_max_ttl").readString();
-        model.id = json.member("id").readString();
+        model.id = json.member("id").readChars();
         model.lease = json.member("lease").readString();
         model.meta = json.member("meta").readMap(JsonValue::readObject);
         model.noDefaultPolicy = json.member("no_default_policy").readBoolean();

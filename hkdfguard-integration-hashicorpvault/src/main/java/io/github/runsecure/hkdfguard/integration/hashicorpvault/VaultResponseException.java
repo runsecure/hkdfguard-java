@@ -52,7 +52,7 @@ public final class VaultResponseException extends VaultRequestException {
         return requestMethod;
     }
 
-    /** The URI of the request Vault refused. */
+    /** The URI of the request Vault refused. Of its query, only the values of {@code list} and {@code version} are kept; every other reads REDACTED, since a query can hold a credential. */
     public URI requestUri() {
         return requestUri;
     }
