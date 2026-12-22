@@ -6,6 +6,7 @@ import static java.lang.foreign.ValueLayout.JAVA_INT;
 import io.github.runsecure.hkdfguard.nativelib.interop.NativeStatus;
 import io.github.runsecure.hkdfguard.nativelib.interop.NativeLibraryNotFoundException;
 import io.github.runsecure.hkdfguard.testsupport.PrivateTempFiles;
+import io.github.runsecure.hkdfguard.testsupport.WindowsLockedMemory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
@@ -306,8 +307,11 @@ public final class NativeTestEnvironment {
     }
 
     private static synchronized Resolution resolve() {
-        if (resolved == null)
+        if (resolved == null) {
+            // Before any native test opens a session: room to lock more than the default ~6.
+            WindowsLockedMemory.raise();
             resolved = doResolve();
+        }
         return resolved;
     }
 

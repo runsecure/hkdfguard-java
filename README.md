@@ -1595,7 +1595,9 @@ first call from the test JVM can raise a keychain dialog (click "Always Allow");
 
 **Sessions.** A process may hold the policy's `max_sessions` key-file sessions (8 by default), and
 the library keeps each until its idle timeout, so the hkdfguard-native tests open at most seven key
-files between them.
+files between them. On Windows each session also locks 28 KiB of RAM, and a process's default
+minimum working set fits only about six, so the test JVM raises its own working set before the first
+native test (`WindowsLockedMemory`, in hkdfguard-test-support), as the library asks of every host.
 
 **Process hardening.** `NativeProcessHardeningTest`'s Windows and Linux tests harden the test JVM
 itself, so they run only with `HKDFGUARD_TEST_PROCESS_HARDENING=1` (and the native library
