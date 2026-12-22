@@ -553,14 +553,12 @@
         <artifactId>maven-compiler-plugin</artifactId>
         <executions>
           <!-- The shipped libraries build warning-free and stay that way. Excluded: automatic-
-               module warnings (OpenTelemetry's jars are automatic modules) and the module lint,
-               whose only finding is the terminal digits in names kept identical to the .NET
-               assemblies (aesgcm256, v1). -->
+               module warnings (OpenTelemetry's jars are automatic modules). -->
           <execution>
             <id>default-compile</id>
             <configuration>
               <compilerArgs>
-                <arg>-Xlint:all,-requires-automatic,-requires-transitive-automatic,-module</arg>
+                <arg>-Xlint:all,-requires-automatic,-requires-transitive-automatic</arg>
                 <arg>-Werror</arg>
               </compilerArgs>
             </configuration>

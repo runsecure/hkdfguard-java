@@ -62,6 +62,13 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     private static final long NO_CURRENT_VERSION = Long.MIN_VALUE;
     private static final AttributeKey<Long> KEY_VERSION = AttributeKey.longKey(AttributeNames.KEY_VERSION);
     private static final AttributeKey<Boolean> BECAME_CURRENT = AttributeKey.booleanKey(AttributeNames.KEY_RING_BECAME_CURRENT);
+    private static final AttributeKey<String> TRIGGER = AttributeKey.stringKey(AttributeNames.TRIGGER);
+
+    /** The rotate_ephemeral span's trigger when the timer started it. */
+    static final String SCHEDULE_TRIGGER = "schedule";
+
+    /** The rotate_ephemeral span's trigger when the current key refused to encrypt. */
+    static final String LIMIT_TRIGGER = "limit";
 
     private final EncryptedFormatProvider formatProvider;
     private final ConcurrentHashMap<Integer, DataEncryptionKey> keysByVersion = new ConcurrentHashMap<>();
@@ -298,16 +305,19 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
         try {
             if (earlyVersion != null && earlyVersion != currentVersion)
                 return false;
-            return rotateUnderGate(createKey, logger, stopping, earlyVersion != null);
+            return rotateUnderGate(createKey, logger, stopping, earlyReason);
         } finally {
             rotationGate.unlock();
         }
     }
 
     private boolean rotateUnderGate(Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger,
-                                    BooleanSupplier stopping, boolean early) throws InterruptedException {
+                                    BooleanSupplier stopping, EncryptionLimitReachedException earlyReason) throws InterruptedException {
         try (var op = HkdfGuardTelemetry.DATA_PROTECTION.startSpan(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL)) {
+            quietly(() -> op.span().setAttribute(TRIGGER, earlyReason != null ? LIMIT_TRIGGER : SCHEDULE_TRIGGER));
             var current = getCurrentVersion();
+            if (earlyReason != null)
+                quietly(() -> HkdfGuardLog.ephemeralKeyRotationStarted(logger, current, earlyReason.getMessage()));
             if (current == Integer.MAX_VALUE) {
                 var exhausted = new IllegalStateException(
                         "Version " + Integer.MAX_VALUE + " is current, so there is no higher version to rotate to; the current key stays in use.");

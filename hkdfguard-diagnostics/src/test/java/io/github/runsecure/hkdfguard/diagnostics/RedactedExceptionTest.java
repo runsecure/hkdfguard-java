@@ -18,8 +18,7 @@ class RedactedExceptionTest {
     @AfterEach
     void sensitiveLoggingOff() {
         HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
-        HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(false);
-        HkdfGuardTelemetry.KEY_WRAPPING.setSensitiveLoggingEnabled(false);
+        HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(false);
     }
 
     private static Throwable failure() {
@@ -66,7 +65,7 @@ class RedactedExceptionTest {
         assertNull(HkdfGuardLog.loggable(null));
         assertFalse(HkdfGuardTelemetry.isAnySensitiveLoggingEnabled());
 
-        for (var component : new ComponentTelemetry[] {HkdfGuardTelemetry.CACHE, HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256, HkdfGuardTelemetry.KEY_WRAPPING}) {
+        for (var component : new ComponentTelemetry[] {HkdfGuardTelemetry.CACHE, HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED}) {
             component.setSensitiveLoggingEnabled(true);
             assertTrue(HkdfGuardTelemetry.isAnySensitiveLoggingEnabled());
             assertSame(failure, HkdfGuardLog.loggable(failure));

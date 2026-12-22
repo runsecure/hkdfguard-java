@@ -8,17 +8,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
@@ -89,7 +86,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
     }
 
     private static DataEncryptionKey newKey(byte[] key) {
-        return new DataEncryptionKeyImpl(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM));
+        return new DataEncryptionKeyImpl(new DekCryptoProvider(key));
     }
 
     private KeyRingImpl newRing() {
@@ -400,7 +397,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         var ring = newRing();
         var members = new LinkedHashMap<String, String>();
         members.put("item", encrypt(ring, "item", "fine"));
-        members.put("old", new DefaultFormatProviderImpl().format(new KeyTrackingValue(7, random(40))));
+        members.put("old", new DefaultFormatProviderImpl().format(7, Base64.getEncoder().encode(random(40))));
         writeRaw(json(members));
 
         assertThrows(NoSuchElementException.class, () -> createCache(ring).decrypt("item", new byte[16]));

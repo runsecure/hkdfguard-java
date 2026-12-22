@@ -28,7 +28,7 @@ import java.util.function.Consumer;
  */
 public final class DataEncryptionKeyImpl implements DataEncryptionKey, AutoCloseable {
     private static final byte[] EMPTY = new byte[0];
-    private static final AttributeKey<String> ALGORITHM = AttributeKey.stringKey("hkdfguard.algorithm");
+    private static final AttributeKey<String> ALGORITHM = AttributeKey.stringKey(AttributeNames.ALGORITHM);
     private static final AttributeKey<Long> PLAINTEXT_LENGTH = AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH);
     private static final AttributeKey<Long> VALUE_LENGTH = AttributeKey.longKey(AttributeNames.VALUE_LENGTH);
     private static final AttributeKey<Long> AAD_LENGTH = AttributeKey.longKey(AttributeNames.AAD_LENGTH);

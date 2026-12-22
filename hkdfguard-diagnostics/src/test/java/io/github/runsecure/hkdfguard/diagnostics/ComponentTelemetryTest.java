@@ -28,8 +28,7 @@ class ComponentTelemetryTest {
 
     static Stream<ComponentTelemetry> allComponents() {
         return Stream.of(HkdfGuardTelemetry.ROOT, HkdfGuardTelemetry.CACHE, HkdfGuardTelemetry.DATA_PROTECTION,
-                HkdfGuardTelemetry.ENCRYPTED_CONFIGURATION, HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256,
-                HkdfGuardTelemetry.KEY_WRAPPING);
+                HkdfGuardTelemetry.ENCRYPTED_CONFIGURATION, HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED);
     }
 
     @BeforeEach
@@ -171,25 +170,32 @@ class ComponentTelemetryTest {
     }
 
     @Test
-    void sensitiveLogging_CryptoProviderAesGcm256AndKeyWrapping_AreIndependentFromRootAndEachOther() {
+    void sensitiveLogging_CryptoProviderManaged_IsIndependentFromRoot() {
         var originalRoot = HkdfGuardTelemetry.ROOT.isSensitiveLoggingEnabled();
-        var originalCrypto = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.isSensitiveLoggingEnabled();
-        var originalKeyWrapping = HkdfGuardTelemetry.KEY_WRAPPING.isSensitiveLoggingEnabled();
+        var originalCrypto = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.isSensitiveLoggingEnabled();
         try {
-            HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(false);
-            HkdfGuardTelemetry.KEY_WRAPPING.setSensitiveLoggingEnabled(false);
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(false);
 
             HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
-            assertFalse(HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.isSensitiveLoggingEnabled());
-            assertFalse(HkdfGuardTelemetry.KEY_WRAPPING.isSensitiveLoggingEnabled());
+            assertFalse(HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.isSensitiveLoggingEnabled());
 
-            HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(true);
-            assertFalse(HkdfGuardTelemetry.KEY_WRAPPING.isSensitiveLoggingEnabled());
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(true);
+            assertFalse(HkdfGuardTelemetry.ROOT.isSensitiveLoggingEnabled());
         } finally {
             HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(originalRoot);
-            HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(originalCrypto);
-            HkdfGuardTelemetry.KEY_WRAPPING.setSensitiveLoggingEnabled(originalKeyWrapping);
+            HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(originalCrypto);
         }
+    }
+
+    @Test
+    void theManagedProvidersSource_IsNamedForThePackage_AsInDotnet() {
+        assertEquals("HkdfGuard.CryptoProvider.Managed", HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.getSourceName());
+        assertEquals("hkdfguard.crypto_provider_managed.encrypt", SpanNames.CryptoProviderManaged.ENCRYPT);
+        assertEquals("hkdfguard.crypto_provider_managed.decrypt", SpanNames.CryptoProviderManaged.DECRYPT);
+        assertEquals("hkdfguard.algorithm", AttributeNames.ALGORITHM);
+        assertEquals("hkdfguard.trigger", AttributeNames.TRIGGER);
     }
 
     @Test

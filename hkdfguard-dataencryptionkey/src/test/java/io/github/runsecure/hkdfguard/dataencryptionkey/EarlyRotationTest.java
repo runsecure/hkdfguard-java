@@ -14,7 +14,10 @@ import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
+import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
+import io.opentelemetry.api.common.AttributeKey;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
@@ -65,6 +68,28 @@ class EarlyRotationTest {
             var result = new char[16];
             assertEquals("first", new String(result, 0, protector.decrypt(underV1, result)));
             assertEquals(1, countEvent(logger, HkdfGuardLog.EPHEMERAL_KEY_ROTATED));
+        }
+    }
+
+    @Test
+    void anEarlyRotation_LogsThatItStarted_AndTagsItsSpanWithTheLimitTrigger() {
+        var factory = new TestKeys.RecordingCryptoProviderFactory();
+        factory.ephemeralEncryptLimit = 1;
+        var logger = new RecordingLogger();
+        try (var capture = new SpanCapture(); var ring = await(builder(factory).withEphemeralKey(1).withLogger(logger).buildAsync())) {
+            var protector = ring.createProtector("early");
+            protector.encrypt("first");
+            assertThrows(EncryptionLimitReachedException.class, () -> protector.encrypt("refused"));
+            // The span ends after the rotation logs, so wait for the span.
+            eventually(() -> capture.spans(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL).size() == 1);
+
+            var started = logger.entries().stream().filter(e -> e.eventId() != null && e.eventId() == HkdfGuardLog.EPHEMERAL_KEY_ROTATION_STARTED).toList();
+            assertEquals(1, started.size());
+            assertTrue(started.getFirst().message().startsWith("Early ephemeral key rotation started: version 1 can no longer encrypt ("),
+                    started.getFirst().message());
+            var rotations = capture.spans(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL);
+            assertEquals(1, rotations.size());
+            assertEquals(KeyRingImpl.LIMIT_TRIGGER, rotations.getFirst().getAttributes().get(AttributeKey.stringKey(AttributeNames.TRIGGER)));
         }
     }
 

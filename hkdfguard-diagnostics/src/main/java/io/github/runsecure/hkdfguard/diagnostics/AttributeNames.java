@@ -17,8 +17,12 @@ public final class AttributeNames {
     public static final String RESULT = "hkdfguard.result";
     public static final String ENCRYPTION_COUNT = "hkdfguard.encryption_count";
     public static final String ENCRYPTION_LIMIT = "hkdfguard.encryption_limit";
-    public static final String CONSECUTIVE_FAILURES = "hkdfguard.consecutive_failures";
-    public static final String KEY_FILE_PATH = "hkdfguard.key_file.path";
+
+    /** The AEAD a key is used with, by its portable name ("Aes256Gcm", "ChaCha20Poly1305"). */
+    public static final String ALGORITHM = "hkdfguard.algorithm";
+
+    /** What started an ephemeral key rotation: "schedule" (the timer) or "limit" (the current key refused to encrypt). */
+    public static final String TRIGGER = "hkdfguard.trigger";
 
     private AttributeNames() {
     }

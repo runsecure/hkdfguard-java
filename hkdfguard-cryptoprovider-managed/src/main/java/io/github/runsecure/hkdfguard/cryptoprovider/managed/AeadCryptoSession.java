@@ -65,6 +65,7 @@ final class AeadCryptoSession implements AutoCloseable {
     static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] EMPTY = new byte[0];
 
+    private static final AttributeKey<String> ALGORITHM = AttributeKey.stringKey(AttributeNames.ALGORITHM);
     private static final AttributeKey<Long> PLAINTEXT_LENGTH = AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH);
     private static final AttributeKey<Long> CIPHERTEXT_LENGTH = AttributeKey.longKey(AttributeNames.CIPHERTEXT_LENGTH);
     private static final AttributeKey<Long> AAD_LENGTH = AttributeKey.longKey(AttributeNames.AAD_LENGTH);
@@ -202,10 +203,11 @@ final class AeadCryptoSession implements AutoCloseable {
         if (cipher == null)
             return -1;
 
-        var telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256;
-        try (var op = telemetry.startSpan(SpanNames.CryptoProviderAesGcm256.ENCRYPT)) {
+        var telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED;
+        try (var op = telemetry.startSpan(SpanNames.CryptoProviderManaged.ENCRYPT)) {
+            op.span().setAttribute(ALGORITHM, algorithm.portableName());
             if (telemetry.isSensitiveLoggingEnabled())
-                telemetry.logSensitiveOperation(op.span(), SpanNames.CryptoProviderAesGcm256.ENCRYPT,
+                telemetry.logSensitiveOperation(op.span(), SpanNames.CryptoProviderManaged.ENCRYPT,
                         Attributes.of(PLAINTEXT_LENGTH, (long) plaintext.length, AAD_LENGTH, (long) associatedData.length));
 
             try {
@@ -268,10 +270,11 @@ final class AeadCryptoSession implements AutoCloseable {
         if (cipher == null)
             return -1;
 
-        var telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256;
-        try (var op = telemetry.startSpan(SpanNames.CryptoProviderAesGcm256.DECRYPT)) {
+        var telemetry = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED;
+        try (var op = telemetry.startSpan(SpanNames.CryptoProviderManaged.DECRYPT)) {
+            op.span().setAttribute(ALGORITHM, algorithm.portableName());
             if (telemetry.isSensitiveLoggingEnabled())
-                telemetry.logSensitiveOperation(op.span(), SpanNames.CryptoProviderAesGcm256.DECRYPT,
+                telemetry.logSensitiveOperation(op.span(), SpanNames.CryptoProviderManaged.DECRYPT,
                         Attributes.of(CIPHERTEXT_LENGTH, (long) ciphertext.length, AAD_LENGTH, (long) associatedData.length));
 
             try {

@@ -463,6 +463,7 @@ class EphemeralKeyRotationTest {
             var rotations = capture.spans(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL);
             assertEquals(1, rotations.size());
             assertEquals(42L, rotations.getFirst().getAttributes().get(AttributeKey.longKey(AttributeNames.KEY_VERSION)));
+            assertEquals(KeyRingImpl.SCHEDULE_TRIGGER, rotations.getFirst().getAttributes().get(AttributeKey.stringKey(AttributeNames.TRIGGER)));
         }
     }
 

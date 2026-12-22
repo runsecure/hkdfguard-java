@@ -1,6 +1,5 @@
 package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
-import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -9,8 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
+import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
+import io.opentelemetry.api.common.AttributeKey;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -20,6 +23,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class AeadCryptoSessionTest {
     private static final HexFormat HEX = HexFormat.of();
@@ -310,8 +315,8 @@ class AeadCryptoSessionTest {
 
     @Test
     void encryptDecrypt_WithSensitiveLoggingEnabled_StillRoundTrips() {
-        var original = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.isSensitiveLoggingEnabled();
-        HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(true);
+        var original = HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.isSensitiveLoggingEnabled();
+        HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(true);
         try (var capture = new SpanCapture(); var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             var written = cipher.encrypt(utf8("hello world"), utf8("aad"), encrypted);
@@ -320,9 +325,24 @@ class AeadCryptoSessionTest {
             cipher.decrypt(Arrays.copyOf(encrypted, written), utf8("aad"), decrypted);
 
             assertArrayEquals(utf8("hello world"), decrypted);
-            assertFalse(capture.spans(io.github.runsecure.hkdfguard.diagnostics.SpanNames.CryptoProviderAesGcm256.ENCRYPT).getFirst().getEvents().isEmpty());
+            assertFalse(capture.spans(SpanNames.CryptoProviderManaged.ENCRYPT).getFirst().getEvents().isEmpty());
         } finally {
-            HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(original);
+            HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(original);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void encryptAndDecryptSpans_NameTheAlgorithm(AeadAlgorithm algorithm) {
+        try (var capture = new SpanCapture();
+             var cipher = AeadCryptoSession.create(algorithm, TestKeys.randomKey(), new EncryptionBudget(), null)) {
+            var encrypted = new byte[2 + 28];
+            var written = cipher.encrypt(utf8("hi"), null, encrypted);
+            cipher.decrypt(Arrays.copyOf(encrypted, written), null, new byte[2]);
+
+            var algorithmKey = AttributeKey.stringKey(AttributeNames.ALGORITHM);
+            assertEquals(algorithm.portableName(), capture.spans(SpanNames.CryptoProviderManaged.ENCRYPT).getFirst().getAttributes().get(algorithmKey));
+            assertEquals(algorithm.portableName(), capture.spans(SpanNames.CryptoProviderManaged.DECRYPT).getFirst().getAttributes().get(algorithmKey));
         }
     }
 }

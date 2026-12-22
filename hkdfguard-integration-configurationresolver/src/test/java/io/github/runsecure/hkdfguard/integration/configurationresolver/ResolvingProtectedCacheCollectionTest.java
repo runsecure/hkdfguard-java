@@ -4,12 +4,14 @@ import static io.github.runsecure.hkdfguard.integration.configurationresolver.Te
 import static io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.chars;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
@@ -68,8 +70,11 @@ class ResolvingProtectedCacheCollectionTest {
 
     @Test
     void resolvedValue_IsCachedEncrypted_NotAsTheSourcesValues() {
-        // An AEAD bound: longer than the resolved value it encloses.
-        assertTrue(collection.findMaxDecryptedLength("conn").orElseThrow() > RESOLVED.length());
+        // The bound of an AEAD value holding the resolved value (exact here: 32 bytes need no base64
+        // padding), not the length of the template the source holds.
+        var bound = collection.findMaxDecryptedLength("conn").orElseThrow();
+        assertEquals(AeadValue.getMaxPlaintextLength(AeadValue.getLength(RESOLVED.length())), bound);
+        assertNotEquals(source.values.get("conn").length(), bound);
     }
 
     @Test
