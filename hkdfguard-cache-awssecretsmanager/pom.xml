@@ -25,8 +25,7 @@
     </dependency>
 
     <!-- The application builds, configures and closes the SecretsManagerAsyncClient, and with it
-         chooses the HTTP client it runs on (netty-nio-client, aws-crt-client, ...), as with
-         hkdfguard-keywrapping-awskms: both transports the SDK declares are excluded, so depending on
+         chooses the HTTP client it runs on (netty-nio-client, aws-crt-client, ...): both transports the SDK declares are excluded, so depending on
          this module doesn't put either on every consumer's class path. -->
     <dependency>
       <groupId>software.amazon.awssdk</groupId>

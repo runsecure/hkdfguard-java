@@ -25,7 +25,7 @@
     </dependency>
 
     <!-- The application chooses the HTTP client the Key Vault client runs on (azure-core-http-netty,
-         azure-core-http-jdk-httpclient, ...), as with hkdfguard-keywrapping-azurekeyvault: the
+         azure-core-http-jdk-httpclient, ...): the
          secrets library's azure-core-http-netty is excluded, so depending on this module doesn't put
          Netty on every consumer's class path. -->
     <dependency>

@@ -109,6 +109,11 @@ cause.
   `withEphemeralKey(version[, algorithm])`, `withEphemeralKeyStorage`.
   `withServiceName` becomes required when there is a key file or a native
   ephemeral key.
+- **A rotated ephemeral key keeps its predecessor's algorithm**, as the .NET code
+  does (its spec's §8.3 says "the ring's default"; decided 2026-12-21). Every
+  rotation makes a fresh DEK, and the ring is an ephemeral key's only reader, so
+  either choice is safe; the native library itself uses any DEK with either
+  algorithm.
 - The path is normalized with `Path.of(p).toAbsolutePath().normalize()`, on the
   string alone, never touching the file (D4, D13). The same full path at two
   versions is refused.

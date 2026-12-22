@@ -1,12 +1,11 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
-import static io.github.runsecure.hkdfguard.dataencryptionkey.Futures.await;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import java.io.IOException;
 import java.io.InputStream;
@@ -100,7 +99,7 @@ class CompatibilityCorpusTest {
     private static KeyRingImpl ring(Map<String, Object> corpus, int version) {
         var dek = Base64.getDecoder().decode((String) corpus.get("dek"));
         var ring = new KeyRingImpl(new DefaultFormatProviderImpl());
-        ring.add(version, new DataEncryptionKeyImpl(await(AesGcmCryptoProviderImpl.createAsync(new TestKeys.FakeKeyWrapper(dek), new byte[] {1}, 60))));
+        ring.add(version, TestKeys.dekKey(AeadAlgorithm.AES_256_GCM, dek));
         return ring;
     }
 

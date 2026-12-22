@@ -16,7 +16,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
@@ -225,7 +225,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
 
             @Override
             public void onFailure(Throwable error) {
-                if (isNotFound(KeyWrapperFutures.unwrap(error)))
+                if (isNotFound(FutureUtility.unwrap(error)))
                     fetched.complete(null);
                 else
                     fetched.completeExceptionally(error);

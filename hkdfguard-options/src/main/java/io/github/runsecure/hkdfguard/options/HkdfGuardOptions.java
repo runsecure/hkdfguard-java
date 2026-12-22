@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.options;
 
-import io.github.runsecure.hkdfguard.abstractions.RefreshFailurePolicy;
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
 import io.github.runsecure.hkdfguard.abstractions.ServiceNames;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import java.math.BigInteger;
@@ -17,10 +18,10 @@ import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
 /**
- * Plain-data mirror of the settings {@link KeyRingBuilder} itself exposes: the service name, key
- * refresh interval, refresh-failure policy, ephemeral key rotation and retention, key-file maximum
- * age, key files and ephemeral keys. It carries no behavior: the key wrapper, crypto provider factory and format
- * provider a real ring needs still come from the caller - {@link #applyTo(KeyRingBuilder)} copies
+ * Plain-data mirror of the settings {@link KeyRingBuilder} itself exposes: the service name, the
+ * default algorithm, where ephemeral keys live, ephemeral key rotation and retention, key files and
+ * ephemeral keys. It carries no behavior: the crypto provider factory and format provider a real
+ * ring needs still come from the caller - {@link #applyTo(KeyRingBuilder)} copies
  * this data onto a builder the caller finishes and builds.
  *
  * <p>A JavaBean, so a configuration binder can populate it directly - Spring's
@@ -31,8 +32,7 @@ import java.util.regex.Pattern;
  * <pre>{@code
  * var options = HkdfGuardOptions.fromMap(settings).requireValid();
  * try (var ring = options.applyTo(new KeyRingBuilder())
- *         .withKeyWrapper(new NativeHkdfKeyWrapperV1Impl(options.getServiceName()))
- *         .withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl())
+ *         .withCryptoProviderFactory(new NativeCryptoProviderFactory())
  *         .buildAsync().join()) {
  *     ...
  * }
@@ -47,19 +47,23 @@ public final class HkdfGuardOptions {
      */
     public static final int MAX_EPHEMERAL_KEY_ROTATION_HOURS = 1193;
 
+    /**
+     * The largest {@link #getEphemeralKeyRetentionHours() ephemeral key retention hours}: ten years
+     * (87,600 hours), far beyond any process's lifetime, so a larger value is taken for a typo.
+     */
+    public static final int MAX_EPHEMERAL_KEY_RETENTION_HOURS = 87_600;
+
     private static final Pattern INTEGER = Pattern.compile("[+-]?\\d+");
-    private static final List<String> FIELDS = List.of("serviceName", "keyRefreshInterval", "maxRefreshFailures", "failOpenOnRefreshFailure",
-            "ephemeralKeyRotationHours", "disableEphemeralKeyRotation", "ephemeralKeyRetentionHours", "keyFileMaxAgeDays", "keyFiles", "ephemeralKeys");
-    private static final List<String> KEY_FILE_FIELDS = List.of("version", "path");
+    private static final List<String> FIELDS = List.of("serviceName", "algorithm", "ephemeralKeyStorage",
+            "ephemeralKeyRotationHours", "disableEphemeralKeyRotation", "ephemeralKeyRetentionHours", "keyFiles", "ephemeralKeys");
+    private static final List<String> KEY_FILE_FIELDS = List.of("version", "path", "algorithm");
 
     private String serviceName;
-    private Integer keyRefreshInterval;
-    private Integer maxRefreshFailures;
-    private boolean failOpenOnRefreshFailure;
+    private AeadAlgorithm algorithm;
+    private EphemeralKeyStorage ephemeralKeyStorage;
     private Integer ephemeralKeyRotationHours;
     private boolean disableEphemeralKeyRotation;
     private Integer ephemeralKeyRetentionHours;
-    private Integer keyFileMaxAgeDays;
     private List<KeyFileOptions> keyFiles = new ArrayList<>();
     private List<Integer> ephemeralKeys = new ArrayList<>();
 
@@ -69,65 +73,45 @@ public final class HkdfGuardOptions {
 
     // --- Properties ------------------------------------------------------------------------------
 
-    /** @return the service name identifying this ring's KEK to the native KMS library, or {@code null} */
+    /** @return the service name identifying this ring's KEK to the native library, or {@code null}; required with any key file or native ephemeral key */
     public String getServiceName() {
         return serviceName;
     }
 
-    /** @param serviceName the service name identifying this ring's KEK to the native KMS library */
+    /** @param serviceName the service name identifying this ring's KEK to the native library */
     public void setServiceName(String serviceName) {
         this.serviceName = serviceName;
     }
 
     /**
-     * How often, in seconds (1-300), each key is re-revealed through the KEK to confirm the KEK is
-     * still available. A revocation check, not a limit on how long the DEK stays in memory. Together
-     * with {@link #getMaxRefreshFailures()} it sets how quickly a revoked KEK stops a running process
-     * - about maxRefreshFailures x keyRefreshInterval. It is also each refresh's deadline: a reveal
-     * slower than one interval counts as a failed refresh, so keep it at 10 seconds or more for a
-     * TPM-backed KEK, which can be slow to answer while busy (see
-     * {@code KeyRingBuilder.withKeyRefreshInterval}).
+     * The ring's default algorithm, used by every key without one of its own: "Aes256Gcm" or
+     * "ChaCha20Poly1305" in configuration.
      *
-     * @return the interval in seconds, or {@code null} when unset
+     * @return the algorithm, or {@code null} to keep the builder's default, AES-256-GCM
      */
-    public Integer getKeyRefreshInterval() {
-        return keyRefreshInterval;
+    public AeadAlgorithm getAlgorithm() {
+        return algorithm;
     }
 
-    /** @param keyRefreshInterval seconds between re-reveals, 1-300; {@code null} for unset */
-    public void setKeyRefreshInterval(Integer keyRefreshInterval) {
-        this.keyRefreshInterval = keyRefreshInterval;
+    /** @param algorithm the ring's default algorithm; {@code null} keeps the builder's default */
+    public void setAlgorithm(AeadAlgorithm algorithm) {
+        this.algorithm = algorithm;
     }
 
     /**
-     * How many consecutive failed refreshes are tolerated before a key's provider fails closed -
-     * zeroing the key and refusing every operation until a refresh succeeds. At least 1.
+     * Where ephemeral keys live: "Managed" (in this process's memory) or "Native" (held by the
+     * native library, wrapped under the service's KEK) in configuration. Native needs a
+     * {@link #getServiceName() service name} and a KEK for it on the host.
      *
-     * @return the limit, or {@code null} to keep {@link KeyRingBuilder#DEFAULT_MAX_REFRESH_FAILURES}
+     * @return the storage, or {@code null} to keep the builder's default, managed
      */
-    public Integer getMaxRefreshFailures() {
-        return maxRefreshFailures;
+    public EphemeralKeyStorage getEphemeralKeyStorage() {
+        return ephemeralKeyStorage;
     }
 
-    /** @param maxRefreshFailures 1 to 100; {@code null} keeps the builder's default */
-    public void setMaxRefreshFailures(Integer maxRefreshFailures) {
-        this.maxRefreshFailures = maxRefreshFailures;
-    }
-
-    /**
-     * True opts out of failing closed: the last good key stays in use however many refreshes fail,
-     * so revoking the KEK never stops a running process. Can't be combined with
-     * {@link #getMaxRefreshFailures()}.
-     *
-     * @return whether the ring fails open
-     */
-    public boolean isFailOpenOnRefreshFailure() {
-        return failOpenOnRefreshFailure;
-    }
-
-    /** @param failOpenOnRefreshFailure true to keep serving on the last good key */
-    public void setFailOpenOnRefreshFailure(boolean failOpenOnRefreshFailure) {
-        this.failOpenOnRefreshFailure = failOpenOnRefreshFailure;
+    /** @param ephemeralKeyStorage where ephemeral keys live; {@code null} keeps the builder's default */
+    public void setEphemeralKeyStorage(EphemeralKeyStorage ephemeralKeyStorage) {
+        this.ephemeralKeyStorage = ephemeralKeyStorage;
     }
 
     /**
@@ -158,7 +142,7 @@ public final class HkdfGuardOptions {
 
     /**
      * Hours a superseded ephemeral key stays registered for decryption after a rotation replaces it.
-     * At least 1.
+     * 1 to {@link #MAX_EPHEMERAL_KEY_RETENTION_HOURS}.
      *
      * @return the hours, or {@code null} to keep the builder's 24-hour default
      */
@@ -166,29 +150,12 @@ public final class HkdfGuardOptions {
         return ephemeralKeyRetentionHours;
     }
 
-    /** @param ephemeralKeyRetentionHours at least 1; {@code null} keeps the default */
+    /** @param ephemeralKeyRetentionHours 1 to {@link #MAX_EPHEMERAL_KEY_RETENTION_HOURS}; {@code null} keeps the default */
     public void setEphemeralKeyRetentionHours(Integer ephemeralKeyRetentionHours) {
         this.ephemeralKeyRetentionHours = ephemeralKeyRetentionHours;
     }
 
-    /**
-     * Days (1 to {@link KeyRingBuilder#MAX_KEY_FILE_MAX_AGE_DAYS}) after a key file was last written
-     * that it stops encrypting. Its age is its last-modified time, so copy key files with their
-     * timestamps preserved. A warning is logged at 90% of the age; past it, encrypt throws
-     * {@code EncryptionLimitReachedException} and decryption still works.
-     *
-     * @return the days, or {@code null} to keep the builder's 365-day default
-     */
-    public Integer getKeyFileMaxAgeDays() {
-        return keyFileMaxAgeDays;
-    }
-
-    /** @param keyFileMaxAgeDays 1 to {@link KeyRingBuilder#MAX_KEY_FILE_MAX_AGE_DAYS}; {@code null} keeps the default */
-    public void setKeyFileMaxAgeDays(Integer keyFileMaxAgeDays) {
-        this.keyFileMaxAgeDays = keyFileMaxAgeDays;
-    }
-
-    /** @return the versions whose wrapped DEK is read from a file on disk; a live, mutable list */
+    /** @return the versions whose DEK the native library opens from a key file; a live, mutable list */
     public List<KeyFileOptions> getKeyFiles() {
         return keyFiles;
     }
@@ -212,8 +179,8 @@ public final class HkdfGuardOptions {
 
     /**
      * Checks these options against the constraints {@link KeyRingBuilder} enforces, plus what
-     * {@link #applyTo(KeyRingBuilder)} and building need: a valid service name, every key file
-     * having a path, versions that don't collide across key files and ephemeral keys, and - unless
+     * {@link #applyTo(KeyRingBuilder)} and building need: a valid service name, given with any key
+     * file or native ephemeral key, every key file having a path, versions that don't collide across key files and ephemeral keys, and - unless
      * rotation is disabled - no key file above every ephemeral version, which the first ephemeral
      * key rotation would replace as current - caught here, at configuration time, with a much
      * clearer message than a failure deep inside build.
@@ -227,31 +194,23 @@ public final class HkdfGuardOptions {
         if (serviceNameProblem != null)
             failures.add("serviceName is invalid: " + serviceNameProblem);
 
-        if (keyRefreshInterval != null && (keyRefreshInterval < 1 || keyRefreshInterval > 300))
-            failures.add("keyRefreshInterval must be between 1 and 300 seconds.");
-
-        if (maxRefreshFailures != null && (maxRefreshFailures < 1 || maxRefreshFailures > RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES))
-            failures.add("maxRefreshFailures must be between 1 and " + RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES + ".");
-
         if (ephemeralKeyRotationHours != null && (ephemeralKeyRotationHours < 1 || ephemeralKeyRotationHours > MAX_EPHEMERAL_KEY_ROTATION_HOURS))
             failures.add("ephemeralKeyRotationHours must be between 1 and " + MAX_EPHEMERAL_KEY_ROTATION_HOURS + ".");
 
-        if (ephemeralKeyRetentionHours != null && ephemeralKeyRetentionHours < 1)
-            failures.add("ephemeralKeyRetentionHours must be at least 1.");
-
-        if (keyFileMaxAgeDays != null
-                && (keyFileMaxAgeDays < KeyRingBuilder.MIN_KEY_FILE_MAX_AGE_DAYS || keyFileMaxAgeDays > KeyRingBuilder.MAX_KEY_FILE_MAX_AGE_DAYS))
-            failures.add("keyFileMaxAgeDays must be between " + KeyRingBuilder.MIN_KEY_FILE_MAX_AGE_DAYS + " and "
-                    + KeyRingBuilder.MAX_KEY_FILE_MAX_AGE_DAYS + ".");
+        if (ephemeralKeyRetentionHours != null && (ephemeralKeyRetentionHours < 1 || ephemeralKeyRetentionHours > MAX_EPHEMERAL_KEY_RETENTION_HOURS))
+            failures.add("ephemeralKeyRetentionHours must be between 1 and " + MAX_EPHEMERAL_KEY_RETENTION_HOURS + ".");
 
         if (disableEphemeralKeyRotation && ephemeralKeyRotationHours != null)
             failures.add("disableEphemeralKeyRotation and ephemeralKeyRotationHours can't both be set: one turns rotation off, the other schedules it.");
 
-        if (failOpenOnRefreshFailure && maxRefreshFailures != null)
-            failures.add("failOpenOnRefreshFailure and maxRefreshFailures can't both be set: one fails open, the other fails closed.");
-
         if (keyFiles.isEmpty() && ephemeralKeys.isEmpty())
             failures.add("At least one key file or ephemeral key is required.");
+
+        if (!keyFiles.isEmpty() && serviceName == null)
+            failures.add("serviceName is required with key files: it names the KEK they are wrapped under.");
+
+        if (ephemeralKeyStorage == EphemeralKeyStorage.NATIVE && !ephemeralKeys.isEmpty() && serviceName == null)
+            failures.add("serviceName is required with native ephemeral keys: it names the KEK they are wrapped under.");
 
         // Counted in first-seen order, so the report lists duplicates in the order they appear.
         var versions = new LinkedHashMap<Integer, Integer>();
@@ -306,8 +265,7 @@ public final class HkdfGuardOptions {
 
     /**
      * Copies every set option onto {@code builder}; unset ones leave the builder's defaults in place.
-     * The caller still supplies the key wrapper, crypto provider factory and (optionally) format
-     * provider, and builds - those are behavior, not something options carry as data. Doesn't
+     * The caller still supplies the crypto provider factory and (optionally) the format provider, and builds - those are behavior, not something options carry as data. Doesn't
      * validate: call {@link #requireValid()} first for one clear report of every problem.
      *
      * @param builder the builder to configure
@@ -321,14 +279,11 @@ public final class HkdfGuardOptions {
         if (serviceName != null)
             builder.withServiceName(serviceName);
 
-        if (keyRefreshInterval != null)
-            builder.withKeyRefreshInterval(keyRefreshInterval);
+        if (algorithm != null)
+            builder.withAlgorithm(algorithm);
 
-        if (maxRefreshFailures != null)
-            builder.withMaxRefreshFailures(maxRefreshFailures);
-
-        if (failOpenOnRefreshFailure)
-            builder.withFailOpenOnRefreshFailure();
+        if (ephemeralKeyStorage != null)
+            builder.withEphemeralKeyStorage(ephemeralKeyStorage);
 
         if (ephemeralKeyRotationHours != null)
             builder.withEphemeralKeyRotation(Duration.ofHours(ephemeralKeyRotationHours));
@@ -339,11 +294,8 @@ public final class HkdfGuardOptions {
         if (ephemeralKeyRetentionHours != null)
             builder.withEphemeralKeyRetention(Duration.ofHours(ephemeralKeyRetentionHours));
 
-        if (keyFileMaxAgeDays != null)
-            builder.withKeyFileMaxAgeDays(keyFileMaxAgeDays);
-
         for (var keyFile : keyFiles)
-            builder.withKeyFile(keyFile.getVersion(), keyFile.getPath());
+            builder.withKeyFile(keyFile.getVersion(), keyFile.getPath(), keyFile.getAlgorithm());
 
         for (var version : ephemeralKeys)
             builder.withEphemeralKey(version);
@@ -375,13 +327,11 @@ public final class HkdfGuardOptions {
         var reader = new Reader(settings, "settings", FIELDS);
         var options = new HkdfGuardOptions();
         options.serviceName = reader.read("serviceName", HkdfGuardOptions::string);
-        options.keyRefreshInterval = reader.read("keyRefreshInterval", HkdfGuardOptions::integer);
-        options.maxRefreshFailures = reader.read("maxRefreshFailures", HkdfGuardOptions::integer);
-        options.failOpenOnRefreshFailure = Boolean.TRUE.equals(reader.read("failOpenOnRefreshFailure", HkdfGuardOptions::bool));
+        options.algorithm = reader.read("algorithm", HkdfGuardOptions::algorithm);
+        options.ephemeralKeyStorage = reader.read("ephemeralKeyStorage", HkdfGuardOptions::storage);
         options.ephemeralKeyRotationHours = reader.read("ephemeralKeyRotationHours", HkdfGuardOptions::integer);
         options.disableEphemeralKeyRotation = Boolean.TRUE.equals(reader.read("disableEphemeralKeyRotation", HkdfGuardOptions::bool));
         options.ephemeralKeyRetentionHours = reader.read("ephemeralKeyRetentionHours", HkdfGuardOptions::integer);
-        options.keyFileMaxAgeDays = reader.read("keyFileMaxAgeDays", HkdfGuardOptions::integer);
         options.setKeyFiles(reader.read("keyFiles", listOf(HkdfGuardOptions::keyFile)));
         options.setEphemeralKeys(reader.read("ephemeralKeys", listOf(HkdfGuardOptions::integer)));
         return options;
@@ -460,6 +410,30 @@ public final class HkdfGuardOptions {
         };
     }
 
+    private static AeadAlgorithm algorithm(Object value, String where) {
+        return switch (value) {
+            case AeadAlgorithm algorithm -> algorithm;
+            case String text -> named(() -> AeadAlgorithm.fromName(text.strip()), where);
+            default -> throw new IllegalArgumentException(where + " must be Aes256Gcm or ChaCha20Poly1305; it is " + describe(value) + ".");
+        };
+    }
+
+    private static EphemeralKeyStorage storage(Object value, String where) {
+        return switch (value) {
+            case EphemeralKeyStorage storage -> storage;
+            case String text -> named(() -> EphemeralKeyStorage.fromName(text.strip()), where);
+            default -> throw new IllegalArgumentException(where + " must be Managed or Native; it is " + describe(value) + ".");
+        };
+    }
+
+    private static <T> T named(java.util.function.Supplier<T> lookup, String where) {
+        try {
+            return lookup.get();
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(where + ": " + e.getMessage(), e);
+        }
+    }
+
     private static KeyFileOptions keyFile(Object value, String where) {
         if (value instanceof KeyFileOptions keyFile)
             return keyFile;
@@ -467,7 +441,7 @@ public final class HkdfGuardOptions {
         var version = reader.read("version", HkdfGuardOptions::integer);
         if (version == null)
             throw new IllegalArgumentException(where + " is missing its version.");
-        return new KeyFileOptions(version, reader.read("path", HkdfGuardOptions::path));
+        return new KeyFileOptions(version, reader.read("path", HkdfGuardOptions::path), reader.read("algorithm", HkdfGuardOptions::algorithm));
     }
 
     private static <T> BiFunction<Object, String, List<T>> listOf(BiFunction<Object, String, T> convert) {
@@ -499,28 +473,26 @@ public final class HkdfGuardOptions {
     public boolean equals(Object other) {
         return other instanceof HkdfGuardOptions that
                 && Objects.equals(serviceName, that.serviceName)
-                && Objects.equals(keyRefreshInterval, that.keyRefreshInterval)
-                && Objects.equals(maxRefreshFailures, that.maxRefreshFailures)
-                && failOpenOnRefreshFailure == that.failOpenOnRefreshFailure
+                && algorithm == that.algorithm
+                && ephemeralKeyStorage == that.ephemeralKeyStorage
                 && Objects.equals(ephemeralKeyRotationHours, that.ephemeralKeyRotationHours)
                 && disableEphemeralKeyRotation == that.disableEphemeralKeyRotation
                 && Objects.equals(ephemeralKeyRetentionHours, that.ephemeralKeyRetentionHours)
-                && Objects.equals(keyFileMaxAgeDays, that.keyFileMaxAgeDays)
                 && keyFiles.equals(that.keyFiles)
                 && ephemeralKeys.equals(that.ephemeralKeys);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(serviceName, keyRefreshInterval, maxRefreshFailures, failOpenOnRefreshFailure, ephemeralKeyRotationHours,
-                disableEphemeralKeyRotation, ephemeralKeyRetentionHours, keyFileMaxAgeDays, keyFiles, ephemeralKeys);
+        return Objects.hash(serviceName, algorithm, ephemeralKeyStorage, ephemeralKeyRotationHours,
+                disableEphemeralKeyRotation, ephemeralKeyRetentionHours, keyFiles, ephemeralKeys);
     }
 
     @Override
     public String toString() {
-        return "HkdfGuardOptions[serviceName=" + serviceName + ", keyRefreshInterval=" + keyRefreshInterval + ", maxRefreshFailures=" + maxRefreshFailures
-                + ", failOpenOnRefreshFailure=" + failOpenOnRefreshFailure + ", ephemeralKeyRotationHours=" + ephemeralKeyRotationHours
+        return "HkdfGuardOptions[serviceName=" + serviceName + , algorithm=" + algorithm + ", ephemeralKeyStorage=" + ephemeralKeyStorage
+                + ", ephemeralKeyRotationHours=" + ephemeralKeyRotationHours
                 + ", disableEphemeralKeyRotation=" + disableEphemeralKeyRotation + ", ephemeralKeyRetentionHours=" + ephemeralKeyRetentionHours
-                + ", keyFileMaxAgeDays=" + keyFileMaxAgeDays + ", keyFiles=" + keyFiles + ", ephemeralKeys=" + ephemeralKeys + "]";
+                + ", keyFiles=" + keyFiles + ", ephemeralKeys=" + ephemeralKeys + "]";
     }
 }

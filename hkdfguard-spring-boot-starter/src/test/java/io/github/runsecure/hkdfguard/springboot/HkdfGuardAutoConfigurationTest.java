@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmCryptoProviderFactoryImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
 import io.github.runsecure.hkdfguard.options.KeyFileOptions;

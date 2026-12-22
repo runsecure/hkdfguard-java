@@ -16,7 +16,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
@@ -217,7 +217,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
 
             @Override
             public void onFailure(Throwable error) {
-                if (isNotFound(KeyWrapperFutures.unwrap(error)))
+                if (isNotFound(FutureUtility.unwrap(error)))
                     read.complete(null); // missing: nothing handed over
                 else
                     read.completeExceptionally(error);

@@ -1,25 +1,17 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
-import io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.abstractions.RefreshFailurePolicy;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
 import io.github.runsecure.hkdfguard.abstractions.ServiceNames;
-import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
-import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -27,41 +19,40 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Builds a {@link KeyRingImpl} from wrapped-DEK files on disk and/or ephemeral keys, suitable for
- * creating once at startup and sharing. One {@link KeyWrapper} is shared by every registered key -
- * it's bound only to a KEK (e.g. a native wrapper's service name), not to any one wrapped payload,
- * so it can reveal any number of different files' DEKs. For each key file, build asks the
- * {@link CryptoProviderFactory} to create a provider bound to that file's wrapped bytes, read through
- * the key wrapper's {@link KeyWrapper#readKeyFileAsync} (so the native wrapper reads it through the
- * native library's own checks on the file and its location); for each
- * ephemeral version, to create one around a fresh DEK generated (and wrapped) at build time. Every
- * provider is wrapped in a {@link DataEncryptionKeyImpl} owned by the ring, and the key refresh
- * interval is passed to the factory as each provider's refresh interval.
+ * Builds a {@link KeyRingImpl} from key files and/or ephemeral keys, suitable for creating once at
+ * startup and sharing. Build asks the {@link CryptoProviderFactory} for one provider per key file -
+ * {@link CryptoProviderFactory#openKeyFileAsync}, with the service name and the file's full path -
+ * and one per ephemeral version: {@link CryptoProviderFactory#createEphemeral}, or
+ * {@link CryptoProviderFactory#createNativeEphemeralAsync} with the service name when
+ * {@link #withEphemeralKeyStorage} is {@link EphemeralKeyStorage#NATIVE}. Java never reads a key
+ * file: each path is made absolute and normalized as a string, and only the native library opens
+ * it. Every provider is wrapped in a {@link DataEncryptionKeyImpl} owned by the ring.
+ * <p>
+ * Each key has one algorithm, resolved at build and never changed: the one given with the key, or
+ * the ring's default ({@link #withAlgorithm}, AES-256-GCM unless set).
  * <p>
  * Key files are rotated by deployment, not here: each release brings its own freshly generated key
  * files. Ephemeral keys are rotated here: a ring with any ephemeral key adds a fresh one as its new
  * current version every {@link #getEphemeralKeyRotationInterval()} (24 hours unless configured
- * otherwise). Rotation adds at the current version + 1, so a ring that rotates must have its
- * highest ephemeral version above every key file - otherwise the first rotation would supersede the
- * key file and new values would be encrypted under a key that does not survive a restart; build
- * refuses that layout unless rotation is turned off with {@link #withoutEphemeralKeyRotation()}.
- * <p>
- * Each key file stops encrypting {@link #getKeyFileMaxAgeDays()} days after it was last written
- * (365 unless configured otherwise), so deploy a new one at a higher version before then; values
- * under an old key file always still decrypt.
+ * otherwise), and early, whenever the current ephemeral key can no longer encrypt. Rotation adds at
+ * the current version + 1, so a ring that rotates must have its highest ephemeral version above
+ * every key file - otherwise the first rotation would supersede the key file and new values would
+ * be encrypted under a key that does not survive a restart; build refuses that layout unless
+ * rotation is turned off with {@link #withoutEphemeralKeyRotation()}.
  */
 public final class KeyRingBuilder {
     /** How often a ring with ephemeral keys adds a fresh one as its current version, unless configured otherwise. */
     public static final Duration DEFAULT_EPHEMERAL_KEY_ROTATION_INTERVAL = Duration.ofHours(24);
 
     /**
-     * Shortest rotation interval {@link #withEphemeralKeyRotation} accepts. Every rotation generates
-     * a key through the KEK and starts another background refresh loop, so rotating faster than
-     * this buys no security and only loads the KMS.
+     * Shortest rotation interval {@link #withEphemeralKeyRotation} accepts. Every rotation creates a key,
+     * through the KEK when ephemeral keys are native, so rotating faster than this buys no security
+     * and only loads the KMS.
      */
     public static final Duration MIN_EPHEMERAL_KEY_ROTATION_INTERVAL = Duration.ofHours(1);
 
@@ -78,74 +69,40 @@ public final class KeyRingBuilder {
     /** Shortest retention {@link #withEphemeralKeyRetention} accepts. */
     public static final Duration MIN_EPHEMERAL_KEY_RETENTION = Duration.ofMinutes(1);
 
-    /**
-     * The refresh-failure policy every built provider gets unless configured otherwise: fail closed
-     * after this many consecutive failed refreshes. With a key refresh interval of 60 that is about
-     * three minutes of KEK outage before the key is zeroed.
-     */
-    public static final int DEFAULT_MAX_REFRESH_FAILURES = RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES;
+    private record KeyFile(String path, AeadAlgorithm algorithm) {
+    }
 
-    /**
-     * How far ahead of this machine's clock a key file's last-modified time may be before the build
-     * refuses it: a day, which allows for a clock set wrong where the file was written, and no more.
-     */
-    public static final Duration MAX_KEY_FILE_CLOCK_SKEW = Duration.ofDays(1);
+    private record EphemeralKey(int version, AeadAlgorithm algorithm) {
+    }
 
-    /**
-     * How many days after it was last written a key file stops encrypting, unless configured
-     * otherwise. AES-GCM with random nonces is safe for about 2^32 encryptions under one key in
-     * total, and a key file outlives the process that counts them, so it is bounded by age instead:
-     * rotate key files by deploying a new one at a higher version. Decryption under an old key file
-     * never stops.
-     */
-    public static final int DEFAULT_KEY_FILE_MAX_AGE_DAYS = 365;
-
-    /** The shortest key-file age {@link #withKeyFileMaxAgeDays} accepts, in days. */
-    public static final int MIN_KEY_FILE_MAX_AGE_DAYS = 1;
-
-    /** The longest key-file age {@link #withKeyFileMaxAgeDays} accepts, in days. */
-    public static final int MAX_KEY_FILE_MAX_AGE_DAYS = 3650;
-
-    /** The fraction of the maximum age after which a warning is logged: 90%, about five weeks of a year. */
-    public static final double KEY_FILE_AGE_WARNING_FRACTION = 0.9;
-
-    // ISO-8601 UTC to the millisecond, as every port writes a timestamp into a message.
-    private static final DateTimeFormatter ISO_MILLIS = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
-
-    private final TreeMap<Integer, Path> keyFiles = new TreeMap<>();
-    private final List<Integer> ephemeralVersions = new ArrayList<>();
-    private KeyWrapper keyWrapper;
+    private final TreeMap<Integer, KeyFile> keyFiles = new TreeMap<>();
+    private final List<EphemeralKey> ephemeralKeys = new ArrayList<>();
     private CryptoProviderFactory cryptoProviderFactory;
     private EncryptedFormatProvider formatProvider = new DefaultFormatProviderImpl();
     private Logger logger;
     private String serviceName;
-    private Integer keyRefreshInterval;
-    private Integer maxRefreshFailures = DEFAULT_MAX_REFRESH_FAILURES;
+    private AeadAlgorithm algorithm = AeadAlgorithm.AES_256_GCM;
+    private EphemeralKeyStorage ephemeralKeyStorage = EphemeralKeyStorage.MANAGED;
     private Duration ephemeralKeyRotationInterval = DEFAULT_EPHEMERAL_KEY_ROTATION_INTERVAL;
     private Duration ephemeralKeyRetention = DEFAULT_EPHEMERAL_KEY_RETENTION;
-    private int keyFileMaxAgeDays = DEFAULT_KEY_FILE_MAX_AGE_DAYS;
-    private Clock clock = Clock.systemUTC();
 
     /** A builder with nothing registered yet, and every default in place. */
     public KeyRingBuilder() {
     }
 
-    /** The service name identifying this ring's KEK, if one was given - for callers to read back. */
+    /** The service name identifying this ring's KEK to the native library, if one was given. */
     public String getServiceName() {
         return serviceName;
     }
 
-    /** Seconds between re-reveals of each key through the KEK; null until set. */
-    public Integer getKeyRefreshInterval() {
-        return keyRefreshInterval;
+    /** The algorithm of every key registered without one, and of none other. Defaults to AES-256-GCM. */
+    public AeadAlgorithm getAlgorithm() {
+        return algorithm;
     }
 
-    /**
-     * Consecutive failed refreshes tolerated before a provider fails closed. Defaults to
-     * {@link #DEFAULT_MAX_REFRESH_FAILURES}; null only after {@link #withFailOpenOnRefreshFailure()}.
-     */
-    public Integer getMaxRefreshFailures() {
-        return maxRefreshFailures;
+    /** Where ephemeral keys' DEKs live. Defaults to {@link EphemeralKeyStorage#MANAGED}. */
+    public EphemeralKeyStorage getEphemeralKeyStorage() {
+        return ephemeralKeyStorage;
     }
 
     /**
@@ -166,37 +123,22 @@ public final class KeyRingBuilder {
     }
 
     /**
-     * Days after a key file was last written that it stops encrypting. Defaults to
-     * {@link #DEFAULT_KEY_FILE_MAX_AGE_DAYS}.
+     * The ring's default algorithm: every key file and ephemeral key registered without its own
+     * algorithm uses it. AES-256-GCM unless set. Every value under a version is encrypted and
+     * decrypted with that version's algorithm.
      */
-    public int getKeyFileMaxAgeDays() {
-        return keyFileMaxAgeDays;
-    }
-
-    /**
-     * Sets how many days (1-3650) after a key file was last written it stops encrypting. Its age is
-     * its last-modified time, so copy key files with their timestamps preserved ({@code cp -p},
-     * {@code rsync -t}); a plain copy resets the clock. A warning is logged at 90% of the age
-     * ({@link #KEY_FILE_AGE_WARNING_FRACTION}); past it, encrypt throws
-     * {@link io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException} and
-     * decryption still works. Only the current version ever encrypts, so only it is reported.
-     * Ephemeral keys have no age limit.
-     *
-     * @throws IllegalArgumentException days is not between {@link #MIN_KEY_FILE_MAX_AGE_DAYS} and
-     *                                  {@link #MAX_KEY_FILE_MAX_AGE_DAYS}
-     */
-    public KeyRingBuilder withKeyFileMaxAgeDays(int days) {
-        if (days < MIN_KEY_FILE_MAX_AGE_DAYS || days > MAX_KEY_FILE_MAX_AGE_DAYS)
-            throw new IllegalArgumentException("keyFileMaxAgeDays must be between " + MIN_KEY_FILE_MAX_AGE_DAYS + " and " + MAX_KEY_FILE_MAX_AGE_DAYS
-                    + "; it is " + days + ".");
-
-        keyFileMaxAgeDays = days;
+    public KeyRingBuilder withAlgorithm(AeadAlgorithm algorithm) {
+        this.algorithm = Objects.requireNonNull(algorithm, "algorithm");
         return this;
     }
 
-    /** Tests only: the wall clock key-file deadlines are checked against. */
-    KeyRingBuilder withClockForTesting(Clock clock) {
-        this.clock = Objects.requireNonNull(clock, "clock");
+    /**
+     * Where ephemeral keys' DEKs live: {@link EphemeralKeyStorage#MANAGED} (the default) in this
+     * process's memory, or {@link EphemeralKeyStorage#NATIVE} inside the native library, which needs
+     * a service name and a factory with a native library.
+     */
+    public KeyRingBuilder withEphemeralKeyStorage(EphemeralKeyStorage storage) {
+        this.ephemeralKeyStorage = Objects.requireNonNull(storage, "storage");
         return this;
     }
 
@@ -256,8 +198,7 @@ public final class KeyRingBuilder {
 
     /**
      * Receives an info entry for every ephemeral key rotation and retirement and an error for every
-     * failed one, and a warning or critical error for a current key file nearing or past its
-     * maximum age; null (the default) for {@link KeyRingImpl}'s own SLF4J logger.
+     * failed one; null (the default) for {@link KeyRingImpl}'s own SLF4J logger.
      */
     public KeyRingBuilder withLogger(Logger logger) {
         this.logger = logger;
@@ -265,8 +206,9 @@ public final class KeyRingBuilder {
     }
 
     /**
-     * The service name identifying this ring's KEK to the native KMS library: 1-128 ASCII letters,
-     * digits or '.', not starting with '.' and without "..".
+     * The service name identifying this ring's KEK to the native library: 1-128 ASCII letters,
+     * digits or '.', not starting with '.' and without "..". Required with key files or native
+     * ephemeral keys.
      *
      * @throws NullPointerException     serviceName is null
      * @throws IllegalArgumentException serviceName breaks a {@link ServiceNames} rule
@@ -278,65 +220,8 @@ public final class KeyRingBuilder {
     }
 
     /**
-     * How often, in seconds, each key is re-revealed through the KEK to confirm the KEK is still
-     * available - 1-300, so a bad value fails here, not at build. A revocation check, not a limit on
-     * how long the DEK stays in memory. Together with {@link #getMaxRefreshFailures()} it sets how
-     * quickly a revoked KEK stops a running process.
-     * <p>
-     * It is also each refresh's deadline: a reveal that takes longer than one interval counts as a
-     * failed refresh, so a hung key wrapper can't keep a revoked KEK's key in use. A short interval
-     * is therefore a short deadline. A TPM-backed KEK can take more than a second to answer, longer
-     * while other processes share the TPM, and a locked macOS keychain stalls the call; under the
-     * default fail-closed policy, that many slow answers in a row suspend the key though the KEK is
-     * healthy. Keep it at 10 seconds or more for TPM-backed keys.
-     *
-     * @throws IllegalArgumentException keyRefreshInterval is not between 1 and 300
-     */
-    public KeyRingBuilder withKeyRefreshInterval(int keyRefreshInterval) {
-        if (keyRefreshInterval < 1 || keyRefreshInterval > 300)
-            throw new IllegalArgumentException("keyRefreshInterval must be between 1 and 300 seconds; it is " + keyRefreshInterval + ".");
-
-        this.keyRefreshInterval = keyRefreshInterval;
-        return this;
-    }
-
-    /**
-     * The refresh-failure policy handed to every provider build creates: after this many
-     * consecutive failed attempts to re-reveal a key, that key's provider fails closed.
-     *
-     * @throws IllegalArgumentException maxRefreshFailures is not between 1 and 100 ({@link RefreshFailurePolicy#MAX_ALLOWED_REFRESH_FAILURES})
-     */
-    public KeyRingBuilder withMaxRefreshFailures(int maxRefreshFailures) {
-        if (maxRefreshFailures < 1 || maxRefreshFailures > RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES)
-            throw new IllegalArgumentException("maxRefreshFailures must be between 1 and " + RefreshFailurePolicy.MAX_ALLOWED_REFRESH_FAILURES
-                    + "; it is " + maxRefreshFailures + ".");
-
-        this.maxRefreshFailures = maxRefreshFailures;
-        return this;
-    }
-
-    /**
-     * Opts out of failing closed: every provider keeps using its last good key no matter how many
-     * refreshes fail, so revoking or losing the KEK never stops a running process. Choose this only
-     * when availability matters more than revocation taking effect, and keep the crypto provider's
-     * error log visible - each failed refresh is logged, the only sign the KEK is gone. The built
-     * ring says so once, as a warning ({@code HkdfGuardLog.FAIL_OPEN_ENABLED}).
-     */
-    public KeyRingBuilder withFailOpenOnRefreshFailure() {
-        maxRefreshFailures = null;
-        return this;
-    }
-
-    /** The key wrapper shared by every registered key. */
-    public KeyRingBuilder withKeyWrapper(KeyWrapper keyWrapper) {
-        this.keyWrapper = keyWrapper;
-        return this;
-    }
-
-    /**
-     * The factory build uses to create each key's provider - once per key file (with the shared key
-     * wrapper and that file's wrapped bytes), once per ephemeral version - e.g.
-     * {@code new AesGcmCryptoProviderFactoryImpl()}.
+     * The factory build uses to create each key's provider - required. A managed factory makes
+     * ephemeral keys only; key files and native ephemeral keys need a native one.
      */
     public KeyRingBuilder withCryptoProviderFactory(CryptoProviderFactory cryptoProviderFactory) {
         this.cryptoProviderFactory = cryptoProviderFactory;
@@ -350,73 +235,122 @@ public final class KeyRingBuilder {
     }
 
     /**
-     * Registers a version whose wrapped DEK will be read from {@code path} when build runs. The
-     * highest version registered across every withKeyFile/withEphemeralKey call becomes the built
-     * ring's current version.
+     * Registers a version whose DEK the native library opens from {@code path} when build runs,
+     * with the ring's default algorithm. The highest version registered across every
+     * withKeyFile/withEphemeralKey call becomes the built ring's current version.
      *
      * @throws IllegalArgumentException a key file is already registered for this version
      */
-    public KeyRingBuilder withKeyFile(int version, Path path) {
+    public KeyRingBuilder withKeyFile(int version, String path) {
+        return withKeyFile(version, path, null);
+    }
+
+    /**
+     * {@link #withKeyFile(int, String)} with the key's own algorithm; null takes the ring's
+     * default. The path is made absolute and normalized as a string at build, and handed to the
+     * factory; Java never reads the file.
+     *
+     * @throws IllegalArgumentException a key file is already registered for this version
+     */
+    public KeyRingBuilder withKeyFile(int version, String path, AeadAlgorithm algorithm) {
         Objects.requireNonNull(path, "path");
-        if (keyFiles.putIfAbsent(version, path) != null)
+        if (keyFiles.putIfAbsent(version, new KeyFile(path, algorithm)) != null)
             throw new IllegalArgumentException("A key file is already registered for version " + version + ".");
         return this;
     }
 
-    /** {@link #withKeyFile(int, Path)} for a path string. */
-    public KeyRingBuilder withKeyFile(int version, String path) {
-        return withKeyFile(version, Path.of(path));
+    /** {@link #withKeyFile(int, String)} for a {@link Path}. */
+    public KeyRingBuilder withKeyFile(int version, Path path) {
+        return withKeyFile(version, Objects.requireNonNull(path, "path").toString(), null);
+    }
+
+    /** {@link #withKeyFile(int, String, AeadAlgorithm)} for a {@link Path}. */
+    public KeyRingBuilder withKeyFile(int version, Path path, AeadAlgorithm algorithm) {
+        return withKeyFile(version, Objects.requireNonNull(path, "path").toString(), algorithm);
     }
 
     /**
-     * Registers a version whose DEK is generated fresh at build time (via the factory's
-     * createEphemeralAsync) and never written to or read from disk - it lives only as long as the
-     * built ring. Unless rotation is turned off, the highest ephemeral version must be above every
-     * key file's version, so rotation never replaces a key file as the current version.
+     * Registers a version whose DEK is generated fresh at build time and never written to or read
+     * from disk - it lives only as long as the built ring - with the ring's default algorithm.
+     * Unless rotation is turned off, the highest ephemeral version must be above every key file's
+     * version, so rotation never replaces a key file as the current version.
      */
     public KeyRingBuilder withEphemeralKey(int version) {
-        ephemeralVersions.add(version);
+        return withEphemeralKey(version, null);
+    }
+
+    /**
+     * {@link #withEphemeralKey(int)} with the key's own algorithm; null takes the ring's default. A
+     * rotation that replaces this version keeps it.
+     */
+    public KeyRingBuilder withEphemeralKey(int version, AeadAlgorithm algorithm) {
+        ephemeralKeys.add(new EphemeralKey(version, algorithm));
         return this;
     }
 
     /**
-     * Reads each registered key file's wrapped bytes, mints each registered ephemeral key, and
-     * returns a populated ring - on a background thread, so the caller never blocks on a key-wrapper
-     * call. If anything fails partway (an unreadable file, an unwrap failure, a duplicate version),
-     * every provider created so far is closed and the future fails with the cause.
+     * Opens each registered key file and mints each registered ephemeral key through the factory,
+     * and returns a populated ring - on a background thread, so the caller never blocks on the
+     * native library. If anything fails partway (a key file that won't open, a duplicate version),
+     * every provider created so far is closed and the future fails with the cause; a factory that
+     * can't make what was asked for fails it with {@link UnsupportedOperationException}.
      *
-     * @throws IllegalStateException no key wrapper, no crypto provider factory, no key refresh
-     *                               interval, or no key files/ephemeral keys were configured; or
-     *                               ephemeral key rotation is on and a key file's version is above
-     *                               every ephemeral version
+     * @throws IllegalStateException no crypto provider factory, or no key files/ephemeral keys were
+     *                               configured; a key file or native ephemeral key is registered
+     *                               without a service name; one key file is registered at two
+     *                               versions; or ephemeral key rotation is on and a key file's
+     *                               version is above every ephemeral version
      */
     public CompletableFuture<KeyRingImpl> buildAsync() {
-        if (keyWrapper == null)
-            throw new IllegalStateException("A key wrapper is required - call withKeyWrapper first.");
         if (cryptoProviderFactory == null)
             throw new IllegalStateException("A crypto provider factory is required - call withCryptoProviderFactory first.");
-        if (keyFiles.isEmpty() && ephemeralVersions.isEmpty())
+        if (keyFiles.isEmpty() && ephemeralKeys.isEmpty())
             throw new IllegalStateException("At least one key file or ephemeral key is required - call withKeyFile or withEphemeralKey first.");
-        if (keyRefreshInterval == null)
-            throw new IllegalStateException("A key refresh interval is required - call withKeyRefreshInterval first.");
-        if (!ephemeralVersions.isEmpty() && ephemeralKeyRotationInterval != null && !keyFiles.isEmpty()) {
-            // Rotation adds at the current version + 1: above a key file, it would make an in-memory
-            // key current and every later encrypt would be lost on restart.
+        if (!keyFiles.isEmpty() && serviceName == null)
+            throw new IllegalStateException("A service name is required with key files - call withServiceName first.");
+        if (ephemeralKeyStorage == EphemeralKeyStorage.NATIVE && !ephemeralKeys.isEmpty() && serviceName == null)
+            throw new IllegalStateException("A service name is required with native ephemeral keys - call withServiceName first.");
+
+        // Made absolute and normalized on the string alone; nothing else is done with the path. One
+        // DEK under two version numbers would be one key counted twice, so the same file at two
+        // versions is refused. This catches a configuration mistake, by the full path as given: it
+        // can't see that a hard link, a copy, or another case names the same DEK, since only the
+        // native library looks at key files. Symbolic links the native library refuses.
+        var resolvedKeyFiles = new TreeMap<Integer, KeyFile>();
+        var versionsByPath = new HashMap<String, Integer>();
+        for (var entry : keyFiles.entrySet()) {
+            var fullPath = Path.of(entry.getValue().path()).toAbsolutePath().normalize().toString();
+            var other = versionsByPath.putIfAbsent(fullPath, entry.getKey());
+            if (other != null)
+                throw new IllegalStateException("Key file '" + fullPath + "' is registered at versions " + other + " and " + entry.getKey()
+                        + "; each key file holds one DEK and belongs at one version.");
+            var keyAlgorithm = entry.getValue().algorithm();
+            resolvedKeyFiles.put(entry.getKey(), new KeyFile(fullPath, keyAlgorithm != null ? keyAlgorithm : algorithm));
+        }
+
+        // Each rotation adds its key at the current version + 1: above a key file, it would make an
+        // in-memory key current and every later encrypt would be lost on restart.
+        if (!ephemeralKeys.isEmpty() && ephemeralKeyRotationInterval != null && !keyFiles.isEmpty()) {
             int highestKeyFile = keyFiles.lastKey();
-            if (highestKeyFile > Collections.max(ephemeralVersions))
+            int highestEphemeral = ephemeralKeys.stream().mapToInt(EphemeralKey::version).max().getAsInt();
+            if (highestKeyFile > highestEphemeral)
                 throw new IllegalStateException("Key file version " + highestKeyFile + " is above every ephemeral version, so the first scheduled "
                         + "rotation would replace it as the current version and new values would be encrypted under a key that does not survive "
                         + "a restart. Register the ephemeral key at a version above every key file, or call withoutEphemeralKeyRotation().");
         }
 
+        var resolvedEphemeralKeys = new ArrayList<EphemeralKey>(ephemeralKeys.size());
+        for (var key : ephemeralKeys)
+            resolvedEphemeralKeys.add(new EphemeralKey(key.version(), key.algorithm() != null ? key.algorithm() : algorithm));
+
         // A snapshot: changing the builder afterwards doesn't change a build in progress.
-        var plan = new Plan(Map.copyOf(new TreeMap<>(keyFiles)), List.copyOf(ephemeralVersions), keyWrapper, cryptoProviderFactory,
-                formatProvider, logger != null ? logger : LoggerFactory.getLogger(KeyRingImpl.class), keyRefreshInterval,
-                maxRefreshFailures, ephemeralKeyRotationInterval, ephemeralKeyRetention, keyFileMaxAgeDays, clock);
+        var plan = new Plan(Map.copyOf(resolvedKeyFiles), List.copyOf(resolvedEphemeralKeys), cryptoProviderFactory, formatProvider,
+                logger != null ? logger : LoggerFactory.getLogger(KeyRingImpl.class), serviceName, ephemeralKeyStorage,
+                ephemeralKeyRotationInterval, ephemeralKeyRetention);
 
         var result = new CompletableFuture<KeyRingImpl>();
-        // A platform thread: the build calls the key wrapper, which may block in native code - that
-        // pins a virtual thread's carrier.
+        // A platform thread: the build may call the native library, which blocks in native code -
+        // that pins a virtual thread's carrier.
         Thread.ofPlatform().daemon().name("hkdfguard-key-ring-build").start(() -> {
             try {
                 result.complete(plan.build());
@@ -427,63 +361,50 @@ public final class KeyRingBuilder {
         return result;
     }
 
-    private record Plan(Map<Integer, Path> keyFiles, List<Integer> ephemeralVersions, KeyWrapper keyWrapper,
-                        CryptoProviderFactory factory, EncryptedFormatProvider formatProvider, Logger logger,
-                        int keyRefreshInterval, Integer maxRefreshFailures, Duration rotationInterval, Duration retention,
-                        int keyFileMaxAgeDays, Clock clock) {
+    private record Plan(Map<Integer, KeyFile> keyFiles, List<EphemeralKey> ephemeralKeys, CryptoProviderFactory factory,
+                        EncryptedFormatProvider formatProvider, Logger logger, String serviceName, EphemeralKeyStorage storage,
+                        Duration rotationInterval, Duration retention) {
 
         KeyRingImpl build() throws Exception {
             var ring = new KeyRingImpl(formatProvider);
             try {
                 for (var keyFile : new TreeMap<>(keyFiles).entrySet()) {
-                    var path = keyFile.getValue();
-                    // Read through the key wrapper: a native KMS reads its own key files, with its
-                    // own checks on who could have written them.
-                    var wrapped = await(keyWrapper.readKeyFileAsync(path));
-                    // Whatever the key wrapper, a wrapped key is never empty and never over the limit.
-                    if (wrapped == null || wrapped.length == 0)
-                        throw new InvalidKeyFileException("Key file '" + keyFile.getValue() + "' is empty.");
-                    if (wrapped.length > WrappedKeyLimits.MAX_BYTES)
-                        throw new InvalidKeyFileException("Key file '" + keyFile.getValue() + "' is larger than " + WrappedKeyLimits.MAX_BYTES
-                                + " bytes (WrappedKeyLimits.MAX_BYTES); a wrapped key never is.");
-                    // Its last-modified time is the key file's age. One from the future would put
-                    // off, or never reach, the age at which the key stops encrypting.
-                    var modified = Files.getLastModifiedTime(path).toInstant();
-                    if (modified.isAfter(clock.instant().plus(MAX_KEY_FILE_CLOCK_SKEW)))
-                        throw new InvalidKeyFileException("Key file '" + keyFile.getValue() + "' was last written " + ISO_MILLIS.format(modified)
-                                + ", which is in the future, so its age (keyFileMaxAgeDays) can't be told. Check this machine's clock, "
-                                + "or deploy the key file again.");
-                    var provider = await(factory.createAsync(keyWrapper, wrapped, keyRefreshInterval, maxRefreshFailures));
-                    addOwned(ring, keyFile.getKey(), provider, keyFileDeadline(keyFile.getKey(), path, modified));
+                    var provider = await(factory.openKeyFileAsync(serviceName, keyFile.getValue().path(), keyFile.getValue().algorithm()));
+                    addOwned(ring, keyFile.getKey(), provider);
                 }
 
-                for (var version : ephemeralVersions) {
-                    var provider = await(factory.createEphemeralAsync(keyWrapper, keyRefreshInterval, maxRefreshFailures));
-                    addOwned(ring, version, provider, null);
+                if (!ephemeralKeys.isEmpty()) {
+                    // Each rotation, scheduled or early, creates its key exactly as an ephemeral
+                    // version below is created, with the algorithm of the version it replaces.
+                    Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey = keyAlgorithm -> createEphemeral(keyAlgorithm)
+                            .thenApply(provider -> (DataEncryptionKey) new DataEncryptionKeyImpl(provider));
+                    ring.configureEphemeralKeyCreation(createKey, logger);
+
+                    for (var ephemeral : ephemeralKeys) {
+                        var provider = await(createEphemeral(ephemeral.algorithm()));
+                        var key = addOwned(ring, ephemeral.version(), provider);
+                        ring.trackEphemeralKey(ephemeral.version(), key);
+                    }
+
+                    ring.configureEphemeralKeyRetention(retention, ephemeralKeys.stream().map(EphemeralKey::version).toList());
+                    if (rotationInterval != null)
+                        ring.startEphemeralKeyRotation(rotationInterval);
                 }
-
-                // Report a current key file already nearing or past its age now, not at its first
-                // encrypt. A superseded key file never encrypts, so it is never reported.
-                if (ring.find(ring.getCurrentVersion()).orElse(null) instanceof DataEncryptionKeyImpl current)
-                    current.checkDeadline(clock.instant());
-
-                if (!ephemeralVersions.isEmpty() && rotationInterval != null) {
-                    // Each rotation creates its key exactly as an ephemeral version above was created.
-                    ring.configureEphemeralKeyRetention(retention, ephemeralVersions);
-                    ring.startEphemeralKeyRotation(rotationInterval, () -> factory
-                            .createEphemeralAsync(keyWrapper, keyRefreshInterval, maxRefreshFailures)
-                            .thenApply(provider -> (DataEncryptionKey) new DataEncryptionKeyImpl(provider)), logger);
-                }
-
-                // Whoever reads the log should know, before the first refresh fails, that one won't
-                // stop anything - the setting may have come from configuration.
-                if (maxRefreshFailures == null)
-                    HkdfGuardLog.failOpenEnabled(logger);
 
                 return ring;
             } catch (Exception e) {
                 ring.close();
                 throw e;
+            }
+        }
+
+        private CompletableFuture<CryptoProvider> createEphemeral(AeadAlgorithm keyAlgorithm) {
+            if (storage == EphemeralKeyStorage.NATIVE)
+                return factory.createNativeEphemeralAsync(serviceName, keyAlgorithm);
+            try {
+                return CompletableFuture.completedFuture(factory.createEphemeral(keyAlgorithm));
+            } catch (RuntimeException e) {
+                return CompletableFuture.failedFuture(e);
             }
         }
 
@@ -497,24 +418,11 @@ public final class KeyRingBuilder {
             }
         }
 
-        /** When the key file at {@code path}, last written at {@code modified}, stops encrypting, and who hears about it. */
-        private EncryptionDeadline keyFileDeadline(int version, Path path, Instant modified) {
-            var maxAge = Duration.ofDays(keyFileMaxAgeDays);
-            var refuseAt = modified.plus(maxAge);
-            // 90% of whole days is a whole number of milliseconds, so this is exact.
-            var warnAt = modified.plusMillis(Math.round(maxAge.toMillis() * KEY_FILE_AGE_WARNING_FRACTION));
-            var reason = "Key file '" + path + "' (version " + version + ") was last written " + ISO_MILLIS.format(modified) + ", more than "
-                    + keyFileMaxAgeDays + " days ago (keyFileMaxAgeDays), so it no longer encrypts: AES-GCM is only safe for a bounded number of "
-                    + "encryptions under one key. Deploy a new key file at a higher version; values under this one still decrypt.";
-            return new EncryptionDeadline(warnAt, refuseAt, reason,
-                    () -> HkdfGuardLog.keyFileAgeWarning(logger, version, path.toString(), refuseAt),
-                    () -> HkdfGuardLog.keyFileExpired(logger, version, path.toString()));
-        }
-
-        private void addOwned(KeyRingImpl ring, int version, CryptoProvider provider, EncryptionDeadline deadline) {
-            var key = new DataEncryptionKeyImpl(provider, deadline, clock);
+        private static DataEncryptionKeyImpl addOwned(KeyRingImpl ring, int version, CryptoProvider provider) {
+            var key = new DataEncryptionKeyImpl(provider);
             try {
                 ring.add(version, key);
+                return key;
             } catch (RuntimeException e) {
                 key.close();
                 throw e;

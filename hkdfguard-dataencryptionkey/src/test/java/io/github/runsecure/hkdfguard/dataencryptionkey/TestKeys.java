@@ -1,25 +1,20 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderFactoryImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicInteger;
 
-/** Shared test doubles: a fixed-key wrapper, a recording provider factory, and helpers. */
+/** Shared test doubles: real managed keys, keys over a chosen DEK, a recording factory, and helpers. */
 final class TestKeys {
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -36,9 +31,19 @@ final class TestKeys {
         return s.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** A real AES-256-GCM key over a fixed random DEK. */
+    /** A real managed AES-256-GCM key over a fresh random DEK. */
     static DataEncryptionKeyImpl newKey() {
-        return new DataEncryptionKeyImpl(Futures.await(AesGcmCryptoProviderImpl.createAsync(new FakeKeyWrapper(randomKey()), utf8("wrapped"), 60)));
+        return newKey(AeadAlgorithm.AES_256_GCM);
+    }
+
+    /** A real managed key of {@code algorithm} over a fresh random DEK. */
+    static DataEncryptionKeyImpl newKey(AeadAlgorithm algorithm) {
+        return new DataEncryptionKeyImpl(InMemoryCryptoProvider.create(algorithm));
+    }
+
+    /** A key of {@code algorithm} over the given DEK (see {@link DekCryptoProvider}). */
+    static DataEncryptionKeyImpl dekKey(AeadAlgorithm algorithm, byte[] dek) {
+        return new DataEncryptionKeyImpl(new DekCryptoProvider(algorithm, dek));
     }
 
     /** Runs {@code body} with the shared DataProtection sensitive-logging flag set, restoring it after. */
@@ -52,123 +57,71 @@ final class TestKeys {
         }
     }
 
-    /**
-     * A KeyWrapper that always reveals/generates the same fixed key, counting calls - isolates
-     * key-ring tests from native KMS machinery while still exercising real AES-GCM.
-     */
-    static class FakeKeyWrapper implements KeyWrapper {
-        private final byte[] key;
-        final AtomicInteger unwrapCallCount = new AtomicInteger();
-        final AtomicInteger generateAndWrapCallCount = new AtomicInteger();
-        volatile RuntimeException throwOnUnwrap;
-
-        FakeKeyWrapper(byte[] key) {
-            this.key = key;
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            throw new UnsupportedOperationException("FakeKeyWrapper only reveals.");
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            unwrapCallCount.incrementAndGet();
-            var failure = throwOnUnwrap;
-            if (failure != null)
-                throw failure;
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        // Test double: plain file I/O. A real key wrapper must refuse a key file another account could
-        // have written or replaced (the native one reads through hkdfguard_open_file).
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(java.nio.file.Path path) {
-            try {
-                return CompletableFuture.completedFuture(java.nio.file.Files.readAllBytes(path));
-            } catch (java.io.IOException | RuntimeException e) {
-                return CompletableFuture.failedFuture(e);
-            }
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            generateAndWrapCallCount.incrementAndGet();
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
+    /** One call to {@link CryptoProviderFactory#openKeyFileAsync} or {@link CryptoProviderFactory#createNativeEphemeralAsync}. */
+    record NativeCall(String serviceName, String path, AeadAlgorithm algorithm) {
     }
 
     /**
-     * Delegates to a real AES-GCM factory (so callers get working providers) while recording the
-     * arguments of every call.
+     * Stands in for a native factory: "opens" a key file as a key over the DEK registered for its
+     * full path (a fresh random one otherwise), and makes ephemeral keys, managed or "native",
+     * over fresh DEKs - recording every call. Never touches the file system.
      */
     static class RecordingCryptoProviderFactory implements CryptoProviderFactory {
-        private final AesGcmCryptoProviderFactoryImpl inner = new AesGcmCryptoProviderFactoryImpl();
-
-        final List<Integer> createExpirySecondsCalls = new CopyOnWriteArrayList<>();
-        final List<Integer> createEphemeralExpirySecondsCalls = new CopyOnWriteArrayList<>();
-        final List<CryptoProvider> createdProviders = new CopyOnWriteArrayList<>();
-        final List<Integer> maxRefreshFailuresCalls = new CopyOnWriteArrayList<>();
-        /** A copy of each wrapped payload createAsync received (the provider zeroes the original on close). */
-        final List<byte[]> createdWrapped = new CopyOnWriteArrayList<>();
+        final Map<String, byte[]> keyFileDeks = new ConcurrentHashMap<>();
+        final List<NativeCall> openKeyFileCalls = new CopyOnWriteArrayList<>();
+        final List<NativeCall> createNativeEphemeralCalls = new CopyOnWriteArrayList<>();
+        final List<AeadAlgorithm> createEphemeralCalls = new CopyOnWriteArrayList<>();
+        final List<DekCryptoProvider> createdProviders = new CopyOnWriteArrayList<>();
+        /** Encryptions each ephemeral key allows before refusing; unlimited by default. */
+        volatile int ephemeralEncryptLimit = Integer.MAX_VALUE;
+        /** Encryptions each key file allows before refusing; unlimited by default. */
+        volatile int keyFileEncryptLimit = Integer.MAX_VALUE;
+        /** When set, every createNativeEphemeralAsync returns it, e.g. a future that never completes. */
+        volatile CompletableFuture<CryptoProvider> nativePending;
+        /** When set, opening any key file fails with it. */
+        volatile RuntimeException openFailure;
+        /** When set, creating any ephemeral key fails with it. */
+        volatile RuntimeException ephemeralFailure;
 
         @Override
-        public CompletableFuture<CryptoProvider> createAsync(KeyWrapper wrapper, byte[] wrapped, int expirySeconds, Integer maxRefreshFailures) {
-            createExpirySecondsCalls.add(expirySeconds);
-            maxRefreshFailuresCalls.add(maxRefreshFailures);
-            createdWrapped.add(wrapped.clone());
-            return inner.createAsync(wrapper, wrapped, expirySeconds, maxRefreshFailures).thenApply(this::record);
+        public CompletableFuture<CryptoProvider> openKeyFileAsync(String serviceName, String keyFilePath, AeadAlgorithm algorithm) {
+            openKeyFileCalls.add(new NativeCall(serviceName, keyFilePath, algorithm));
+            var failure = openFailure;
+            if (failure != null)
+                return CompletableFuture.failedFuture(failure);
+            var dek = keyFileDeks.getOrDefault(keyFilePath, randomKey());
+            return CompletableFuture.completedFuture(record(new DekCryptoProvider(algorithm, dek, keyFileEncryptLimit)));
         }
 
         @Override
-        public CompletableFuture<CryptoProvider> createEphemeralAsync(KeyWrapper wrapper, int expirySeconds, Integer maxRefreshFailures) {
-            createEphemeralExpirySecondsCalls.add(expirySeconds);
-            maxRefreshFailuresCalls.add(maxRefreshFailures);
-            return inner.createEphemeralAsync(wrapper, expirySeconds, maxRefreshFailures).thenApply(this::record);
+        public CompletableFuture<CryptoProvider> createNativeEphemeralAsync(String serviceName, AeadAlgorithm algorithm) {
+            createNativeEphemeralCalls.add(new NativeCall(serviceName, null, algorithm));
+            var pending = nativePending;
+            if (pending != null)
+                return pending;
+            var failure = ephemeralFailure;
+            if (failure != null)
+                return CompletableFuture.failedFuture(failure);
+            return CompletableFuture.completedFuture(record(new DekCryptoProvider(algorithm, randomKey(), ephemeralEncryptLimit)));
         }
 
-        private CryptoProvider record(CryptoProvider provider) {
+        @Override
+        public CryptoProvider createEphemeral(AeadAlgorithm algorithm) {
+            createEphemeralCalls.add(algorithm);
+            var failure = ephemeralFailure;
+            if (failure != null)
+                throw failure;
+            return record(new DekCryptoProvider(algorithm, randomKey(), ephemeralEncryptLimit));
+        }
+
+        private DekCryptoProvider record(DekCryptoProvider provider) {
             createdProviders.add(provider);
             return provider;
         }
     }
 
-    /** A UTC clock that stands still until a test moves it. Thread-safe. */
-    static final class MutableClock extends Clock {
-        private volatile Instant now;
-
-        MutableClock(Instant now) {
-            this.now = now;
-        }
-
-        void advance(Duration by) {
-            now = now.plus(by);
-        }
-
-        void set(Instant instant) {
-            now = instant;
-        }
-
-        @Override
-        public Instant instant() {
-            return now;
-        }
-
-        @Override
-        public ZoneId getZone() {
-            return ZoneOffset.UTC;
-        }
-
-        @Override
-        public Clock withZone(ZoneId zone) {
-            throw new UnsupportedOperationException();
-        }
-    }
-
     /** A key that does nothing, records whether it was closed, and can fail to close. */
-    static final class TrackingKey implements DataEncryptionKey, AutoCloseable {
+    static final class TrackingKey extends NonClosableKey implements AutoCloseable {
         volatile boolean closed;
         final boolean throwOnClose;
 
@@ -181,26 +134,6 @@ final class TestKeys {
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext) {
-            return new byte[0];
-        }
-
-        @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            return new byte[0];
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            return 0;
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
-            return 0;
-        }
-
-        @Override
         public void close() {
             closed = true;
             if (throwOnClose)
@@ -209,24 +142,24 @@ final class TestKeys {
     }
 
     /** A key with no close at all. */
-    static final class NonClosableKey implements DataEncryptionKey {
+    static class NonClosableKey implements DataEncryptionKey {
         @Override
-        public byte[] encrypt(byte[] plaintext) {
-            return new byte[0];
+        public AeadAlgorithm getAlgorithm() {
+            return AeadAlgorithm.AES_256_GCM;
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            return new byte[0];
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
             return 0;
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
+        public int getValueBufferLength(int plaintextLength) {
+            return 0;
+        }
+
+        @Override
+        public int decrypt(byte[] value, byte[] aad, byte[] result) {
             return 0;
         }
     }

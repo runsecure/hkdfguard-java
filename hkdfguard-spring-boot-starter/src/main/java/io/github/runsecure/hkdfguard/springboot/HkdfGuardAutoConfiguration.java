@@ -4,7 +4,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmCryptoProviderFactoryImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
@@ -44,7 +44,7 @@ import org.springframework.util.StringUtils;
  * startup, unless the application declares its own {@link KeyRing}: key files that are configured
  * but never loaded would otherwise go unnoticed until the first decrypt.</li>
  * <li>The key wrapper is the native {@code NativeHkdfKeyWrapperV1Impl} for the configured service
- * when hkdfguard-keywrapping-v1 is available (Java 25, run with
+ * when hkdfguard-native-interop is available (Java 25, run with
  * {@code --enable-native-access=ALL-UNNAMED}); the crypto provider factory is AES-256-GCM; the
  * format provider is the ring's default.</li>
  * </ul>
@@ -61,7 +61,7 @@ public class HkdfGuardAutoConfiguration {
 
     private static final int MAX_PROPERTIES_SHOWN = 10;
 
-    static final String NATIVE_KEY_WRAPPER_CLASS = "io.github.runsecure.hkdfguard.keywrapping.v1.NativeHkdfKeyWrapperV1Impl";
+    static final String NATIVE_KEY_WRAPPER_CLASS = "io.github.runsecure.hkdfguard.nativelib.interop.NativeHkdfKeyWrapperV1Impl";
 
     /** Created by Spring; applications don't construct it. */
     public HkdfGuardAutoConfiguration() {
@@ -139,7 +139,7 @@ public class HkdfGuardAutoConfiguration {
     /**
      * The native KMS wrapper for {@code hkdfguard.service-name}. Created by name: this starter
      * targets Java 21 and the native wrapper needs Java 25, so on an older runtime (or without
-     * hkdfguard-keywrapping-v1) its class doesn't load and this bean is skipped.
+     * hkdfguard-native-interop) its class doesn't load and this bean is skipped.
      *
      * @param options the bound options, naming the service
      * @param context supplies the application's class loader
@@ -188,7 +188,7 @@ public class HkdfGuardAutoConfiguration {
 
         var wrapper = keyWrapper.getIfAvailable();
         if (wrapper == null)
-            throw new IllegalStateException("hkdfguard.service-name is set, but there is no KeyWrapper. Add hkdfguard-keywrapping-v1 and run on Java 25 "
+            throw new IllegalStateException("hkdfguard.service-name is set, but there is no KeyWrapper. Add hkdfguard-native-interop and run on Java 25 "
                     + "with --enable-native-access=ALL-UNNAMED, or declare a KeyWrapper bean.");
 
         var builder = options.applyTo(new KeyRingBuilder()).withKeyWrapper(wrapper).withCryptoProviderFactory(factory);

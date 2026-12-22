@@ -3,7 +3,7 @@ package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
@@ -565,7 +565,7 @@ public final class VaultHttp {
             Thread.currentThread().interrupt();
             throw interrupted.get();
         } catch (ExecutionException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)

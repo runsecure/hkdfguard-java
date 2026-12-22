@@ -25,8 +25,7 @@
     </dependency>
 
     <!-- The Google client has one transport built in (gRPC over a shaded copy of Netty, which puts
-         no Netty classes of its own on the class path), so nothing is excluded, as with
-         hkdfguard-keywrapping-googlekms. -->
+         no Netty classes of its own on the class path), so nothing is excluded. -->
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-secretmanager</artifactId>
@@ -60,7 +59,7 @@
   <build>
     <plugins>
       <!-- No module descriptor: google-cloud-secretmanager, gax and the Secret Manager protos name no
-           module, as with hkdfguard-keywrapping-googlekms. The jar names its module, so an
+           module. The jar names its module, so an
            application on the module path can still require it as an automatic module. -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

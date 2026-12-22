@@ -397,9 +397,11 @@ class AesGcmPipelineDataProtectorImplTest {
     void theStoredValue_IsNonceCiphertextAndTag_ForThePlaintextsUtf8Bytes() {
         try (var protector = create()) {
             var formatted = protector.encrypt("héllo", ID);
-            var ciphertext = new TestFormatProvider().parse(formatted).value();
+            var value = new TestFormatProvider().parse(formatted).value();
 
-            assertEquals(12 + "héllo".getBytes(StandardCharsets.UTF_8).length + 16, ciphertext.length);
+            // The value form: canonical base64 of nonce, ciphertext and tag.
+            assertEquals(12 + "héllo".getBytes(StandardCharsets.UTF_8).length + 16, java.util.Base64.getDecoder().decode(value).length);
+            assertTrue(io.github.runsecure.hkdfguard.abstractions.AeadValue.isCanonical(value));
         }
     }
 }

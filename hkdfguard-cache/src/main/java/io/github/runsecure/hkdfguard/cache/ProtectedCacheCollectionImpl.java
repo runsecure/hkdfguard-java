@@ -1,6 +1,6 @@
 package io.github.runsecure.hkdfguard.cache;
 
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.ComponentTelemetry;
@@ -109,7 +109,7 @@ public final class ProtectedCacheCollectionImpl implements ProtectedReadOnlyCach
         askNext(sources.iterator(), decrypt, written -> written > 0, 0, decrypted);
         decrypted.whenComplete((written, error) -> {
             if (error != null)
-                ComponentTelemetry.recordException(span, KeyWrapperFutures.unwrap(error));
+                ComponentTelemetry.recordException(span, FutureUtility.unwrap(error));
             span.end();
         });
         return decrypted;
@@ -134,13 +134,13 @@ public final class ProtectedCacheCollectionImpl implements ProtectedReadOnlyCach
             return;
         }
 
-        KeyWrapperFutures.cancelling(result, answer);
+        FutureUtility.cancelling(result, answer);
         // Whatever goes wrong here must complete result: an exception thrown from this callback
         // would be swallowed, and the lookup would never complete.
         answer.whenComplete((value, error) -> {
             try {
                 if (error != null)
-                    result.completeExceptionally(KeyWrapperFutures.unwrap(error));
+                    result.completeExceptionally(FutureUtility.unwrap(error));
                 else if (value == null)
                     result.completeExceptionally(new NullPointerException("A source completed its lookup with null."));
                 else if (matches.test(value))

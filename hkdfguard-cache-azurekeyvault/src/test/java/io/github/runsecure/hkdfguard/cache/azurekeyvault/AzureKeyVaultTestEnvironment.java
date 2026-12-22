@@ -15,8 +15,8 @@ import org.junit.jupiter.api.Assumptions;
  * {@link #SECRET_ID_VARIABLE} is set. Once it is, a failing call - or a value that isn't a secret
  * identifier - is a test failure, never a silent pass.
  * <p>
- * It is read from the environment, else from {@link #SETTINGS_FILE} at the repository root - the
- * same local file, ignored by git, that hkdfguard-keywrapping-azurekeyvault's tests read. It names a
+ * It is read from the environment, else from {@link #SETTINGS_FILE} at the repository root, a
+ * local file ignored by git. It names a
  * secret only; DefaultAzureCredential signs in with az login, so no credential ever goes in it.
  */
 final class AzureKeyVaultTestEnvironment {

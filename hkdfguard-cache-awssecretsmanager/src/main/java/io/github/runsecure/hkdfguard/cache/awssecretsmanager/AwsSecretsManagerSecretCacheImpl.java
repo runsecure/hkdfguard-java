@@ -3,7 +3,7 @@ package io.github.runsecure.hkdfguard.cache.awssecretsmanager;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
@@ -126,7 +126,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
         try {
             fetchAsync(name, value).join();
         } catch (CompletionException | CancellationException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)
@@ -152,7 +152,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
+        return FutureUtility.cancelling(call.handle((response, error) -> {
             if (error == null) {
                 ensureCaptured(capture, response);
                 ensureNamed(name, response);
@@ -165,7 +165,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
             if (refused != null)
                 throw refused;
 
-            var cause = KeyWrapperFutures.unwrap(error);
+            var cause = FutureUtility.unwrap(error);
             if (cause instanceof ResourceNotFoundException)
                 return null;
             if (cause instanceof RuntimeException runtime)

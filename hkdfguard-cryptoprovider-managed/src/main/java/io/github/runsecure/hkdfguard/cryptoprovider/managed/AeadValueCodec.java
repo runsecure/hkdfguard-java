@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import java.util.Objects;
 
 /**
@@ -50,7 +51,10 @@ final class AeadValueCodec {
      * Decodes {@code value} strictly and decrypts it into {@code result}.
      *
      * @return the plaintext's length, or -1 when the session was closed, having done nothing
-     * @throws IllegalArgumentException value isn't a canonical value, or result is too small
+     * @throws IllegalArgumentException value isn't a canonical value, or result is too small; result
+     *                                  untouched
+     * @throws CryptographicException   the value failed authentication (an
+     *                                  AuthenticationTagMismatchException) or decryption; result zeroed
      */
     static int tryOpen(AeadCryptoSession session, byte[] value, byte[] aad, byte[] result) {
         Objects.requireNonNull(value, "value");
@@ -64,6 +68,11 @@ final class AeadValueCodec {
         try {
             AeadValue.tryDecode(value, sealed);
             return session.tryDecrypt(sealed, aad, result);
+        } catch (CryptographicException e) {
+            // The contract: on a failed decryption nothing is left in result, not only where the
+            // cipher had written. (An argument refused earlier leaves result as it was.)
+            ArrayUtility.zeroMemory(result);
+            throw e;
         } finally {
             ArrayUtility.zeroMemory(sealed);
         }

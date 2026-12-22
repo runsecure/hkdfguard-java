@@ -2,7 +2,7 @@ package io.github.runsecure.hkdfguard.cache;
 
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
@@ -382,7 +382,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         fetched.whenComplete((ignored, error) -> {
             try {
                 if (error != null) {
-                    var cause = KeyWrapperFutures.unwrap(error);
+                    var cause = FutureUtility.unwrap(error);
                     fail(sink, span, cause);
                     populated.completeExceptionally(new CompletionException(cause));
                 } else {
@@ -394,7 +394,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
                 span.end();
             }
         });
-        return KeyWrapperFutures.cancelling(populated, fetched);
+        return FutureUtility.cancelling(populated, fetched);
     }
 
     private void logPopulate(Span span, String secretName) {
@@ -434,7 +434,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
 
     // A failure rethrown on the thread that waited for it.
     private static RuntimeException propagate(Throwable failure) {
-        var cause = KeyWrapperFutures.unwrap(failure);
+        var cause = FutureUtility.unwrap(failure);
         if (cause instanceof RuntimeException runtime)
             return runtime;
         if (cause instanceof Error error)

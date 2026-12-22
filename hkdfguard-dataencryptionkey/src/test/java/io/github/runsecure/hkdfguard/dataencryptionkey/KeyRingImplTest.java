@@ -174,9 +174,9 @@ class KeyRingImplTest {
         volatile boolean parseCalled;
 
         @Override
-        public String format(KeyTrackingValue value) {
+        public String format(int keyVersion, byte[] value, int length) {
             formatCalled = true;
-            return inner.format(value);
+            return inner.format(keyVersion, value, length);
         }
 
         @Override

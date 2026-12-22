@@ -1,15 +1,13 @@
 package io.github.runsecure.hkdfguard.integration.configurationresolver;
 
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.OptionalInt;
@@ -19,16 +17,12 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** A real key ring, and plain-text sources that count what they are asked. */
 final class TestSources {
-    private static final SecureRandom RANDOM = new SecureRandom();
-
     private TestSources() {
     }
 
     /** A ring holding one real AES-256-GCM key as version 1, its current version. */
     static KeyRingImpl ring() {
-        var dek = new byte[32];
-        RANDOM.nextBytes(dek);
-        var provider = AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(dek), "wrapped".getBytes(StandardCharsets.UTF_8), 60).join();
+        var provider = InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM);
         var ring = new KeyRingImpl(new DefaultFormatProviderImpl());
         ring.add(1, new DataEncryptionKeyImpl(provider));
         return ring;
@@ -198,36 +192,6 @@ final class TestSources {
         protected OptionalInt findByteCount(String key) {
             var value = values.get(key);
             return value == null ? OptionalInt.empty() : OptionalInt.of(value.getBytes(StandardCharsets.UTF_8).length);
-        }
-    }
-
-    /** A KeyWrapper that always reveals the same fixed key. */
-    private static final class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key;
-
-        FixedKeyWrapper(byte[] key) {
-            this.key = key;
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(Path path) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            throw new UnsupportedOperationException();
         }
     }
 }

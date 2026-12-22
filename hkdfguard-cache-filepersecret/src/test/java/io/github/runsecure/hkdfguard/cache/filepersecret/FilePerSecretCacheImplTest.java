@@ -7,14 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
@@ -77,7 +76,7 @@ class FilePerSecretCacheImplTest {
     }
 
     private static DataEncryptionKey newKey() {
-        return new DataEncryptionKeyImpl(await(AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(random(32)), "wrapped".getBytes(StandardCharsets.UTF_8), 60)));
+        return new DataEncryptionKeyImpl(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM));
     }
 
     private KeyRingImpl newRing() {
@@ -422,7 +421,7 @@ class FilePerSecretCacheImplTest {
     @Test
     void aValueUnderAKeyVersionTheRingDoesntHold_Throws() throws IOException {
         var ring = newRing();
-        Files.writeString(folder().resolve("item"), new DefaultFormatProviderImpl().format(new KeyTrackingValue(7, random(40))));
+        Files.writeString(folder().resolve("item"), new DefaultFormatProviderImpl().format(7, Base64.getEncoder().encode(random(40))));
 
         var cache = createCache(ring);
         assertThrows(NoSuchElementException.class, () -> cache.decrypt("item", new byte[64]));
@@ -528,35 +527,5 @@ class FilePerSecretCacheImplTest {
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new byte[16]));
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new char[16]));
         assertThrows(NullPointerException.class, () -> cache.findMaxDecryptedLength(null));
-    }
-
-    /** A KeyWrapper that always reveals the same fixed key. */
-    private static final class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key;
-
-        FixedKeyWrapper(byte[] key) {
-            this.key = key;
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(Path path) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            throw new UnsupportedOperationException();
-        }
     }
 }

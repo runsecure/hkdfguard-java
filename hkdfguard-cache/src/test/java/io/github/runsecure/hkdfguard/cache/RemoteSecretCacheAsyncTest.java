@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import java.util.Arrays;
 import java.util.List;
@@ -56,7 +56,7 @@ class RemoteSecretCacheAsyncTest {
         cache.onFetchAsync = (name, sink) -> {
             gate.started().complete(null);
             var fetched = gate.release().thenRun(() -> sink.setText(value));
-            return KeyWrapperFutures.cancelling(fetched, gate.release());
+            return FutureUtility.cancelling(fetched, gate.release());
         };
         return gate;
     }

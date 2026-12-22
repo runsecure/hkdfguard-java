@@ -304,6 +304,8 @@ final class AeadCryptoSession implements AutoCloseable {
             return written;
         } catch (InvalidCipherTextException e) {
             ArrayUtility.zeroMemory(result, 0, resultLength);
+            // The fixed message, as for every other tag mismatch: DataProtectorImpl reports a value
+            // naming an unregistered version with the same one, so the two can't be told apart.
             throw new AuthenticationTagMismatchException(e);
         } catch (IllegalStateException e) {
             ArrayUtility.zeroMemory(result, 0, resultLength);

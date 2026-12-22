@@ -2,7 +2,7 @@ package io.github.runsecure.hkdfguard.integration.configurationresolver;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
@@ -377,7 +377,7 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
         });
         decrypted.whenComplete((written, error) -> {
             if (error != null)
-                ComponentTelemetry.recordException(span, KeyWrapperFutures.unwrap(error));
+                ComponentTelemetry.recordException(span, FutureUtility.unwrap(error));
             span.end();
         });
         return decrypted;

@@ -1,8 +1,10 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
+import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
@@ -28,6 +30,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 
@@ -42,8 +45,7 @@ import org.slf4j.Logger;
  * out of sync with what's registered.
  * <p>
  * The ring owns every key added to it: close closes each one that is {@link AutoCloseable} (e.g.
- * {@link DataEncryptionKeyImpl}, which in turn stops its provider's background refresh and zeroes
- * its key).
+ * {@link DataEncryptionKeyImpl}, which in turn closes its provider, zeroing its key).
  * <p>
  * A ring built with ephemeral keys also rotates its encryption key on a schedule (see
  * {@link KeyRingBuilder#withEphemeralKeyRotation}): every interval it generates a fresh ephemeral
@@ -67,8 +69,29 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile long currentVersion = NO_CURRENT_VERSION;
 
-    // Rotation and retention state. Only the single rotation loop (or a test driving one rotation
-    // at a time) touches these after construction.
+    // Ephemeral key creation, shared by the schedule and early rotation, given the algorithm of the
+    // version being replaced; null on a ring without ephemeral keys, which therefore never rotates.
+    private volatile Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createEphemeralKey;
+    private volatile Logger rotationLogger;
+
+    // One rotation at a time, whatever started it: the retention state below is the rotation's alone.
+    private final ReentrantLock rotationGate = new ReentrantLock();
+
+    // Early rotation: at most one in flight, at most one start per earlyRotationMinimumGap, none
+    // once close has begun. Guarded by earlyRotationLock.
+    private final Object earlyRotationLock = new Object();
+    private Thread earlyRotationThread;
+    private long lastEarlyRotationStart;
+    private boolean earlyRotationStarted;
+
+    /**
+     * The shortest time between the starts of two early rotations (one minute): a burst of refused
+     * encrypts starts one rotation, and a key that keeps failing doesn't load the KEK. Tests set it.
+     */
+    volatile Duration earlyRotationMinimumGap = Duration.ofMinutes(1);
+
+    // Rotation and retention state. Only one rotation at a time (under rotationGate), or a test
+    // driving one rotation at a time, touches these after construction.
     private Thread rotationThread;
     private volatile boolean rotationStopping;
     private Duration ephemeralKeyRotationInterval;
@@ -110,17 +133,95 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     }
 
     /**
-     * Starts the scheduled rotation: every {@code interval}, create a key with {@code createKey} and
-     * add it at the current version + 1. Called once, by KeyRingBuilder.
+     * Enables rotation, scheduled or early: {@code createKey} makes each new ephemeral key, given the
+     * algorithm of the version it replaces. Called once, by KeyRingBuilder, on a ring with ephemeral
+     * keys, before any of them is tracked.
      */
-    void startEphemeralKeyRotation(Duration interval, Supplier<CompletableFuture<DataEncryptionKey>> createKey, Logger logger) {
+    void configureEphemeralKeyCreation(Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger) {
+        rotationLogger = logger;
+        createEphemeralKey = Objects.requireNonNull(createKey, "createKey");
+    }
+
+    /**
+     * Marks {@code key}, registered at {@code version}, as ephemeral: if an encrypt under it is
+     * refused while it is current, the ring rotates early. Keys that aren't a DataEncryptionKeyImpl
+     * can't report, and are left alone.
+     */
+    void trackEphemeralKey(int version, DataEncryptionKey key) {
+        if (key instanceof DataEncryptionKeyImpl impl)
+            impl.setEncryptionLimitReached(reason -> reportEncryptionLimitReached(version, reason));
+    }
+
+    /**
+     * Starts the scheduled rotation: every {@code interval}, create a key and add it at the current
+     * version + 1. Called once, by KeyRingBuilder, after {@link #configureEphemeralKeyCreation}.
+     */
+    void startEphemeralKeyRotation(Duration interval) {
+        var createKey = createEphemeralKey;
+        if (createKey == null)
+            throw new IllegalStateException("Ephemeral key creation must be configured before rotation starts.");
         ephemeralKeyRotationInterval = interval;
-        // A platform thread: rotation calls the key wrapper, which may block in native code or under
-        // a monitor - either pins a virtual thread's carrier on Java 21.
+        var logger = rotationLogger;
+        // A platform thread: rotation may call a native KMS, which blocks in native code - that pins
+        // a virtual thread's carrier for the whole wait.
         rotationThread = Thread.ofPlatform().daemon().name("hkdfguard-key-ring-rotation").start(() -> runRotationLoop(interval, createKey, logger));
     }
 
-    private void runRotationLoop(Duration interval, Supplier<CompletableFuture<DataEncryptionKey>> createKey, Logger logger) {
+    /** Tests only: starts the schedule with a creator that ignores the algorithm. */
+    void startEphemeralKeyRotation(Duration interval, Supplier<CompletableFuture<DataEncryptionKey>> createKey, Logger logger) {
+        configureEphemeralKeyCreation(algorithm -> createKey.get(), logger);
+        startEphemeralKeyRotation(interval);
+    }
+
+    /**
+     * The current ephemeral key at {@code version} refused an encrypt. Starts one early rotation on
+     * a virtual thread, unless one is running, one started less than
+     * {@link #earlyRotationMinimumGap} ago, the version is no longer current, or the ring is closing.
+     * Never blocks the caller and never throws.
+     */
+    void reportEncryptionLimitReached(int version, EncryptionLimitReachedException reason) {
+        var createKey = createEphemeralKey;
+        if (createKey == null || currentVersion != version)
+            return;
+
+        synchronized (earlyRotationLock) {
+            if (rotationStopping || closed.get() || (earlyRotationThread != null && earlyRotationThread.isAlive()))
+                return;
+
+            var now = System.nanoTime();
+            if (earlyRotationStarted && now - lastEarlyRotationStart < earlyRotationMinimumGap.toNanos())
+                return;
+
+            earlyRotationStarted = true;
+            lastEarlyRotationStart = now;
+            var logger = rotationLogger;
+            try {
+                // A virtual thread: an early rotation is rare and short-lived, and is never waited on
+                // by the encrypt that reported it.
+                earlyRotationThread = Thread.ofVirtual().name("hkdfguard-key-ring-early-rotation")
+                        .start(() -> runEarlyRotation(createKey, logger, version, reason));
+            } catch (Throwable t) {
+                // Out of threads, say: the next report or interval tries again.
+                earlyRotationThread = null;
+            }
+        }
+    }
+
+    private void runEarlyRotation(Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger,
+                                  int version, EncryptionLimitReachedException reason) {
+        try {
+            rotate(createKey, logger, () -> rotationStopping, version, reason);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable t) {
+            // close stopped it, or it failed and was logged already; a failure that escaped the
+            // rotation's own handling is logged here, unless the ring is closing.
+            if (!rotationStopping)
+                quietly(() -> HkdfGuardLog.ephemeralKeyRotationFailed(logger, version, t));
+        }
+    }
+
+    private void runRotationLoop(Duration interval, Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger) {
         try {
             var next = System.nanoTime() + interval.toNanos();
             while (!rotationStopping) {
@@ -140,7 +241,7 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
                     next = System.nanoTime();
 
                 try {
-                    rotateEphemeralKey(createKey, logger, () -> rotationStopping);
+                    rotate(createKey, logger, () -> rotationStopping, null, null);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
@@ -172,45 +273,66 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
         }
     }
 
-    /**
-     * One rotation: create a fresh key and add it at the current version + 1, then retire every
-     * ephemeral key whose retention has run out. A failure - the key wrapper unavailable, the next
-     * version already taken, versions exhausted - is recorded and logged, the current key stays in
-     * use, and the next interval tries again. During shutdown ({@code stopping} true) a failure is
-     * rethrown instead, and a key created but not added is always closed.
-     *
-     * @return true if a new key became current
-     * @throws InterruptedException shutdown interrupted the wait for a new key
-     */
+    /** One scheduled rotation, with a creator that ignores the algorithm (tests drive rotation through this). */
     boolean rotateEphemeralKey(Supplier<CompletableFuture<DataEncryptionKey>> createKey, Logger logger, BooleanSupplier stopping)
             throws InterruptedException {
+        return rotate(algorithm -> createKey.get(), logger, stopping, null, null);
+    }
+
+    /**
+     * One rotation: create a fresh key, with the algorithm of the current version, and add it at
+     * the current version + 1, then retire every ephemeral key whose retention has run out. A
+     * failure - the KEK unavailable, the next version already taken, versions exhausted - is
+     * recorded and logged, the current key stays in use, and the next interval or report tries
+     * again. During shutdown ({@code stopping} true) a failure is rethrown instead, and a key created
+     * but not added is always closed. Rotations run one at a time. An early one ({@code earlyVersion}
+     * set) does nothing once its version is no longer current: a rotation that finished while it
+     * waited has already replaced it.
+     *
+     * @return true if a new key became current
+     * @throws InterruptedException shutdown interrupted the wait for the gate or a new key
+     */
+    boolean rotate(Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger, BooleanSupplier stopping,
+                   Integer earlyVersion, EncryptionLimitReachedException earlyReason) throws InterruptedException {
+        rotationGate.lockInterruptibly();
+        try {
+            if (earlyVersion != null && earlyVersion != currentVersion)
+                return false;
+            return rotateUnderGate(createKey, logger, stopping, earlyVersion != null);
+        } finally {
+            rotationGate.unlock();
+        }
+    }
+
+    private boolean rotateUnderGate(Function<AeadAlgorithm, CompletableFuture<DataEncryptionKey>> createKey, Logger logger,
+                                    BooleanSupplier stopping, boolean early) throws InterruptedException {
         try (var op = HkdfGuardTelemetry.DATA_PROTECTION.startSpan(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL)) {
             var current = getCurrentVersion();
             if (current == Integer.MAX_VALUE) {
                 var exhausted = new IllegalStateException(
                         "Version " + Integer.MAX_VALUE + " is current, so there is no higher version to rotate to; the current key stays in use.");
                 op.recordException(exhausted);
-                HkdfGuardLog.ephemeralKeyRotationFailed(logger, current, exhausted);
+                quietly(() -> HkdfGuardLog.ephemeralKeyRotationFailed(logger, current, exhausted));
                 return false;
             }
 
+            // The algorithm belongs to the key: a rotation keeps the one its version had.
+            var currentKey = keysByVersion.get(current);
+            var algorithm = currentKey != null ? currentKey.getAlgorithm() : AeadAlgorithm.AES_256_GCM;
             DataEncryptionKey key = null;
             try {
-                var pending = createKey.get();
+                var pending = createKey.apply(algorithm);
                 try {
                     key = pending.get();
                 } catch (InterruptedException e) {
-                    // Shutdown: a key the wrapper still produces is never added, so close it.
+                    // Shutdown: a key the factory still produces is never added, so close it.
                     pending.thenAccept(KeyRingImpl::closeQuietly);
                     throw e;
                 }
 
                 add(current + 1, key);
-                ephemeralVersions.add(current + 1);
-                op.span().setAttribute(KEY_VERSION, (long) current + 1);
-                HkdfGuardLog.ephemeralKeyRotated(logger, current + 1);
             } catch (ExecutionException | RuntimeException | Error e) {
-                // Not added, so not owned by the ring: release its revealed key here, on every path.
+                // Not added, so not owned by the ring: release its key here, on every path.
                 // Errors too: a key factory failing with, say, a LinkageError is one more failed
                 // rotation, not a reason to stop rotating.
                 closeQuietly(key);
@@ -220,9 +342,15 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
                     throw cause instanceof RuntimeException runtime ? runtime : new IllegalStateException(cause);
 
                 op.recordException(cause);
-                HkdfGuardLog.ephemeralKeyRotationFailed(logger, current, cause);
+                quietly(() -> HkdfGuardLog.ephemeralKeyRotationFailed(logger, current, cause));
                 return false;
             }
+
+            // Added: the ring owns the key and it is current. Nothing below may release it.
+            ephemeralVersions.add(current + 1);
+            trackEphemeralKey(current + 1, key);
+            quietly(() -> op.span().setAttribute(KEY_VERSION, (long) current + 1));
+            quietly(() -> HkdfGuardLog.ephemeralKeyRotated(logger, current + 1));
 
             retireSupersededEphemeralKeys(System.nanoTime(), logger, stopping);
             return true;
@@ -277,22 +405,26 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     // Restoring it inside the catch, as S2142 asks, would make the next join throw at once and spin.
     @SuppressWarnings("java:S2142")
     private void stopEphemeralKeyRotation() {
-        var thread = rotationThread;
-        if (thread == null)
-            return;
-
-        rotationStopping = true;
-        thread.interrupt();
-        if (Thread.currentThread() == thread)
-            return;
+        Thread early;
+        synchronized (earlyRotationLock) {
+            rotationStopping = true;
+            early = earlyRotationThread;
+        }
 
         var interrupted = false;
-        while (true) {
-            try {
-                thread.join();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
+        for (var thread : new Thread[] {rotationThread, early}) {
+            if (thread == null)
+                continue;
+            thread.interrupt();
+            if (Thread.currentThread() == thread)
+                continue;
+            while (true) {
+                try {
+                    thread.join();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
             }
         }
         if (interrupted)

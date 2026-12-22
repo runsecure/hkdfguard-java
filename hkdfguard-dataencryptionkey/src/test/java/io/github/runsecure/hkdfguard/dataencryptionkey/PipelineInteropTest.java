@@ -1,20 +1,19 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
-import static io.github.runsecure.hkdfguard.dataencryptionkey.Futures.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import java.util.Base64;
 import org.junit.jupiter.api.Test;
 
 /**
- * A pipeline protects configuration under a fresh key; once that key is wrapped and registered in a
+ * A pipeline protects configuration under a fresh key; once that key is in a key file in a
  * ring at the pipeline's version, a protector for the configuration key's purpose reads the values
  * back - exactly what an application's configuration reader does.
  */
@@ -25,7 +24,7 @@ class PipelineInteropTest {
     // The ring the application builds once the pipeline's key is wrapped and registered.
     private static KeyRingImpl ringHolding(byte[] key) {
         var ring = new KeyRingImpl(new DefaultFormatProviderImpl());
-        ring.add(VERSION, new DataEncryptionKeyImpl(await(AesGcmCryptoProviderImpl.createAsync(new TestKeys.FakeKeyWrapper(key), new byte[] {1}, 60))));
+        ring.add(VERSION, TestKeys.dekKey(AeadAlgorithm.AES_256_GCM, key));
         return ring;
     }
 

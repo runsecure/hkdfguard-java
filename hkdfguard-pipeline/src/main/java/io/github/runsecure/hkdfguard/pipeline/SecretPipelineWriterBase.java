@@ -1,7 +1,7 @@
 package io.github.runsecure.hkdfguard.pipeline;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.SecretPipelineWriter;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
@@ -838,7 +838,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             try {
                 read.join();
             } catch (RuntimeException e) {
-                result.completeExceptionally(KeyWrapperFutures.unwrap(e));
+                result.completeExceptionally(FutureUtility.unwrap(e));
                 return false;
             }
 

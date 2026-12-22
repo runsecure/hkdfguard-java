@@ -6,7 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -319,7 +319,7 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         } catch (RuntimeException e) {
             // The file is read on this thread, so the future is already complete: join only
             // unwraps its failure.
-            switch (KeyWrapperFutures.unwrap(e)) {
+            switch (FutureUtility.unwrap(e)) {
                 case NoSuchFileException _ -> {
                     return null;
                 }

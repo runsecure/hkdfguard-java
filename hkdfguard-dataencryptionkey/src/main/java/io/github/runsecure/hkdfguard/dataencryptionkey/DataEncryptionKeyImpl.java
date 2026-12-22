@@ -1,5 +1,7 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
@@ -8,154 +10,117 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
-import java.time.Clock;
-import java.time.Instant;
-import java.util.Arrays;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
- * A {@link DataEncryptionKey} backed by a {@link CryptoProvider}, which owns the actual key
- * material - how it is revealed and refreshed - and performs the AEAD encrypt/decrypt. This class
- * sizes the output buffer via the provider, trims the result to exactly what was written, and
- * records telemetry for every operation. Owns its provider: close closes it (stopping any
- * background refresh and zeroing its key).
+ * A {@link DataEncryptionKey} backed by a {@link CryptoProvider}, which holds the actual key
+ * material and performs the AEAD in the value form. This class sizes the value buffer via the
+ * provider, trims the result to exactly what was written, and records telemetry for every
+ * operation. Owns its provider: close closes it.
  * <p>
- * A key may carry an {@link EncryptionDeadline}: from its refuseAt on, encrypt throws
- * {@link EncryptionLimitReachedException} while decrypt keeps working. KeyRingBuilder gives every
- * key-file key one, from the file's age.
+ * It sets no limits of its own. A provider refuses to encrypt once its key has reached its
+ * encryption budget or, for a key file or native ephemeral key, the native policy's
+ * encrypt_max_age_seconds: encrypt then throws {@link EncryptionLimitReachedException}, and decrypt
+ * keeps working. A ring holding this key as an ephemeral version is told, so it can rotate early
+ * (see {@link KeyRingImpl}); the call still throws.
  */
 public final class DataEncryptionKeyImpl implements DataEncryptionKey, AutoCloseable {
     private static final byte[] EMPTY = new byte[0];
+    private static final AttributeKey<String> ALGORITHM = AttributeKey.stringKey("hkdfguard.algorithm");
     private static final AttributeKey<Long> PLAINTEXT_LENGTH = AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH);
-    private static final AttributeKey<Long> CIPHERTEXT_LENGTH = AttributeKey.longKey(AttributeNames.CIPHERTEXT_LENGTH);
+    private static final AttributeKey<Long> VALUE_LENGTH = AttributeKey.longKey(AttributeNames.VALUE_LENGTH);
     private static final AttributeKey<Long> AAD_LENGTH = AttributeKey.longKey(AttributeNames.AAD_LENGTH);
 
     private final CryptoProvider provider;
-    private final EncryptionDeadline deadline;
-    private final Clock clock;
+    private final AeadAlgorithm algorithm;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final AtomicBoolean warned = new AtomicBoolean();
-    private final AtomicBoolean expired = new AtomicBoolean();
+    // Set by KeyRingImpl on its ephemeral keys only, so key files never rotate early.
+    private volatile Consumer<EncryptionLimitReachedException> encryptionLimitReached;
 
-    /** @param provider owned by this key from here on; the key encrypts without a time limit */
+    /**
+     * @param provider holds the key material and performs the AEAD; owned by this key from here on
+     * @throws NullPointerException provider is null, or has no algorithm
+     */
     public DataEncryptionKeyImpl(CryptoProvider provider) {
-        this(provider, null);
-    }
-
-    /**
-     * @param provider owned by this key from here on
-     * @param deadline when this key stops encrypting; null to encrypt without a time limit
-     */
-    public DataEncryptionKeyImpl(CryptoProvider provider, EncryptionDeadline deadline) {
-        this(provider, deadline, Clock.systemUTC());
-    }
-
-    /** Tests and KeyRingBuilder: the deadline checked against {@code clock}. */
-    DataEncryptionKeyImpl(CryptoProvider provider, EncryptionDeadline deadline, Clock clock) {
         this.provider = Objects.requireNonNull(provider, "provider");
-        this.deadline = deadline;
-        this.clock = Objects.requireNonNull(clock, "clock");
-    }
-
-    /** When this key stops encrypting; null when it encrypts without a time limit. */
-    public EncryptionDeadline getDeadline() {
-        return deadline;
-    }
-
-    /**
-     * Checks the deadline against {@code now}, announcing a warning or expiry the first time each is
-     * reached; returns whether this key has stopped encrypting. Each callback runs at most once,
-     * however many threads check at the same time. A throwing callback is ignored, so a faulty
-     * logger never decides whether a value is encrypted. Also called by KeyRingBuilder, so a
-     * current key file nearing or past its age is reported at startup.
-     */
-    boolean checkDeadline(Instant now) {
-        var limit = deadline;
-        if (limit == null)
-            return false;
-
-        if (!now.isBefore(limit.refuseAt())) {
-            // Marks the warning as given too: a warning skipped over is never raised after expiry.
-            warned.set(true);
-            if (expired.compareAndSet(false, true))
-                runQuietly(limit.onExpired());
-            return true;
-        }
-
-        if (!now.isBefore(limit.warnAt()) && warned.compareAndSet(false, true))
-            runQuietly(limit.onWarning());
-        return false;
-    }
-
-    private static void runQuietly(Runnable callback) {
-        if (callback == null)
-            return;
-
-        try {
-            callback.run();
-        } catch (RuntimeException ignored) {
-            // See checkDeadline: diagnostics never decide whether a value is encrypted.
-        }
+        this.algorithm = Objects.requireNonNull(provider.getAlgorithm(), "provider.getAlgorithm()");
     }
 
     @Override
-    public byte[] encrypt(byte[] plaintext) {
-        return encrypt(plaintext, EMPTY);
+    public AeadAlgorithm getAlgorithm() {
+        return algorithm;
+    }
+
+    /**
+     * Told when encrypt fails with {@link EncryptionLimitReachedException}. Run quietly: whatever it
+     * throws, the caller sees the original exception.
+     */
+    void setEncryptionLimitReached(Consumer<EncryptionLimitReachedException> listener) {
+        encryptionLimitReached = listener;
+    }
+
+    @Override
+    public int getValueBufferLength(int plaintextLength) {
+        return provider.getValueBufferLength(plaintextLength);
     }
 
     /**
      * {@inheritDoc}
      *
-     * @throws EncryptionLimitReachedException this key has passed its deadline; it must be rotated,
-     *                                         and decryption still works
+     * @throws EncryptionLimitReachedException the key can no longer encrypt; it must be rotated, and
+     *                                         decryption still works
      */
     @Override
-    public byte[] encrypt(byte[] plaintext, byte[] aad) {
+    public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
+        Objects.requireNonNull(plaintext, "plaintext");
         var associatedData = aad == null ? EMPTY : aad;
         var telemetry = HkdfGuardTelemetry.DATA_PROTECTION;
         try (var op = telemetry.startSpan(SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT)) {
-            if (telemetry.isSensitiveLoggingEnabled())
-                telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT,
-                        Attributes.of(PLAINTEXT_LENGTH, (long) plaintext.length, AAD_LENGTH, (long) associatedData.length));
-
             try {
-                if (checkDeadline(clock.instant())) {
-                    // The provider never sees it, so honor the zeroing contract here.
-                    Arrays.fill(plaintext, (byte) 0);
-                    throw new EncryptionLimitReachedException(deadline.reason());
-                }
+                op.span().setAttribute(ALGORITHM, algorithm.portableName());
+                if (telemetry.isSensitiveLoggingEnabled())
+                    telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_WRAPPED_KEY_ENCRYPT,
+                            Attributes.of(PLAINTEXT_LENGTH, (long) plaintext.length, AAD_LENGTH, (long) associatedData.length));
 
-                var buffer = new byte[provider.getEncryptedAllocationLength(plaintext.length)];
-                var written = provider.encrypt(plaintext, associatedData, buffer);
-
-                // Providers that size exactly (e.g. AES-GCM) need no trim copy; others may over-allocate.
-                return written == buffer.length ? buffer : Arrays.copyOf(buffer, written);
+                return provider.encrypt(plaintext, associatedData, value);
             } catch (RuntimeException e) {
+                // The provider zeroes plaintext on every path it reaches; this covers telemetry that
+                // threw before it was called.
+                ArrayUtility.zeroMemory(plaintext);
                 op.recordException(e);
+                if (e instanceof EncryptionLimitReachedException limit)
+                    reportLimitQuietly(limit);
                 throw e;
             }
         }
     }
 
-    @Override
-    public int decrypt(byte[] ciphertext, byte[] result) {
-        return decrypt(ciphertext, EMPTY, result);
+    private void reportLimitQuietly(EncryptionLimitReachedException limit) {
+        var listener = encryptionLimitReached;
+        if (listener == null)
+            return;
+        try {
+            listener.accept(limit);
+        } catch (RuntimeException ignored) {
+            // Deliberately ignored: the caller must see why its encrypt failed, not this.
+        }
     }
 
-    /** {@inheritDoc} Never limited by the deadline. */
     @Override
-    public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
+    public int decrypt(byte[] value, byte[] aad, byte[] result) {
+        Objects.requireNonNull(value, "value");
         var associatedData = aad == null ? EMPTY : aad;
         var telemetry = HkdfGuardTelemetry.DATA_PROTECTION;
         try (var op = telemetry.startSpan(SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT)) {
-            if (telemetry.isSensitiveLoggingEnabled())
-                telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT,
-                        Attributes.of(CIPHERTEXT_LENGTH, (long) ciphertext.length, AAD_LENGTH, (long) associatedData.length));
-
             try {
-                return provider.decrypt(ciphertext, associatedData, result);
+                op.span().setAttribute(ALGORITHM, algorithm.portableName());
+                if (telemetry.isSensitiveLoggingEnabled())
+                    telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_WRAPPED_KEY_DECRYPT,
+                            Attributes.of(VALUE_LENGTH, (long) value.length, AAD_LENGTH, (long) associatedData.length));
+
+                return provider.decrypt(value, associatedData, result);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -163,12 +128,7 @@ public final class DataEncryptionKeyImpl implements DataEncryptionKey, AutoClose
         }
     }
 
-    /** Closes the provider without blocking the caller. Safe to call more than once. */
-    public CompletableFuture<Void> closeAsync() {
-        return closed.compareAndSet(false, true) ? provider.closeAsync() : CompletableFuture.completedFuture(null);
-    }
-
-    /** Closes the provider. Safe to call more than once. */
+    /** Closes the provider. Never blocks, and safe to call more than once. */
     @Override
     public void close() {
         if (closed.compareAndSet(false, true))

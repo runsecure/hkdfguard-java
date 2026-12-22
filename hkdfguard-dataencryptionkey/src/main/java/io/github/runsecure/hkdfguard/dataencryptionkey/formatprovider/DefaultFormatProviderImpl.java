@@ -1,25 +1,29 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.dataencryptionkey.utilities.Base64ConversionUtility;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 /**
- * The {@code enc::v{version}::{base64}} wire format, identical on every port. Formatted values are
- * capped at {@link #getMaxEncryptedLength()} characters (4096 by default, which leaves room for
- * about 3 KB of UTF-8 plaintext): parse rejects anything longer before decoding it, so oversized
- * input can't force a large allocation ahead of any cryptographic check, and format refuses to
- * produce a value parse would then reject. parse accepts only the one text format writes for a
- * value: the version as {@code Integer.toString} gives it (no leading zeros, no "-0", no '+') and
- * canonical base64 (padded, with no whitespace and no stray bits in its last character), so a
- * value has no second spelling that would decrypt the same.
+ * The {@code enc::v{version}::{base64}} wire format, identical on every port. The base64 segment is
+ * the value ({@link AeadValue}) exactly as a provider writes it, so format and parse only copy it,
+ * widening or narrowing each byte; neither encodes nor decodes base64. Formatted values are capped
+ * at {@link #getMaxEncryptedLength()} characters (4096 by default, which leaves room for about 3 KB
+ * of UTF-8 plaintext): parse rejects anything longer before copying it, so oversized input can't
+ * force a large allocation ahead of any cryptographic check, and format refuses to produce a value
+ * parse would then reject. parse accepts only the one text format writes for a value: the version
+ * as {@code Integer.toString} gives it (no leading zeros, no "-0", no '+') and a canonical value
+ * (native §3.4: at least 40 characters, padded, the standard alphabet, no whitespace and no stray
+ * bits in its last character), so a value has no second spelling that would decrypt the same, and
+ * everything the native library would call malformed is refused here first.
  */
 public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
     public static final int DEFAULT_MAX_ENCRYPTED_LENGTH = 4096;
@@ -58,27 +62,33 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
 
     /**
      * {@inheritDoc}
+     * <p>
+     * The value isn't validated: providers produce only canonical values, and parse refuses any
+     * other.
      *
-     * @throws IllegalArgumentException the formatted value would exceed the limit
+     * @throws IllegalArgumentException the formatted value would exceed the limit, or length is
+     *                                  outside value
      */
     @Override
-    public String format(KeyTrackingValue value) {
+    public String format(int keyVersion, byte[] value, int length) {
         var telemetry = HkdfGuardTelemetry.DATA_PROTECTION;
         try (var op = telemetry.startSpan(SpanNames.DataProtection.FORMAT_PROVIDER_FORMAT)) {
             try {
                 Objects.requireNonNull(value, "value");
+                Objects.checkFromIndexSize(0, length, value.length);
                 if (telemetry.isSensitiveLoggingEnabled())
                     telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.FORMAT_PROVIDER_FORMAT,
-                            Attributes.of(KEY_VERSION, (long) value.keyVersion(), VALUE_LENGTH, (long) value.value().length));
+                            Attributes.of(KEY_VERSION, (long) keyVersion, VALUE_LENGTH, (long) length));
 
                 // Integer.toString is locale-independent: the version reads back identically anywhere.
-                var version = Integer.toString(value.keyVersion());
-                var length = ENC_PREFIX.length() + DELIMITER.length() * 2 + VERSION_PREFIX.length() + version.length()
-                        + Base64ConversionUtility.getBase64Length(value.value());
-                if (length > maxEncryptedLength)
-                    throw new IllegalArgumentException("The formatted value would be " + length + " characters, over the " + maxEncryptedLength + "-character limit.");
+                var version = Integer.toString(keyVersion);
+                var formattedLength = ENC_PREFIX.length() + DELIMITER.length() * 2 + VERSION_PREFIX.length() + version.length() + length;
+                if (formattedLength > maxEncryptedLength)
+                    throw new IllegalArgumentException("The formatted value would be " + formattedLength + " characters, over the "
+                            + maxEncryptedLength + "-character limit.");
 
-                return ENC_PREFIX + DELIMITER + VERSION_PREFIX + version + DELIMITER + Base64ConversionUtility.toBase64String(value.value());
+                // The value is ASCII: ISO-8859-1 widens each byte to the char of the same number.
+                return ENC_PREFIX + DELIMITER + VERSION_PREFIX + version + DELIMITER + new String(value, 0, length, StandardCharsets.ISO_8859_1);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -96,8 +106,12 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
 
             try {
                 var segments = parseValid(encrypted);
-                var value = new byte[Base64ConversionUtility.getBinaryLength(segments.base64())];
-                Base64ConversionUtility.fromBase64(segments.base64(), value);
+                // Narrowed, not decoded: the value is held in its base64 form (AeadValue). parseValid
+                // has checked it is canonical, so every char is ASCII.
+                var base64 = segments.base64();
+                var value = new byte[base64.length()];
+                for (var i = 0; i < value.length; i++)
+                    value[i] = (byte) base64.charAt(i);
                 return new KeyTrackingValue(segments.version(), value);
             } catch (RuntimeException e) {
                 op.recordException(e);
@@ -116,7 +130,7 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
 
             try {
                 var segments = parseValid(encrypted);
-                return Base64ConversionUtility.getBinaryLength(segments.base64());
+                return AeadValue.getMaxPlaintextLength(segments.base64().length());
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -127,19 +141,21 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
     private record Segments(int version, CharSequence base64) {
     }
 
-    // The segments of a well-formed encrypted value, whose payload is valid base64.
+    // The segments of a well-formed encrypted value, whose payload is a canonical value.
     private Segments parseValid(CharSequence encrypted) {
         var segments = parseSegments(encrypted);
         if (segments == null)
             throw new EncryptedFormatException(MALFORMED);
 
-        if (!Base64ConversionUtility.isBase64(segments.base64()))
-            throw new EncryptedFormatException("Encrypted value is not valid base64.");
+        var base64 = segments.base64();
+        if (!AeadValue.isCanonical(base64, 0, base64.length()))
+            throw new EncryptedFormatException("Encrypted value is not a canonical value: padded, standard base64 of at least "
+                    + AeadValue.MIN_LENGTH + " characters, with no whitespace.");
         return segments;
     }
 
     // Shared by parse and getMaxDecryptedLength so both agree on exactly what counts as
-    // well-formed - only getMaxDecryptedLength skips the actual base64 decode/allocation.
+    // well-formed - only getMaxDecryptedLength skips the copy.
     private Segments parseSegments(CharSequence encrypted) {
         Objects.requireNonNull(encrypted, "encrypted");
         if (encrypted.length() > maxEncryptedLength)
@@ -182,11 +198,6 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
         // otherwise be further texts for the same value, none of them authenticated.
         if (!Integer.toString(version).equals(digits))
             return null;
-
-        // Only the canonical form format writes: no whitespace.
-        for (var i = 0; i < base64.length(); i++)
-            if (Character.isWhitespace(base64.charAt(i)))
-                return null;
 
         return new Segments(version, base64);
     }

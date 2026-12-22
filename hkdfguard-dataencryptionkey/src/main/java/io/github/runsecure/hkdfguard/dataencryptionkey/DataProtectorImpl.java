@@ -1,12 +1,12 @@
 package io.github.runsecure.hkdfguard.dataencryptionkey;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
@@ -58,15 +58,19 @@ final class DataProtectorImpl implements DataProtector {
             try {
                 var current = keyRing.getCurrent();
 
-                byte[] encrypted;
+                byte[] value;
+                int written;
                 var plaintextBytes = Utf8Utility.encode(plaintext);
                 try {
-                    encrypted = current.key().encrypt(plaintextBytes, aad);
+                    // Encrypted straight into a buffer the size the key asks for (a native key wants
+                    // one byte past the value, for its NUL), then formatted from it: no exact copy.
+                    value = new byte[current.key().getValueBufferLength(plaintextBytes.length)];
+                    written = current.key().encrypt(plaintextBytes, aad, value);
                 } finally {
                     ArrayUtility.zeroMemory(plaintextBytes);
                 }
 
-                return formatProvider.format(new KeyTrackingValue(current.version(), encrypted));
+                return formatProvider.format(current.version(), value, written);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -87,9 +91,10 @@ final class DataProtectorImpl implements DataProtector {
                 var value = formatProvider.parse(encrypted);
                 var key = keyFor(value.keyVersion());
 
-                // AEAD ciphertext is always at least as long as the plaintext it encloses, so the
-                // value's length is a safe upper bound for the decrypted UTF-8 byte count.
-                return Utf8Utility.decodeWritten(value.value().length, bytes -> key.decrypt(value.value(), aad, bytes), result);
+                // The value's length bounds the plaintext it holds (AeadValue.getMaxPlaintextLength):
+                // a safe upper bound for the decrypted UTF-8 byte count.
+                return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(value.value().length),
+                        bytes -> key.decrypt(value.value(), aad, bytes), result);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;

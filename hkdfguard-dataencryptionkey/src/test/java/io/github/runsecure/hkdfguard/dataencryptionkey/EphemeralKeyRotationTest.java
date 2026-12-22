@@ -11,21 +11,20 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -37,7 +36,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.event.Level;
@@ -51,10 +49,12 @@ class EphemeralKeyRotationTest {
     private static final Duration FAST = Duration.ofMillis(150);
 
     private static KeyRingBuilder builder(CryptoProviderFactory factory) {
-        return new KeyRingBuilder()
-                .withKeyWrapper(new TestKeys.FakeKeyWrapper(TestKeys.randomKey()))
-                .withCryptoProviderFactory(factory)
-                .withKeyRefreshInterval(60);
+        return new KeyRingBuilder().withCryptoProviderFactory(factory);
+    }
+
+    // Native ephemeral storage: FlakyFactory's keys come back as futures it can fail or never complete.
+    private static KeyRingBuilder nativeBuilder(CryptoProviderFactory factory) {
+        return builder(factory).withServiceName("com.example.test").withEphemeralKeyStorage(EphemeralKeyStorage.NATIVE);
     }
 
     private static String encryptedVersion(String formatted) {
@@ -124,7 +124,7 @@ class EphemeralKeyRotationTest {
     @Test
     void aRingWithAnEphemeralKey_AddsAFreshCurrentVersionEachInterval_AndOldValuesStillDecrypt() {
         var logger = new RecordingLogger();
-        try (var ring = await(builder(new AesGcmCryptoProviderFactoryImpl()).withEphemeralKey(1)
+        try (var ring = await(builder(new ManagedCryptoProviderFactory()).withEphemeralKey(1)
                 .withEphemeralKeyRotationForTesting(FAST).withLogger(logger).buildAsync())) {
             var protector = ring.createProtector("rotation");
             var underV1 = protector.encrypt("written under v1");
@@ -147,15 +147,15 @@ class EphemeralKeyRotationTest {
     }
 
     @Test
-    void aRingOfKeyFilesOnly_NeverRotates(@TempDir Path directory) throws Exception {
-        var path = Files.write(directory.resolve("v4.bin"), TestKeys.utf8("wrapped"));
+    void aRingOfKeyFilesOnly_NeverRotates() {
         var factory = new TestKeys.RecordingCryptoProviderFactory();
-        try (var ring = await(builder(factory).withKeyFile(4, path).withEphemeralKeyRotationForTesting(FAST).buildAsync())) {
+        try (var ring = await(builder(factory).withServiceName("com.example.test").withKeyFile(4, "v4.key")
+                .withEphemeralKeyRotationForTesting(FAST).buildAsync())) {
             sleep(FAST.toMillis() * 3);
 
             assertNull(ring.getEphemeralKeyRotationInterval());
             assertEquals(4, ring.getCurrentVersion());
-            assertTrue(factory.createEphemeralExpirySecondsCalls.isEmpty());
+            assertTrue(factory.createEphemeralCalls.isEmpty());
         }
     }
 
@@ -167,22 +167,36 @@ class EphemeralKeyRotationTest {
             sleep(FAST.toMillis() * 3);
 
             assertNull(ring.getEphemeralKeyRotationInterval());
-            assertNull(ring.getEphemeralKeyRetention());
+            // Configured all the same: an early rotation would supersede the key.
+            assertEquals(FAST, ring.getEphemeralKeyRetention());
             assertEquals(1, ring.getCurrentVersion());
-            assertEquals(1, factory.createEphemeralExpirySecondsCalls.size());
+            assertEquals(1, factory.createEphemeralCalls.size());
+            assertTrue(ring.find(1).isPresent());
         }
     }
 
     @Test
-    void rotatedKeys_AreCreatedWithTheRingsExpiryAndRefreshPolicy() {
+    void rotatedKeys_KeepTheAlgorithmOfTheVersionTheyReplace_NotTheRingsDefault() {
         var factory = new TestKeys.RecordingCryptoProviderFactory();
-        try (var ignored = await(builder(factory).withMaxRefreshFailures(7).withEphemeralKey(1)
+        try (var ring = await(builder(factory).withEphemeralKey(1, AeadAlgorithm.CHACHA20_POLY1305)
                 .withEphemeralKeyRotationForTesting(FAST).buildAsync())) {
             sleep(FAST.toMillis() * 3);
 
-            assertTrue(factory.createEphemeralExpirySecondsCalls.size() >= 2);
-            assertTrue(factory.createEphemeralExpirySecondsCalls.stream().allMatch(e -> e == 60));
-            assertTrue(factory.maxRefreshFailuresCalls.stream().allMatch(m -> m == 7));
+            assertTrue(factory.createEphemeralCalls.size() >= 2);
+            assertTrue(factory.createEphemeralCalls.stream().allMatch(a -> a == AeadAlgorithm.CHACHA20_POLY1305));
+            assertEquals(AeadAlgorithm.CHACHA20_POLY1305, ring.getCurrent().key().getAlgorithm());
+        }
+    }
+
+    @Test
+    void nativeEphemeralStorage_RotatesThroughTheNativeFactoryCall_WithTheServiceName() {
+        var factory = new TestKeys.RecordingCryptoProviderFactory();
+        try (var ignored = await(nativeBuilder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).buildAsync())) {
+            sleep(FAST.toMillis() * 3);
+
+            assertTrue(factory.createNativeEphemeralCalls.size() >= 2);
+            assertTrue(factory.createNativeEphemeralCalls.stream().allMatch(c -> c.serviceName().equals("com.example.test")));
+            assertTrue(factory.createEphemeralCalls.isEmpty());
         }
     }
 
@@ -190,7 +204,7 @@ class EphemeralKeyRotationTest {
     void aFailedRotation_KeepsTheCurrentKey_LogsAnError_AndTheNextIntervalSucceeds() {
         var logger = new RecordingLogger();
         var factory = new FlakyFactory(1, false);
-        try (var ring = await(builder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).withLogger(logger).buildAsync())) {
+        try (var ring = await(nativeBuilder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).withLogger(logger).buildAsync())) {
             factory.armed.set(true);
 
             sleep(FAST.toMillis() * 4);
@@ -207,7 +221,7 @@ class EphemeralKeyRotationTest {
     void aRotationFailingWithAnError_IsLogged_AndTheLoopKeepsRotating() {
         var logger = new RecordingLogger();
         var factory = new FlakyFactory(0, false);
-        try (var ring = await(builder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).withLogger(logger).buildAsync())) {
+        try (var ring = await(nativeBuilder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).withLogger(logger).buildAsync())) {
             var linkage = new LinkageError("native binding broke");
             factory.errorOnce.set(linkage);
             factory.armed.set(true);
@@ -251,17 +265,17 @@ class EphemeralKeyRotationTest {
                 await(ring.closeAsync());
             else
                 ring.close();
-            var callsAtClose = factory.createEphemeralExpirySecondsCalls.size();
+            var callsAtClose = factory.createEphemeralCalls.size();
             sleep(FAST.toMillis() * 3);
 
-            assertEquals(callsAtClose, factory.createEphemeralExpirySecondsCalls.size());
+            assertEquals(callsAtClose, factory.createEphemeralCalls.size());
         }
     }
 
     @Test
-    void close_WhileARotationIsWaitingOnTheKeyWrapper_StopsIt_AndDoesNotThrow() throws InterruptedException {
+    void close_WhileARotationIsWaitingOnTheNativeLibrary_StopsIt_AndDoesNotThrow() throws InterruptedException {
         var factory = new FlakyFactory(0, true);
-        var ring = await(builder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).buildAsync());
+        var ring = await(nativeBuilder(factory).withEphemeralKey(1).withEphemeralKeyRotationForTesting(FAST).buildAsync());
         factory.armed.set(true);
         assertTrue(factory.hanging.await(10, TimeUnit.SECONDS));
 
@@ -288,7 +302,7 @@ class EphemeralKeyRotationTest {
             assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(underV1, new char[64]));
             assertTrue(withEventId(logger, HkdfGuardLog.EPHEMERAL_KEY_RETIRED).stream().anyMatch(e -> e.message().contains("version 1 ")));
             CryptoProvider first = factory.createdProviders.getFirst();
-            assertThrows(IllegalStateException.class, () -> first.encrypt(new byte[1], new byte[64]));
+            assertThrows(IllegalStateException.class, () -> first.encrypt(new byte[1], null, new byte[64]));
 
             // The current key and the one just before it are still within retention.
             var current = ring.getCurrentVersion();
@@ -454,13 +468,13 @@ class EphemeralKeyRotationTest {
 
     // Creates real providers, but once armed can fail a set number of times or hang until interrupted.
     private static final class FlakyFactory implements CryptoProviderFactory {
-        private final AesGcmCryptoProviderFactoryImpl inner = new AesGcmCryptoProviderFactoryImpl();
+        private final ManagedCryptoProviderFactory inner = new ManagedCryptoProviderFactory();
         private final AtomicInteger failures = new AtomicInteger();
         private final int failuresBeforeSuccess;
         private final boolean hang;
         final AtomicBoolean armed = new AtomicBoolean();
         final CountDownLatch hanging = new CountDownLatch(1);
-        // Thrown once, synchronously, by the next armed createEphemeralAsync.
+        // Thrown once, synchronously, by the next armed createNativeEphemeralAsync.
         final AtomicReference<Error> errorOnce = new AtomicReference<>();
 
         FlakyFactory(int failuresBeforeSuccess, boolean hang) {
@@ -469,12 +483,17 @@ class EphemeralKeyRotationTest {
         }
 
         @Override
-        public CompletableFuture<CryptoProvider> createAsync(KeyWrapper wrapper, byte[] wrapped, int expirySeconds, Integer maxRefreshFailures) {
-            return inner.createAsync(wrapper, wrapped, expirySeconds, maxRefreshFailures);
+        public CompletableFuture<CryptoProvider> openKeyFileAsync(String serviceName, String keyFilePath, AeadAlgorithm algorithm) {
+            return inner.openKeyFileAsync(serviceName, keyFilePath, algorithm);
         }
 
         @Override
-        public CompletableFuture<CryptoProvider> createEphemeralAsync(KeyWrapper wrapper, int expirySeconds, Integer maxRefreshFailures) {
+        public CryptoProvider createEphemeral(AeadAlgorithm algorithm) {
+            return inner.createEphemeral(algorithm);
+        }
+
+        @Override
+        public CompletableFuture<CryptoProvider> createNativeEphemeralAsync(String serviceName, AeadAlgorithm algorithm) {
             var error = armed.get() ? errorOnce.getAndSet(null) : null;
             if (error != null)
                 throw error;
@@ -487,7 +506,8 @@ class EphemeralKeyRotationTest {
             if (armed.get() && failures.incrementAndGet() <= failuresBeforeSuccess)
                 return CompletableFuture.failedFuture(new CryptographicException("KEK unavailable"));
 
-            return inner.createEphemeralAsync(wrapper, expirySeconds, maxRefreshFailures);
+            // A managed key stands in for a native one.
+            return CompletableFuture.completedFuture(inner.createEphemeral(algorithm));
         }
     }
 }

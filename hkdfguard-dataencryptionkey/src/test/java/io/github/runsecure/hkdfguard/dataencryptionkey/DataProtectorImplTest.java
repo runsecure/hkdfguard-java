@@ -9,14 +9,17 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
-import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
+import java.util.Base64;
 import java.util.NoSuchElementException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** DataProtectorImpl's behaviour, reached as callers reach it: through KeyRingImpl.createProtector. */
@@ -154,26 +157,76 @@ class DataProtectorImplTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void eachAlgorithm_RoundTripsThroughAProtector_AndWritesTheValueForm(AeadAlgorithm algorithm) {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(4, TestKeys.newKey(algorithm));
+            var protector = ring.createProtector("purpose");
+
+            var formatted = protector.encrypt("héllo");
+            var payload = formatted.substring("enc::v4::".length());
+            assertTrue(formatted.startsWith("enc::v4::"));
+            assertTrue(AeadValue.isCanonical(payload, 0, payload.length()));
+            assertEquals(6 + AeadValue.OVERHEAD, Base64.getDecoder().decode(payload).length);
+
+            var result = new char[protector.getMaxDecryptedLength(formatted)];
+            assertEquals("héllo", new String(result, 0, protector.decrypt(formatted, result)));
+        }
+    }
+
+    @Test
+    void versionsOfDifferentAlgorithms_EachDecryptTheirOwnValues() {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, TestKeys.newKey(AeadAlgorithm.CHACHA20_POLY1305));
+            var protector = ring.createProtector("purpose");
+            var underOne = protector.encrypt("one");
+            ring.add(2, TestKeys.newKey(AeadAlgorithm.AES_256_GCM));
+            var underTwo = protector.encrypt("two");
+
+            var result = new char[16];
+            assertEquals("one", new String(result, 0, protector.decrypt(underOne, result)));
+            assertEquals("two", new String(result, 0, protector.decrypt(underTwo, result)));
+        }
+    }
+
+    @Test
+    void aValueRelabelledToAVersionOfTheOtherAlgorithm_FailsAuthentication() {
+        var dek = TestKeys.randomKey();
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, TestKeys.dekKey(AeadAlgorithm.AES_256_GCM, dek));
+            ring.add(2, TestKeys.dekKey(AeadAlgorithm.CHACHA20_POLY1305, dek));
+            var protector = ring.createProtector("purpose");
+
+            var underTwo = protector.encrypt("hello");
+
+            assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(underTwo.replace("::v2::", "::v1::"), new char[16]));
+        }
+    }
+
+    @Test
+    void decrypt_OfANonCanonicalValue_ThrowsTheFormatException() {
+        try (var ring = ringWithOneKey()) {
+            var protector = ring.createProtector("purpose");
+            var formatted = protector.encrypt("hello");
+            // Strip the padding: the same bytes to a lenient decoder, malformed here.
+            var unpadded = formatted.endsWith("=") ? formatted.replace("=", "") : formatted.substring(0, formatted.length() - 1);
+
+            assertThrows(EncryptedFormatException.class, () -> protector.decrypt(unpadded, new char[16]));
+            assertThrows(EncryptedFormatException.class, () -> protector.decrypt("enc::v1::AQID", new char[16]));
+        }
+    }
+
     // Throws without zeroing its input - DataProtectorImpl must zero the UTF-8 plaintext itself.
-    private static final class ThrowingKey implements DataEncryptionKey {
+    private static final class ThrowingKey extends TestKeys.NonClosableKey {
         @Override
-        public byte[] encrypt(byte[] plaintext) {
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
             throw new IllegalStateException("encrypt failed");
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            throw new IllegalStateException("encrypt failed");
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
-            throw new UnsupportedOperationException();
+        public int getValueBufferLength(int plaintextLength) {
+            return AeadValue.getLength(plaintextLength);
         }
     }
 }

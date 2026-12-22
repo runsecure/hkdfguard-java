@@ -128,9 +128,8 @@ class AeadVectorTest {
                 case "CIPHERTEXT_AUTH_FAILED" -> {
                     assertThrows(AuthenticationTagMismatchException.class,
                             () -> provider.decrypt(value, HEX.parseHex((String) vector.get("aad")), result));
-                    // Whatever the cipher wrote before the tag check is zeroed.
-                    var written = Math.max(0, value.length / 4 * 3 - 28);
-                    assertArrayEquals(new byte[Math.min(written, result.length)], Arrays.copyOf(result, Math.min(written, result.length)));
+                    // Nothing is left in result: not what the cipher wrote before the tag check, nor what was there.
+                    assertArrayEquals(new byte[result.length], result);
                 }
                 case "CIPHERTEXT_MALFORMED" -> {
                     assertThrows(IllegalArgumentException.class, () -> provider.decrypt(value, HEX.parseHex((String) vector.get("aad")), result));

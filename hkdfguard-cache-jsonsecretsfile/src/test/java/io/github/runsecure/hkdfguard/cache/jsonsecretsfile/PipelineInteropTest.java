@@ -6,10 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
-import io.github.runsecure.hkdfguard.cache.jsonsecretsfile.JsonSecretsFileReadOnlyCacheImplTest.FixedKeyWrapper;
 import io.github.runsecure.hkdfguard.cache.jsonsecretsfile.JsonSecretsFileReadOnlyCacheImplTest.InMemoryWriter;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
@@ -62,14 +60,13 @@ class PipelineInteropTest {
         writer = new InMemoryWriter(protector, SECRETS);
         writer.pullSecretsAsync().get(10, TimeUnit.SECONDS);
 
-        // What the application holds once the pipeline's key has been wrapped and unwrapped: the
-        // key as writeDekAsync hands it to the wrap tool.
+        // What the native library holds once the pipeline's key has been wrapped into a key file:
+        // the key as writeDekAsync hands it to the wrap tool.
         var dek = new ByteArrayOutputStream();
         protector.writeDekAsync(dek).get(10, TimeUnit.SECONDS);
         var key = Base64.getDecoder().decode(dek.toByteArray());
         ring = new KeyRingImpl(new DefaultFormatProviderImpl());
-        ring.add(1, new DataEncryptionKeyImpl(AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(key),
-                "wrapped".getBytes(StandardCharsets.UTF_8), 60).get(10, TimeUnit.SECONDS)));
+        ring.add(1, new DataEncryptionKeyImpl(new DekCryptoProvider(key)));
     }
 
     @AfterEach

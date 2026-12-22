@@ -2,7 +2,7 @@ package io.github.runsecure.hkdfguard.pipeline.awssecretsmanager;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
@@ -119,7 +119,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
         try {
             readSecretAsync(name, requests, values).join();
         } catch (CompletionException | CancellationException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)
@@ -149,7 +149,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
+        return FutureUtility.cancelling(call.handle((response, error) -> {
             if (error == null) {
                 ensureCaptured(capture, response);
                 values.putAll(read);
@@ -162,7 +162,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
             if (refused != null)
                 throw refused;
 
-            var cause = KeyWrapperFutures.unwrap(error);
+            var cause = FutureUtility.unwrap(error);
             if (cause instanceof ResourceNotFoundException)
                 return null; // missing: nothing handed over
             if (cause instanceof RuntimeException runtime)
