@@ -1536,7 +1536,9 @@ cross-service checks (otherwise they use a service that is never provisioned). T
 use a provisioned KEK: they never create or delete one.
 
 ```bash
-HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 ./mvnw verify
+HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 \
+HKDFGUARD_TEST_SERVICE_OTHER=com.hkdfguard.integration.test.221.other \
+./mvnw verify
 ```
 
 **Where the tests' key files go.** The library opens key files only beneath its key file roots, so
@@ -1547,7 +1549,7 @@ folder is missing:
 | Platform | Folder | Made by |
 |---|---|---|
 | macOS | `~/.hkdfguard/java-tests` | The tests, on first use. `~/.hkdfguard` is a key file root only while no policy is installed (development mode); a Mac with a policy must list it in `KeyFileRoots` |
-| Linux | `/var/lib/hkdfguard/keys/<user>-tests` | Root, once: `sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /var/lib/hkdfguard/keys/"$USER"-tests` |
+| Linux | `/var/lib/hkdfguard/keys/<user>-tests` | `scripts/provision-linux-test-key.sh` (below), or root, once: `sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /var/lib/hkdfguard/keys/"$USER"-tests` |
 | Windows | `%SystemDrive%\HkdfGuardKeys\<user>-tests` | An administrator, once, granting SYSTEM, Administrators and the test account full control and nobody else anything (below). Only the default root is used: a host whose `KeyRootPaths` moves it must make the folder under the default root too |
 
 ```powershell
@@ -1567,10 +1569,15 @@ one. The Spring Boot starter's tests don't see the process environment, so these
 reach its `hkdfguard.*` properties.
 
 **Linux.** The package installs no policy, so nothing can be provisioned until root adds one.
-`scripts/provision-linux-test-key.sh`, run once with `sudo` on a TPM host from the account that
-runs the tests, writes a test policy and provisions `com.hkdfguard.integration.test.221`
-(`--remove` removes the policy it wrote). The installed-library loader tests also need the
-`libhkdfguard1` package. Then create the tests' key file folder, above.
+`scripts/provision-linux-test-key.sh` (hkdfguard 0.9.4 or later), run once with `sudo` on a TPM
+host from the account that runs the tests, writes a test policy (the developer security model,
+every TPM Name pinned), provisions `com.hkdfguard.integration.test.221` and
+`com.hkdfguard.integration.test.221.other`, and creates the tests' key file folder, above. It is
+the same script every HkdfGuard port ships, under its own marker, and each accepts a policy the
+others wrote, so one host runs every port's native tests against the same two KEKs. Re-running it
+keeps both keys; `--service` provisions another pair, `--reprovision` replaces them and `--remove`
+retires them and removes its policy (`--help` for the rest). The installed-library loader tests
+also need the `libhkdfguard1` package.
 
 **Windows.** Install the HkdfGuard native package, then provision the test KEK once, from an
 elevated PowerShell at the repository root:
