@@ -12,6 +12,7 @@ import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -36,8 +37,8 @@ import java.util.function.Supplier;
  * items - {@code "Host=db;Password=${db-password}"} - on its first lookup, from those same sources
  * (then any value providers added with {@link #addValueProvider}). The resolved value is encrypted
  * under the ring's current key, bound to its name as every {@link ProtectedCacheBase} entry is, and
- * cached, so later lookups only decrypt it. A value without items is answered by its source,
- * unchanged. The counterpart of .NET's {@code ResolvingProtectedCacheCollection}.
+ * cached, so later lookups only decrypt it. A value holding neither items nor escaped items is
+ * answered by its source, unchanged. The counterpart of .NET's {@code ResolvingProtectedCacheCollection}.
  * <p>
  * <b>Templates are trusted.</b> Unless told otherwise, a template comes from whichever source holds
  * its name and its items may name any value in any source, so every source must be as trusted as the
@@ -46,9 +47,10 @@ import java.util.function.Supplier;
  * holds templates - its values are answered exactly as stored, whatever they contain - which is the
  * place for a store others write to, and for any raw secret that may itself contain
  * <code>$&#123;</code>. And {@link #allowReferences} decides which names each template may reference.
- * The escape ({@code $${name}} for the literal <code>$&#123;name&#125;</code>) is applied only while
- * a template is resolved: a value holding no items at all is answered unchanged, escape included, so
- * escaping is not a way to store a raw secret. Items are resolved one level deep: an item
+ * In a source added with {@link #add}, write a literal <code>$&#123;</code> with the token's escape
+ * sequence, as {@code $${name}} with the default token: it reads as <code>$&#123;name&#125;</code>
+ * and nothing is looked up. That holds whether or not the value also has items. A values-only
+ * source's value is answered verbatim, escape included. Items are resolved one level deep: an item
  * whose value is itself a template inserts that template's text unresolved. A value that is a
  * template but names a value no source or provider has throws {@code ConfigurationKeyException} on
  * lookup, rather than reporting the name missing. One that resolves to nothing is reported missing,
@@ -481,14 +483,16 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
     /**
      * Name's value from source, with a reader that has read its items - or null, the array already
-     * zeroed, when it holds none.
+     * zeroed, when it holds none and no escaped item either. A value whose only items are escaped is
+     * still resolved, so the escape is removed and it reads as the literal text, as it does in a
+     * value that also has items.
      */
     private Template readTemplate(ProtectedReadOnlyCache source, String name, int maxLength) {
         var value = new byte[maxLength];
         try {
             var length = source.decrypt(name, value);
             var reader = new ConfigurationItemReaderImpl(token);
-            if (!reader.readKeys(ByteBuffer.wrap(value, 0, length)).isEmpty())
+            if (!reader.readKeys(ByteBuffer.wrap(value, 0, length)).isEmpty() || hasEscapedItem(value, length))
                 return new Template(value, length, reader);
         } catch (RuntimeException | Error e) {
             ArrayUtility.zeroMemory(value);
@@ -496,6 +500,25 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
         }
         ArrayUtility.zeroMemory(value);
         return null;
+    }
+
+    // Whether value[0, length) holds the escape sequence followed by the start sequence ("$${" with the
+    // default token). False when the token has no escape sequence.
+    private boolean hasEscapedItem(byte[] value, int length) {
+        var escape = token.getEscapeSequence();
+        if (escape == null || escape.isEmpty())
+            return false;
+
+        var escapedStart = (escape + token.getStartSequence()).getBytes(StandardCharsets.UTF_8);
+        outer:
+        for (var i = 0; i <= length - escapedStart.length; i++) {
+            for (var j = 0; j < escapedStart.length; j++) {
+                if (value[i + j] != escapedStart[j])
+                    continue outer;
+            }
+            return true;
+        }
+        return false;
     }
 
     private Found remember(String name, ProtectedReadOnlyCache source, long startGeneration) {

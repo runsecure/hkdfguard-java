@@ -489,6 +489,153 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     }
 
     @Test
+    void namesMappingToOneFileName_AreRefused_InAnyCase() {
+        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("a/b", "A#B"), store));
+        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("item", "ITEM"), store));
+    }
+
+    // Spec pipeline-names-and-template-escapes-v1, 4.2: each would make a file name another name could.
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "a__b", "a/b__c", "a#b__c", // N1: holds the separator itself, as "a/b" becomes
+            "a_/b", "a/_b", "a_#b", "a#_b", // N2: '_' beside a separator would run into its "__"
+            "/a", "a/", "a//b", "a/#b", // N3: empty parts
+            "a#b/c", "a#b#c"}) // N4: a separator in the key, as "a/b#c" is
+    void aNameWhoseFileNameAnotherNameCouldMake_IsRefused_SayingWhy(String secretName) {
+        var refused = assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of(secretName), store));
+        assertTrue(refused.getMessage().contains("'" + secretName + "'"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("could also be another secret's"), refused.getMessage());
+    }
+
+    // Spec 4.3: a '_' that isn't beside a separator is the name's own.
+    @ParameterizedTest
+    @CsvSource({"a_b, a_b", "_a/b, _a__b", "a/b_, a__b_", "a_b/c_d#e_f, a_b__c_d__e_f", "prod/app#password, prod__app__password"})
+    void aNameWhoseFileNameOnlyItCanMake_IsAccepted(String secretName, String fileName) {
+        try (var writer = new FakeWriter(protector, List.of(secretName), store)) {
+            assertEquals(fileName, SecretPipelineWriterBase.getFileName(secretName));
+        }
+    }
+
+    @Test
+    void theDefaultKey_IsNotCheckedAgainstTheKeyRules() {
+        // N4 applies only to a key written in the name; the default key may not hold '#' (checked
+        // apart) but may hold '/'.
+        try (var writer = new FakeWriter(protector, List.of("app"), store, "a/b")) {
+            assertEquals("app", SecretPipelineWriterBase.getFileName("app"));
+        }
+    }
+
+    @Test
+    void twoRunsWithoutReplacing_CantReplaceEachOthersFile() throws IOException {
+        // The one pair the name rules leave: the secret at a/b and key b of the secret a.
+        store.set("a/b", "the secret at a/b");
+        store.set("a", "{\"b\":\"key b of a\"}");
+        try (var first = new FakeWriter(protector, List.of("a/b"), store)) {
+            pull(first);
+            first.writeProtectedSecretFiles(folder, false);
+        }
+
+        try (var second = new FakeWriter(protector, List.of("a#b"), store)) {
+            pull(second);
+
+            assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> second.writeProtectedSecretFiles(folder, false));
+        }
+        assertEquals("the secret at a/b", decrypt(Files.readString(folder.resolve("a__b")), "a__b"));
+        assertEquals(List.of("a__b"), filesInFolder());
+    }
+
+    @Test
+    void writingWithoutReplacing_RefusesAFolderOrALinkByAFilesName_AndNamesEveryOneThere() throws IOException {
+        Files.createDirectories(folder.resolve("Db-Login"));
+        Files.writeString(folder.resolve("unrelated"), "untouched");
+        symbolicLink(folder.resolve("api-key"), folder.resolveSibling("nowhere"));
+        store.set("api-key", "mine");
+        store.set("db-login", "mine");
+        store.set("other", "mine");
+        try (var writer = new FakeWriter(protector, List.of("api-key", "db-login", "other"), store)) {
+            pull(writer);
+
+            var refused = assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> writer.writeProtectedSecretFiles(folder, false));
+
+            assertTrue(refused.getMessage().contains("Db-Login, api-key"), refused.getMessage());
+        }
+        assertEquals(List.of("Db-Login", "api-key", "unrelated"), filesInFolder());
+    }
+
+    @Test
+    void aRenameWithoutReplacing_FailsIfAFileAppearedInTheMeantime_AndRemovesItsTemporaryFile() throws IOException {
+        Files.createDirectories(folder);
+        var path = folder.resolve("api-key");
+
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> SecretPipelineWriterBase.replaceFile(path, channel -> {
+            channel.write(java.nio.ByteBuffer.wrap("mine".getBytes(StandardCharsets.UTF_8)));
+            Files.writeString(path, "theirs");
+        }, false));
+
+        assertEquals("theirs", Files.readString(path));
+        assertEquals(List.of("api-key"), filesInFolder());
+    }
+
+    @Test
+    void aRenameWithoutReplacing_LeavesOneLinkToTheFile() throws IOException {
+        writeItem(writer -> {
+            try {
+                writer.writeProtectedSecretFiles(folder, false);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+
+        assertEquals(List.of("item"), filesInFolder());
+        assertEquals("s3cret", decrypt(Files.readString(folder.resolve("item")), "item"));
+        if (Files.getFileStore(folder).supportsFileAttributeView("unix"))
+            assertEquals(1, Files.getAttribute(folder.resolve("item"), "unix:nlink"));
+    }
+
+    @Test
+    void anImplementerWrittenBeforeTheFlag_ReplacesByDefault_AndRefusesToKeepFiles() throws IOException {
+        var written = new ArrayList<java.nio.file.Path>();
+        SecretPipelineWriter old = new SecretPipelineWriter() {
+            @Override
+            public Map<String, String> getProtectedSecrets() {
+                return Map.of();
+            }
+
+            @Override
+            public CompletableFuture<Void> pullSecretsAsync() {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void writeProtectedSecretFiles(java.nio.file.Path folderPath) {
+                written.add(folderPath);
+            }
+
+            @Override
+            public void writeJsonSecrets(java.nio.file.Path filePath) {
+            }
+
+            @Override
+            public CompletableFuture<Void> writeProtectedSecretFilesAsync(OutputStream destination) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> writeJsonSecretsAsync(OutputStream destination) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        old.writeProtectedSecretFiles(folder, true);
+        assertThrows(UnsupportedOperationException.class, () -> old.writeProtectedSecretFiles(folder, false));
+        assertEquals(List.of(folder), written);
+    }
+
+    @Test
     void constructor_ChecksTheDefaultKeyAndTheNameRule() {
         assertThrows(NullPointerException.class, () -> SecretPipelineWriterBase.getFileName(null));
         assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("app"), store, ""));

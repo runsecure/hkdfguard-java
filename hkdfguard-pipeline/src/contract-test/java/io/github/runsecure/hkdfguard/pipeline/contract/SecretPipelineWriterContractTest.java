@@ -424,11 +424,80 @@ public abstract class SecretPipelineWriterContractTest {
     }
 
     @Test
+    void writingAgain_ByDefault_ReplacesEachFile() throws IOException {
+        setText("item", "first");
+        try (SecretPipelineWriter writer = createWriter("item")) {
+            pull(writer);
+            writer.writeProtectedSecretFiles(folder);
+            setText("item", "second");
+            pull(writer);
+
+            writer.writeProtectedSecretFiles(folder);
+            assertEquals("second", decrypt(Files.readString(folder.resolve("item")), "item"));
+            setText("item", "third");
+            pull(writer);
+            writer.writeProtectedSecretFiles(folder, true);
+
+            assertEquals("third", decrypt(Files.readString(folder.resolve("item")), "item"));
+            assertEquals(List.of("item"), filesInFolder());
+        }
+    }
+
+    @Test
+    void writingWithoutReplacing_IntoAFolderAlreadyHoldingOneOfTheFiles_WritesNothing() throws IOException {
+        setText("api-key", "mine");
+        setText("db-login", "mine");
+        Files.createDirectories(folder);
+        Files.writeString(folder.resolve("db-login"), "theirs");
+        try (SecretPipelineWriter writer = createWriter("api-key", "db-login")) {
+            pull(writer);
+
+            var refused = assertThrows(IOException.class, () -> writer.writeProtectedSecretFiles(folder, false));
+
+            assertTrue(refused.getMessage().contains("db-login"), refused.getMessage());
+            assertEquals(List.of("db-login"), filesInFolder());
+            assertEquals("theirs", Files.readString(folder.resolve("db-login")));
+        }
+    }
+
+    @Test
+    void writingWithoutReplacing_RefusesAFileDifferingOnlyInCase() throws IOException {
+        setText("api-key", "mine");
+        Files.createDirectories(folder);
+        Files.writeString(folder.resolve("API-KEY"), "theirs");
+        try (SecretPipelineWriter writer = createWriter("api-key")) {
+            pull(writer);
+
+            assertThrows(IOException.class, () -> writer.writeProtectedSecretFiles(folder, false));
+
+            assertEquals(List.of("API-KEY"), filesInFolder());
+            assertEquals("theirs", Files.readString(folder.resolve("API-KEY")));
+        }
+    }
+
+    @Test
+    void writingWithoutReplacing_IntoAnEmptyFolder_WritesEveryFile() throws IOException {
+        setText("api-key", "s3cret");
+        setText("db-login", "hunter2");
+        try (SecretPipelineWriter writer = createWriter("api-key", "db-login")) {
+            pull(writer);
+
+            writer.writeProtectedSecretFiles(folder, false);
+
+            assertEquals(List.of("api-key", "db-login"), filesInFolder());
+            assertEquals("hunter2", decrypt(Files.readString(folder.resolve("db-login")), "db-login"));
+        }
+    }
+
+    @Test
     void writeProtectedSecretFiles_BeforeAPull_OrWithoutAFolder_Throws() {
         try (var writer = createWriter("item")) {
             assertThrows(IllegalStateException.class, () -> writer.writeProtectedSecretFiles(folder));
+            assertThrows(IllegalStateException.class, () -> writer.writeProtectedSecretFiles(folder, false));
             assertThrows(NullPointerException.class, () -> writer.writeProtectedSecretFiles(null));
+            assertThrows(NullPointerException.class, () -> writer.writeProtectedSecretFiles(null, false));
             assertThrows(IllegalArgumentException.class, () -> writer.writeProtectedSecretFiles(Path.of("")));
+            assertThrows(IllegalArgumentException.class, () -> writer.writeProtectedSecretFiles(Path.of(""), false));
             assertFalse(Files.exists(folder));
         }
     }

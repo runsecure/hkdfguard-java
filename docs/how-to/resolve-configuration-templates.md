@@ -161,18 +161,21 @@ is already resolved stays cached until you call `invalidate` or `clear`.
 
 ### Raw secrets and the `$${` escape
 
-In a template, write `$${name}` for the literal text `${name}`. The escape is applied only while a
-template is resolved, so it works only in a value that also holds at least one real item:
+In a source added with `add`, write `$${name}` for the literal text `${name}`. Nothing is looked
+up for it, whether or not the value also holds a real item:
 
 | Stored value | Returned |
 |---|---|
 | `literal $${host} and ${host}` | `literal ${host} and db.internal` |
-| `p$${a}ss` (no items) | `p$${a}ss`, unchanged |
+| `pa$${ss}word` (no other items) | `pa${ss}word` |
+| `pa$${ss}word` in an `addValuesOnly` source | `pa$${ss}word`, unchanged |
 | `p${a}ss` in an `add` source | resolved as a template: `${a}` is looked up |
 | `p${a}ss` in an `addValuesOnly` source | `p${a}ss` |
 
-So escaping is not a way to store a raw secret. Put raw secrets in a source added with
-`addValuesOnly`, unescaped.
+A value from a source added with `addValuesOnly` is returned exactly as stored, `$$` included, so
+put raw secrets there, unescaped. With a token that has no escape sequence, a value without items
+is returned unchanged. (Earlier, a value whose only items were escaped was returned with the `$$`
+still in it, because it wasn't run through the resolver.)
 
 Some things to know:
 

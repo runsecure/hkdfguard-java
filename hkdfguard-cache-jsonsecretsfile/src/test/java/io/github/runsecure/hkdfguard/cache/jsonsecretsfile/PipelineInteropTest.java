@@ -13,6 +13,7 @@ import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineData
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
+import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -45,7 +46,8 @@ class PipelineInteropTest {
 
     private static Map<String, String> secrets() {
         var secrets = new LinkedHashMap<String, String>();
-        secrets.put("db-login__password", "p\u00e4ssw\u00f6rd");
+        // A secret name, as the pipeline is given it: written as the file db-login__password.
+        secrets.put("db-login/password", "p\u00e4ssw\u00f6rd");
         secrets.put("api-key", "key+with/slashes");
         secrets.put("Zeta", "upper case, first in ordinal order");
         secrets.put("alpha.v2", "\u65e5\u672c\u8a9e \uD83D\uDD11");
@@ -80,8 +82,9 @@ class PipelineInteropTest {
 
     private static void assertEachDecrypts(ProtectedReadOnlyCache cache) {
         for (var secret : SECRETS.entrySet()) {
-            var result = new char[cache.findMaxDecryptedLength(secret.getKey()).orElseThrow()];
-            assertEquals(secret.getValue(), new String(result, 0, cache.decrypt(secret.getKey(), result)), secret.getKey());
+            var fileName = SecretPipelineWriterBase.getFileName(secret.getKey());
+            var result = new char[cache.findMaxDecryptedLength(fileName).orElseThrow()];
+            assertEquals(secret.getValue(), new String(result, 0, cache.decrypt(fileName, result)), fileName);
         }
     }
 
@@ -117,9 +120,9 @@ class PipelineInteropTest {
         assertEquals(0, process.exitValue(), tar + ": " + output);
 
         try (var files = Files.list(folder)) {
-            assertEquals(SECRETS.keySet().stream().sorted().toList(), files.map(f -> f.getFileName().toString()).sorted().toList());
+            assertEquals(SECRETS.keySet().stream().map(SecretPipelineWriterBase::getFileName).sorted().toList(), files.map(f -> f.getFileName().toString()).sorted().toList());
         }
-        for (var name : SECRETS.keySet())
+        for (var name : SECRETS.keySet().stream().map(SecretPipelineWriterBase::getFileName).toList())
             assertEquals(writer.getProtectedSecrets().get(name), Files.readString(folder.resolve(name)));
         assertEachDecrypts(new FilePerSecretCacheImpl(folder, dir.trust(), ring, new DefaultFormatProviderImpl()));
     }

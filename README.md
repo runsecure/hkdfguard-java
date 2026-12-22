@@ -38,7 +38,7 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 | `hkdfguard-cache-hashicorpvault`      | HkdfGuard.Cache.HashiCorpVault       | `HashiCorpVaultSecretCacheImpl` over one HashiCorp Vault KV secrets engine, through `java.net.http`, with a `VaultTokenProvider` |
 | `hkdfguard-cache-filepersecret`       | HkdfGuard.Cache (`FilePerSecretCache`) | `FilePerSecretCacheImpl` over a local folder of one already-encrypted file per secret, each read through `TrustedFile` on its first lookup and cached still encrypted, as the file holds it; each value bound to its file name through `ProtectedConfigurationPurpose`, and names that can't be a file name inside the folder reported missing. A module of its own because `TrustedFile` needs Java 25 and `hkdfguard-cache` targets 21 (Java 25+) |
 | `hkdfguard-cache-jsonsecretsfile`     | HkdfGuard.Cache.JsonSecretsFile      | `JsonSecretsFileReadOnlyCacheImpl` over one JSON file holding every secret, as `SecretPipelineWriter.writeJsonSecrets` writes it: a single object mapping each secret's name to its already-encrypted value. The whole file is read through `TrustedFile` on the first lookup, every value authenticated under its name (any failure refuses the whole file, which is read again next time), and the values kept still encrypted; names match ignoring ASCII case, and follow `FilePerSecretCacheImpl`'s name rule (see [Reading secrets from one JSON file](#reading-secrets-from-one-json-file)) (Java 25+) |
-| `hkdfguard-pipeline`                  | HkdfGuard.Pipeline                   | `SecretPipelineWriterBase`, the shared base of the secret stores' `SecretPipelineWriter`s: takes a fixed list of secret names - `name` or `name#key` - and a `PipelineDataProtector`, reads each secret once however many of its keys are listed, encrypts every value at once bound to its file name (`/` and `#` become `__`), keeps only the encrypted values, and writes them as one file per secret, the layout `FilePerSecretCacheImpl` reads, or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCacheImpl` reads - each also to a stream, as a PAX tar archive of the files or as the JSON, for a remote command's stdin such as `ssh -T host sudo -n tar -x …`; no key ring is involved - a store's writer supplies only `readSecret` (and `readSecretAsync` for an asynchronous client). A value that isn't UTF-8 text is refused, since the protector encrypts text. Never depends on the runtime caches, only on `FilePerSecretCacheImpl`'s file-name rule, which is why it needs Java 25 (see [Writing secret files in a provisioning pipeline](#writing-secret-files-in-a-provisioning-pipeline)) (Java 25+) |
+| `hkdfguard-pipeline`                  | HkdfGuard.Pipeline                   | `SecretPipelineWriterBase`, the shared base of the secret stores' `SecretPipelineWriter`s: takes a fixed list of secret names - `name` or `name#key` - and a `PipelineDataProtector`, reads each secret once however many of its keys are listed, encrypts every value at once bound to its file name (`/` and `#` become `__`; a name is refused if it holds `__`, has `_` beside `/` or `#`, has an empty part, or has `/` or `#` in its key, so a file name comes from only one secret name - see [Name the secrets](#name-the-secrets)), keeps only the encrypted values, and writes them as one file per secret, the layout `FilePerSecretCacheImpl` reads (replacing a file already there, or with `writeProtectedSecretFiles(folder, false)` refusing to, for a folder runs share), or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCacheImpl` reads - each also to a stream, as a PAX tar archive of the files or as the JSON, for a remote command's stdin such as `ssh -T host sudo -n tar -x …`; no key ring is involved - a store's writer supplies only `readSecret` (and `readSecretAsync` for an asynchronous client). A value that isn't UTF-8 text is refused, since the protector encrypts text. Never depends on the runtime caches, only on `FilePerSecretCacheImpl`'s file-name rule, which is why it needs Java 25 (see [Writing secret files in a provisioning pipeline](#writing-secret-files-in-a-provisioning-pipeline)) (Java 25+) |
 | `hkdfguard-pipeline-awssecretsmanager` | HkdfGuard.Pipeline.AwsSecretsManager | `AwsSecretsManagerSecretPipelineWriterImpl`: `name` for the whole SecretString or `name#key` for a member of a key/value secret, read with `GetSecretValue` through the application's `SecretsManagerAsyncClient`, whose per-request plugin hands the response body to the writer and the SDK an empty object; a SecretBinary is refused (Java 25+) |
 | `hkdfguard-pipeline-azurekeyvault`    | HkdfGuard.Pipeline.AzureKeyVault     | `AzureKeyVaultSecretPipelineWriterImpl`: `name` for a secret's whole value or `name#key` for a member of a JSON object value, read with Get Secret through the writer's own `SecretClient`, whose pipeline policy hands the response body to the writer and `SecretClient` an empty object (Java 25+) |
 | `hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriterImpl`: `id` for the latest version's whole payload or `id#key` for a member of a JSON object payload, read with AccessSecretVersion; each payload checked against its CRC32C and the secret it names, encrypted straight from the parsed bytes and zeroed, as is gRPC's receive buffer (Java 25+) |
@@ -1088,14 +1088,51 @@ read (1-255 ASCII letters, digits, `-`, `_` and `.`, neither starting nor ending
 Windows device name such as `NUL` or `com1.txt`), is refused by the
 constructor, and so are two names whose file names differ only in case.
 
+### Name the secrets
+
+So that one file name can come from only one secret, the writer's constructor refuses a name that:
+
+| Rule | Refused | Why: it would be the same file as |
+|---|---|---|
+| 1. Holds `__` | `prod__orders` | `prod/orders` or `prod#orders` |
+| 2. Has `_` beside `/` or `#` | `prod_/orders`, `prod/_orders`, `prod_#key`, `prod#_key` | each other (`prod___orders`) |
+| 3. Has an empty part: starts or ends with `/`, or holds `//` | `/prod`, `prod/`, `prod//orders`, `prod/#key` | `__prod`, `prod__`, ... |
+| 4. Has `/` or `#` in its key | `prod#orders/key`, `prod#a#b` | `prod/orders#key`, `prod/a#b` |
+
+The `IllegalArgumentException` names the secret and the rule. A `_` anywhere else is fine:
+`orders_db/api_key#value_1` is `orders_db__api_key__value_1`. A name without `#` that reads
+Vault's `defaultKey` isn't checked against rule 4. File names are unchanged for every name still
+accepted.
+
+One pair still makes the same file: `a/b` (the secret at the path `a/b`) and `a#b` (the key `b`
+of the secret `a`) are both `a__b`. A single writer refuses the two together. If several runs or
+writers write into one folder, pass `false` for `replaceExisting`:
+
+```java
+writer.writeProtectedSecretFiles(Path.of("/etc/hkdfguard/secrets/myapp"), false);
+```
+
+Then the writer writes nothing if anything is already in the folder by one of its files' names, even
+in another case, and fails with `FileAlreadyExistsException` naming them, so one run can't replace
+another's value. Each file is then put in place by a hard link that fails if anything has appeared
+at its name since (on a file system without links, a move without `REPLACE_EXISTING`), and its
+temporary file is removed. Empty the folder before writing the next release into it. The
+one-argument `writeProtectedSecretFiles(folder)`, the same as passing `true`, replaces each file
+in place, which suits a folder only one run writes. `SecretPipelineWriter` declares both; its
+default for the two-argument form, kept for implementations written before it, replaces with
+`true` and throws `UnsupportedOperationException` with `false`.
+
+A tar archive from `writeProtectedSecretFilesAsync` is unpacked by the remote `tar`, which replaces
+files too: unpack into a folder just emptied, or add GNU tar's `--keep-old-files`.
+
 `pullSecretsAsync` reads every secret, one after another, replacing whatever an earlier pull kept;
 `getProtectedSecrets()` then holds each encrypted value by file name. Secrets that don't exist, or
 have no such key, are all reported together in one `NoSuchElementException` failing the future,
 once every other secret has been kept, so the rest can still be written. Any other failure (access
 denied, the store unreachable) fails the future with the store's exception, and nothing is kept.
 `writeProtectedSecretFiles` creates the folder if it doesn't exist and writes one UTF-8 file per
-secret, without a byte order mark, replacing a file by that name and leaving every other file as it
-is; before a pull it throws `IllegalStateException`. Only ciphertext is written, but
+secret, without a byte order mark, replacing a file by that name (unless `replaceExisting` is
+`false`, above) and leaving every other file as it is; before a pull it throws `IllegalStateException`. Only ciphertext is written, but
 `FilePerSecretCacheImpl` refuses a folder or file anyone but administrators and the principals it
 trusts can modify, so write where the deployment can set that, or set it once they're written.
 Each file is written to a new file beside it, then renamed over the old one, so a reader never sees

@@ -15,6 +15,7 @@ import java.nio.CharBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -62,6 +63,20 @@ import java.util.function.Predicate;
  * file name FilePerSecretCacheImpl couldn't read is refused. Each value is encrypted bound to its file
  * name - {@code encrypt(value, fileName)} - which is the name FilePerSecretCacheImpl decrypts it
  * under, so a renamed file fails authentication.
+ * <p>
+ * So that a file name comes from only one secret name, a name is also refused if it:
+ * <ol>
+ * <li>holds "__" ("a__b" would be a__b, as "a/b" is);</li>
+ * <li>has '_' beside '/' or '#' ("a_/b" and "a/_b" would both be a___b);</li>
+ * <li>has an empty part: starts or ends with '/', or holds "//" ("a//b" would be a____b, and "a/"
+ * a__);</li>
+ * <li>has '/' or '#' in its key ("a#b/c" would be a__b__c, as "a/b#c" is).</li>
+ * </ol>
+ * A run of one '_' in a file name is then the name's own and a run of two is a '/' or '#'. The one
+ * pair left is "a/b" (the secret at a/b) and "a#b" (key b of the secret a), which both write a__b:
+ * one writer refuses the two together, as it does any two names whose file names differ only in
+ * case, and {@link #writeProtectedSecretFiles(Path, boolean)} with replaceExisting false keeps runs
+ * sharing a folder from replacing each other's files.
  * <p>
  * A secret's plaintext never becomes a String: {@link #protect} takes it as UTF-8 bytes, which the
  * store's writer keeps in an array of its own, and decodes it into a char array for the protector,
@@ -124,8 +139,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      *                          secret's whole value
      * @throws NullPointerException     protector, secretNames or isValidSecretName is null
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name the store can't
-     *                                  hold (with a key), one whose file name isn't one
-     *                                  FilePerSecretCacheImpl can read, or two with the same file
+     *                                  hold (with a key), one whose file name another name could
+     *                                  make (see the class description), one whose file name isn't
+     *                                  one FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case; or defaultKey is empty or holds '#'
      */
     protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName,
@@ -186,10 +202,34 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     }
 
     /**
+     * {@link #writeProtectedSecretFiles(Path, boolean)} replacing any file already there by a
+     * secret's name: {@code writeProtectedSecretFiles(folderPath, true)}.
+     *
+     * @param folderPath the folder to write to, absolute or relative to the working directory
+     * @throws NullPointerException     folderPath is null
+     * @throws IllegalArgumentException folderPath is empty
+     * @throws IllegalStateException    no pull has completed
+     * @throws IOException              the folder or a file couldn't be written
+     */
+    @Override
+    public final void writeProtectedSecretFiles(Path folderPath) throws IOException {
+        writeProtectedSecretFiles(folderPath, true);
+    }
+
+    /**
      * Writes every secret in {@link #getProtectedSecrets()} as a file in {@code folderPath},
      * creating the folder if it doesn't exist: the file named for it, holding its encrypted,
      * formatted value as UTF-8, without a byte order mark. A file already there by that name is
-     * replaced; any other file is left as it is.
+     * replaced, unless {@code replaceExisting} is false; any other file is left as it is.
+     * <p>
+     * Pass false for a folder that more than one run, or more than one writer, writes into. Then
+     * nothing is written if anything is already there by one of the files' names, or by one
+     * differing from it only in ASCII case - a file, a folder, a link - so one run can't replace
+     * another's value: "a/b" and "a#b" (key b of secret a) both write a__b. The folder is checked
+     * before any file is written, and each file is then put in place with a link that fails if
+     * anything is at its name (or, on a file system without links, a move without
+     * REPLACE_EXISTING), so a file that appears after the check isn't replaced either. Clear the
+     * folder before writing the next release into it.
      * <p>
      * Each file is written to a new file beside it and renamed over it, so a reader never sees it
      * half written, and whatever was there by that name - a symbolic link, a hard link - is
@@ -202,14 +242,18 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * can set that, or set it once they're written. The folder itself is trusted as given, so it
      * must not be one an untrusted account can replace.
      *
-     * @param folderPath the folder to write to, absolute or relative to the working directory
-     * @throws NullPointerException     folderPath is null
-     * @throws IllegalArgumentException folderPath is empty
-     * @throws IllegalStateException    no pull has completed
-     * @throws IOException              the folder or a file couldn't be written
+     * @param folderPath      the folder to write to, absolute or relative to the working directory
+     * @param replaceExisting whether a file already there by a secret's name is replaced (what
+     *                        {@link #writeProtectedSecretFiles(Path)} does) or refused
+     * @throws NullPointerException       folderPath is null
+     * @throws IllegalArgumentException   folderPath is empty
+     * @throws IllegalStateException      no pull has completed
+     * @throws FileAlreadyExistsException replaceExisting is false and something is already there by
+     *                                    a file's name; the files already there are named
+     * @throws IOException                the folder or a file couldn't be written
      */
     @Override
-    public final void writeProtectedSecretFiles(Path folderPath) throws IOException {
+    public final void writeProtectedSecretFiles(Path folderPath, boolean replaceExisting) throws IOException {
         Objects.requireNonNull(folderPath, "folderPath");
         if (folderPath.toString().isEmpty())
             throw new IllegalArgumentException("folderPath must not be empty.");
@@ -217,15 +261,60 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
         var folder = folderPath.toAbsolutePath().normalize();
         Files.createDirectories(folder);
+        if (!replaceExisting) {
+            // Checked first, so a refused run writes nothing; each file's link below refuses one that
+            // appears in the meantime.
+            var existing = new TreeSet<String>();
+            try (var entries = Files.newDirectoryStream(folder)) {
+                for (var entry : entries) {
+                    var name = entry.getFileName().toString();
+                    // File names are ASCII, so only an ASCII name can match one ignoring ASCII case;
+                    // the map's order would also fold some non-ASCII letters into ASCII ones.
+                    if (isAscii(name) && writableProtectedSecrets.containsKey(name))
+                        existing.add(name);
+                }
+            }
+            if (!existing.isEmpty())
+                throw new FileAlreadyExistsException(folder.toString(), null, "already holds " + String.join(", ", existing)
+                        + ": nothing was written, since replacing a file isn't allowed.");
+        }
+
         for (var secret : writableProtectedSecrets.entrySet())
-            replaceFile(folder.resolve(secret.getKey()), secret.getValue().getBytes(StandardCharsets.UTF_8));
+            replaceFile(folder.resolve(secret.getKey()), secret.getValue().getBytes(StandardCharsets.UTF_8), replaceExisting);
+    }
+
+    private static boolean isAscii(String name) {
+        for (var i = 0; i < name.length(); i++) {
+            if (name.charAt(i) >= 0x80)
+                return false;
+        }
+        return true;
+    }
+
+    /** Writes a new file's content. */
+    interface FileContent {
+        void writeTo(FileChannel channel) throws IOException;
+    }
+
+    private static void replaceFile(Path path, byte[] content, boolean replace) throws IOException {
+        replaceFile(path, channel -> {
+            var buffer = ByteBuffer.wrap(content);
+            while (buffer.hasRemaining())
+                channel.write(buffer);
+        }, replace);
     }
 
     /**
-     * Replaces the file at {@code path} with {@code content}: writes a new file beside it - created,
-     * never opened, so nothing already there is written through - flushes it to disk, and renames
-     * it over {@code path}. The rename replaces a link by that name rather than following it. On
-     * failure the new file is deleted and whatever was at {@code path} is left as it was.
+     * Replaces the file at {@code path} with what {@code content} writes: writes a new file beside
+     * it - created, never opened, so nothing already there is written through - flushes it to disk,
+     * and renames it over {@code path}. The rename replaces a link by that name rather than following
+     * it. On failure the new file is deleted and whatever was at {@code path} is left as it was.
+     * <p>
+     * With {@code replace} false, nothing at {@code path} is ever replaced: the new file is put in
+     * place by a hard link to {@code path}, which fails if anything is there, and the temporary name
+     * is then removed. ATOMIC_MOVE can't do this: it renames over whatever is there, REPLACE_EXISTING
+     * or not. Where the file system has no links, a move without either option, which checks and then
+     * renames, is the fallback.
      * <p>
      * Where the file system has POSIX permissions, the new file is never writable by anyone but its
      * owner. A new file is created readable by all (0644) less whatever the process's umask takes
@@ -235,7 +324,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * put an older value back in its place. Elsewhere (Windows) the new file takes its folder's
      * inherited permissions.
      */
-    private static void replaceFile(Path path, byte[] content) throws IOException {
+    static void replaceFile(Path path, FileContent content, boolean replace) throws IOException {
         var suffix = new byte[8];
         TEMPORARY_NAMES.nextBytes(suffix);
         // A leading '.' is never a secret's file name, so FilePerSecretCacheImpl never reads it.
@@ -249,10 +338,13 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
                             PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_READ, PosixFilePermission.OTHERS_READ))}
                     : new FileAttribute<?>[0];
             try (var channel = FileChannel.open(temporary, EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), attributes)) {
-                var buffer = ByteBuffer.wrap(content);
-                while (buffer.hasRemaining())
-                    channel.write(buffer);
+                content.writeTo(channel);
                 channel.force(true);
+            }
+
+            if (!replace) {
+                placeWithoutReplacing(temporary, path);
+                return;
             }
 
             if (posix && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
@@ -267,6 +359,18 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             }
             throw e;
         }
+    }
+
+    // Puts temporary in place at path only if nothing is there: link(2) (CreateHardLink on Windows)
+    // fails with FileAlreadyExistsException if anything is, so no check-then-act race.
+    private static void placeWithoutReplacing(Path temporary, Path path) throws IOException {
+        try {
+            Files.createLink(path, temporary);
+        } catch (UnsupportedOperationException noLinks) {
+            Files.move(temporary, path);
+            return;
+        }
+        Files.delete(temporary);
     }
 
     /**
@@ -309,7 +413,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         // An absolute path always has a parent: at the least, its root.
         var path = filePath.toAbsolutePath().normalize();
         Files.createDirectories(path.getParent());
-        replaceFile(path, JsonSecretsText.of(inFileNameOrder()));
+        replaceFile(path, JsonSecretsText.of(inFileNameOrder()), true);
     }
 
     /**
@@ -320,6 +424,10 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * secret, in file-name order (ordinal), mode 0644 and modified now - the values are encrypted,
      * and only who may write them matters to FilePerSecretCacheImpl; with --no-same-owner they
      * belong to whoever unpacks them. destination is flushed and left open: close it afterwards.
+     * <p>
+     * The remote tar replaces any file already there, as {@link #writeProtectedSecretFiles(Path)}
+     * does by default. Where runs share a folder, unpack into one just emptied, or add GNU tar's
+     * --keep-old-files, which refuses a file already there.
      * <p>
      * The archive is built from what getProtectedSecrets() holds when this is called, and written
      * on a virtual thread of its own; cancelling the returned future interrupts it - a stream that
@@ -573,6 +681,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             if (name.isEmpty() || !isValidSecretName.test(name) || (key != null && key.isEmpty()))
                 throw new IllegalArgumentException("'" + secretName + "' isn't a secret name this store can hold, with a key after '"
                         + KEY_SEPARATOR + "' if any.");
+            var reason = ambiguousFileNameReason(secretName, name, separator < 0 ? null : key);
+            if (reason != null)
+                throw new IllegalArgumentException("'" + secretName + "' " + reason + ", so its file name '" + fileName + "' could also be another secret's.");
             if (!FilePerSecretCacheImpl.isValidName(fileName))
                 throw new IllegalArgumentException("'" + secretName + "' can't be written as a file: its file name '" + fileName + "' must be 1-"
                         + FilePerSecretCacheImpl.MAX_NAME_LENGTH + " ASCII letters, digits, '-', '_' and '.', neither starting nor ending with '.', and not"
@@ -582,6 +693,24 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
             requests.computeIfAbsent(name, ignored -> new ArrayList<>()).add(new SecretRequest(secretName, key, fileName));
         }
+    }
+
+    // Why secretName's file name couldn't be read back as only that name, or null if it can. Each '/'
+    // and '#' becomes FILE_NAME_SEPARATOR ("__"), so with these refused a run of one '_' in a file name
+    // is the name's own and a run of two is a separator. key is null when the name lists none: the
+    // default key is never checked here.
+    private static String ambiguousFileNameReason(String secretName, String name, String key) {
+        if (secretName.contains(FILE_NAME_SEPARATOR))
+            return "holds '" + FILE_NAME_SEPARATOR + "', which is what '/' and '" + KEY_SEPARATOR + "' become";
+        for (var pair : List.of("_/", "/_", "_" + KEY_SEPARATOR, KEY_SEPARATOR + "_")) {
+            if (secretName.contains(pair))
+                return "has '_' beside '/' or '" + KEY_SEPARATOR + "' ('" + pair + "')";
+        }
+        if (name.startsWith("/") || name.endsWith("/") || name.contains("//"))
+            return "has an empty part: it starts or ends with '/', or holds '//'";
+        if (key != null && (key.indexOf('/') >= 0 || key.indexOf(KEY_SEPARATOR) >= 0))
+            return "has '/' or '" + KEY_SEPARATOR + "' in its key";
+        return null;
     }
 
     // One JSON object and nothing after it but whitespace.

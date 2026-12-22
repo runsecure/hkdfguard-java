@@ -206,18 +206,35 @@ class ResolvingProtectedCacheCollectionTest {
     }
 
     @Test
-    void anEscape_AppliesOnlyWhileATemplateIsResolved() {
+    void anEscapedItem_ReadsAsLiteralText_EvenWhenTheValueHasNoOtherItems() {
         var store = new PlainSource()
-                .with("template", "literal $${host} and ${host}")
-                .with("raw", "p$${a}ss")
+                .with("only-escaped", "pa$${ss}word")
+                .with("mixed", "${host}:$${literal}")
                 .with("host", "db.internal");
         var secrets = new ResolvingProtectedCacheCollection(ring).add(store);
 
-        assertEquals("literal ${host} and db.internal", chars(secrets, "template"));
-        // No items, so not a template: answered unchanged, escape and all. A raw secret that may
-        // contain "${" belongs in a values-only source, unescaped.
-        assertEquals("p$${a}ss", chars(secrets, "raw"));
+        assertEquals("pa${ss}word", chars(secrets, "only-escaped"));
+        assertEquals("db.internal:${literal}", chars(secrets, "mixed"));
+        // The escaped names are never looked up.
+        assertEquals(0, store.decryptCount("ss") + store.lengthLookupCount("ss"));
+        assertEquals(0, store.decryptCount("literal") + store.lengthLookupCount("literal"));
+    }
+
+    @Test
+    void aValuesOnlySourceValue_IsReturnedVerbatim_EscapesIncluded() {
+        var secrets = new ResolvingProtectedCacheCollection(ring).addValuesOnly(new PlainSource().with("value", "pa$${ss}word"));
+
+        assertEquals("pa$${ss}word", chars(secrets, "value"));
         assertEquals("p${a}ss", chars(new ResolvingProtectedCacheCollection(ring).addValuesOnly(new PlainSource().with("raw", "p${a}ss")), "raw"));
+    }
+
+    @Test
+    void withATokenWithoutAnEscape_AValueWithoutItems_IsAnsweredUnchanged() {
+        var token = new ConfigurationItemTokenBase("${", "}", null) {
+        };
+        var secrets = new ResolvingProtectedCacheCollection(ring, token, 64).add(new PlainSource().with("value", "pa$$word"));
+
+        assertEquals("pa$$word", chars(secrets, "value"));
     }
 
     @Test
