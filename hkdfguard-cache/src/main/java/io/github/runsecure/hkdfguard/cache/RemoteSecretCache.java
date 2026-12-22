@@ -559,21 +559,16 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             if (isRememberedMiss(name))
                 return false;
 
-            boolean populated;
+            // Either way, the miss is remembered before the fetch finishes (rememberMissIfAbsent).
             if (owner.fetchTimeoutNanos > 0) {
                 // Through fetchAsync, which - unlike a fetch on this thread - can be abandoned.
                 try {
-                    populated = startOrJoinAsync(name).join();
+                    return startOrJoinAsync(name).join();
                 } catch (CompletionException e) {
                     throw propagate(e);
                 }
-            } else {
-                populated = fetchOrJoin(name);
             }
-
-            if (getEntry(name) == null)
-                rememberMiss(name);
-            return populated;
+            return fetchOrJoin(name);
         }
 
         private boolean fetchOrJoin(String name) {
@@ -583,7 +578,10 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
                 var running = fetches.putIfAbsent(secretEntryName, fetch);
                 if (running != null) {
                     try {
-                        return running.join();
+                        var populated = running.join();
+                        // name may be another key of the secret the running fetch was started for.
+                        rememberMissIfAbsent(name);
+                        return populated;
                     } catch (CancellationException e) {
                         // Cancelled by the lookup that started it: fetch again.
                         fetches.remove(secretEntryName, running);
@@ -595,6 +593,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
 
                 try {
                     var populated = owner.populate(secretEntryName);
+                    rememberMissIfAbsent(name);
                     fetches.remove(secretEntryName, fetch);
                     fetch.complete(populated);
                     return populated;
@@ -614,14 +613,20 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             if (isRememberedMiss(name))
                 return CompletableFuture.completedFuture(false);
 
-            var population = startOrJoinAsync(name);
-            population.whenComplete((populated, error) -> {
-                if (error == null && getEntry(name) == null)
-                    rememberMiss(name);
-            });
-            return population;
+            return startOrJoinAsync(name);
         }
 
+        // Remembers a miss for name once its fetch has finished without an entry for it. Called
+        // before the fetch leaves fetches and before any lookup's future completes, so a lookup
+        // made the moment one completes - even on the completing thread - sees the miss instead
+        // of starting another fetch.
+        private void rememberMissIfAbsent(String name) {
+            if (getEntry(name) == null)
+                rememberMiss(name);
+        }
+
+        // Records the miss for name itself (see rememberMissIfAbsent) before completing the
+        // future it hands back.
         private CompletableFuture<Boolean> startOrJoinAsync(String name) {
             var secretEntryName = secretEntryNameOf(name);
             var fetch = new CompletableFuture<Boolean>();
@@ -631,6 +636,8 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
 
             var population = owner.populateAsync(secretEntryName);
             population.whenComplete((populated, error) -> {
+                if (error == null)
+                    rememberMissIfAbsent(name);
                 fetches.remove(secretEntryName, fetch);
                 if (error != null)
                     fetch.completeExceptionally(error instanceof CompletionException ? error : new CompletionException(error));
@@ -663,6 +670,8 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             var joined = new CompletableFuture<Boolean>();
             running.whenComplete((populated, error) -> {
                 if (error == null) {
+                    // name may be another key of the secret the running fetch was started for.
+                    rememberMissIfAbsent(name);
                     joined.complete(populated);
                 } else if (running.isCancelled()) {
                     // Cancelled by the lookup that started it: fetch again, unless this one has

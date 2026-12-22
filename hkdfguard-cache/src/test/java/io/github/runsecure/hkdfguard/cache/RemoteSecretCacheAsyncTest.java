@@ -148,6 +148,29 @@ class RemoteSecretCacheAsyncTest {
         assertEquals(2, cache.asyncFetches.size());
     }
 
+    @Test
+    void aMiss_IsRemembered_BeforeTheLookupThatFoundItCompletes() {
+        // A lookup made the moment the first one completes - here, on the thread that completes it -
+        // must see the miss, not start a second fetch.
+        var cache = create();
+        var gate = new CompletableFuture<Void>();
+        cache.onFetchAsync = (name, sink) -> gate;
+        var second = new CompletableFuture<Integer>();
+
+        var first = cache.decryptAsync("later", new byte[16]);
+        first.thenRun(() -> cache.decryptAsync("later", new byte[16]).whenComplete((length, error) -> {
+            if (error != null)
+                second.completeExceptionally(error);
+            else
+                second.complete(length);
+        }));
+        gate.complete(null);
+
+        assertEquals(0, Futures.await(first));
+        assertEquals(0, Futures.await(second));
+        assertEquals(1, cache.asyncFetches.size());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"in:valid", "s#bad key", "#key"})
     void anInvalidName_IsMissing_WithoutAFetch(String name) {
