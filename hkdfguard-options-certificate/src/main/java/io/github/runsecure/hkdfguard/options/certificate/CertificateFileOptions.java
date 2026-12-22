@@ -63,7 +63,8 @@ public final class CertificateFileOptions {
 
     /**
      * The name of the secret holding the key's password, as a protected secret source - a
-     * FilePerSecretCacheImpl, a remote secret cache, systemd credentials - is asked for it. The
+     * FilePerSecretCacheImpl, a remote secret cache, or on Linux hkdfguard-native's NativeSecretSource
+     * (a file written by {@code hkdfguard protect}, whose secret names are lowercase) - is asked for it. The
      * password is decrypted only while the key is read, into a {@code char[]} zeroed straight after.
      *
      * @return the secret's name, or {@code null} when unset

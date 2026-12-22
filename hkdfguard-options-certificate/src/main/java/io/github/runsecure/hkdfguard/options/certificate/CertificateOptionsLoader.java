@@ -104,7 +104,8 @@ public final class CertificateOptionsLoader {
      *
      * @param passwords where a file's password is read from, by
      *                  {@link CertificateFileOptions#getPasswordSecretName()} - a FilePerSecretCacheImpl,
-     *                  a remote secret cache, systemd credentials; {@code null} when no file has one
+     *                  a remote secret cache, or on Linux hkdfguard-native's NativeSecretSource;
+     *                  {@code null} when no file has one
      */
     public CertificateOptionsLoader(ProtectedReadOnlyCache passwords) {
         this(passwords, null);

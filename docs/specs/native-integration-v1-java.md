@@ -197,9 +197,34 @@ cause.
 ## 8. Steps 3–5
 
 As the spec's §17: the pipeline (`PipelineDataProtectorImpl` with both algorithms; done, see §4),
-`NativeSecretSource` (with `hkdfguard-systemdcredentials` deleted and
-`options-certificate` moved onto it), then the docs (`deliver-a-dek.md`,
+`NativeSecretSource` (done, below), then the docs (`deliver-a-dek.md`,
 `protect-a-certificate-password.md`, README, release notes).
+
+**Step 4, done.** `NativeSecretSource` (`hkdfguard-native`) follows .NET's §10.1 class:
+construction checks the service name, each secret name (1–64 of `[a-z0-9._-]`; uppercase
+refused, `isValidSecretName` public) and each path (absolute, no NUL), copies the map, then
+refuses a library without `SECRETS` with `UnsupportedOperationException` (on Linux, "install
+0.9.4"; elsewhere, "Linux only", naming the keychain and the certificate store). Every lookup
+opens the file and unwraps again; a name not in the map returns 0 without a native call; the
+secret array is zeroed in a `finally` on every path; `decrypt(char[])` decodes strict UTF-8
+straight into the result (no intermediate `char[]`), zeroing it when it overflows or the bytes
+aren't UTF-8. `hkdfguard-systemdcredentials` is deleted with its root-pom entries.
+`hkdfguard-options-certificate` already took any `ProtectedReadOnlyCache`, as .NET's loader
+takes `IProtectedReadOnlyCache`, so only its javadoc changed; it doesn't depend on
+`hkdfguard-native`, as .NET's doesn't. Differences from .NET:
+
+- **File errors are unchecked.** `ProtectedReadOnlyCache.decrypt` declares no checked
+  exception, so §11's file statuses (`NoSuchFileException`, `AccessDeniedException`,
+  `InvalidKeyFileException`, `IOException`) arrive as the cause of an `UncheckedIOException`, as
+  `FilePerSecretCacheImpl` already reports an unreadable file. Other statuses are thrown as
+  mapped.
+- **No pinned buffer.** The secret is in a heap `byte[]` zeroed after the copy (§4's "Java can't
+  pin memory").
+- **Platform for the message** comes from `NativeErrors`' platform, which the tests inject, not
+  from a second OS check.
+- **Integration tests** (`NativeSecretSourceIntegrationTest`) need Linux, the provisioned
+  service, a key file folder and the `hkdfguard` command; on macOS and Windows only the
+  refusal test runs, against the installed library.
 
 ## 9. Compatibility
 

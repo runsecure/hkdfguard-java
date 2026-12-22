@@ -86,8 +86,6 @@
     <!-- Where one certificate and its key are opened from - the Windows store, the macOS keychain,
          a password-protected file - through the JDK's own KeyStore, CertificateFactory and PBE. -->
     <module>hkdfguard-options-certificate</module>
-    <!-- Linux credentials through systemd-creds, and a ProtectedReadOnlyCache over them. -->
-    <module>hkdfguard-systemdcredentials</module>
     <!-- ${...} templates resolved from the caches: a port of HkdfGuard.Integration.ConfigurationResolver,
          with the parts of ConfigurationResolver it uses. -->
     <module>hkdfguard-integration-configurationresolver</module>
@@ -100,8 +98,8 @@
          (diagnostics, abstractions, the managed provider, key rings and caches). Only
          hkdfguard-platform, hkdfguard-native-interop, hkdfguard-native and hkdfguard-securefile (with
          hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
-         read secret files through it, hkdfguard-options-certificate and
-         hkdfguard-systemdcredentials, which read certificates and credentials through it, and hkdfguard-pipeline and its four store writers, which
+         read secret files through it, hkdfguard-options-certificate, which reads certificates
+         through it, and hkdfguard-pipeline and its four store writers, which
          follow hkdfguard-cache-filepersecret's file-name rule)
          need Java 25 and override
          this: their native calls use the Foreign Function & Memory API, final only from Java 22. Building still needs JDK 25 (see the
@@ -266,11 +264,6 @@
       <dependency>
         <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-options-certificate</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-systemdcredentials</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
