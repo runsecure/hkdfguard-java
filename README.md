@@ -1,16 +1,80 @@
 # hkdfguard-java
 
-HkdfGuard Key Wrapping and Secret Protection library for Java - the Java port of
-[hkdfguard-dotnet](https://github.com/runsecure/hkdfguard-dotnet). Values encrypted by either
-library decrypt with the other: the wire format, AAD rules, AES-GCM layout, span/metric names and
-log event ids are identical.
+HkdfGuard data and secret protection for Java - the Java port of
+[hkdfguard-dotnet](https://github.com/runsecure/hkdfguard-dotnet). Application code encrypts and
+decrypts through a `KeyRing`, with versioned keys, AES-256-GCM or ChaCha20-Poly1305, and
+purpose-scoped Additional Authenticated Data (AAD). On a host, the keys are held, and every
+encryption and decryption under them is done, by the native HkdfGuard library, under a key
+encryption key (KEK) the platform protects: TPM2 on Linux, the Secure Enclave on macOS, the
+Platform Crypto Provider (TPM) on Windows. Values encrypted by either port decrypt with the other:
+the value format, AAD rules, algorithms, span and metric names, and log event ids are the same.
 
 Requires **Java 21** or later (the previous LTS) for every module except `hkdfguard-platform`,
-`hkdfguard-native-interop`, `hkdfguard-securefile`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`, `hkdfguard-options-certificate`, `hkdfguard-systemdcredentials` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native
-library calls and the file checks use the Java FFM API, which is final only from Java 22 - hence those
-modules' higher minimum. On Java 21, use the managed crypto provider (`hkdfguard-cryptoprovider-managed`)
-with ephemeral keys. Building the library needs JDK 25; CI also
-runs the Java 21 modules' tests on a Java 21 runtime.
+`hkdfguard-native-interop`, `hkdfguard-native`, `hkdfguard-securefile`,
+`hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`,
+`hkdfguard-options-certificate` and the five `hkdfguard-pipeline` modules, which require
+**Java 25** (the current LTS). Native library calls and the file checks use the Java FFM API, which
+is final only from Java 22 - hence those modules' higher minimum. On Java 21, use the managed crypto
+provider (`hkdfguard-cryptoprovider-managed`) with ephemeral keys. Managed keys encrypt through the
+JDK's own JCE (`AES/GCM/NoPadding` and `ChaCha20-Poly1305`); telemetry is the OpenTelemetry API;
+logging is SLF4J. Building the library needs JDK 25; CI also runs the Java 21 modules' tests on a
+Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
+[Upgrading from 0.9.2](#upgrading-from-092).
+
+## Key concepts
+
+- **On a host, the DEK never enters the JVM.** A data encryption key (DEK) lives in a key file,
+  wrapped under the KEK the native library holds for a service. The library opens the key file,
+  reveals the DEK into its own protected memory, and does every encrypt and decrypt there
+  (`NativeCryptoProvider`, in `hkdfguard-native`). Java hands it the key file's path, the plaintext
+  and the value; it never sees the DEK and never opens a key file itself. A DEK is in Java's memory
+  in only two places: a deployment pipeline, which generates it (`PipelineDataProtectorImpl`), and
+  a managed ephemeral key (below).
+- **Identified by service name.** The native library finds a KEK by its service name, not by any
+  secret this library holds. `KeyRingBuilder.withServiceName` carries it, and it is required
+  whenever the ring has a key file or a native ephemeral key.
+- **The native library runs each key's session, under the machine's policy.** A key file's DEK
+  stays in a native session between calls. The library re-reads the key file and reveals the DEK
+  again every `refresh_seconds` (60 by default), so a revoked KEK, a removed key file or a
+  tightened policy stops a running process within a few intervals: after `max_refresh_failures`
+  (3) failed refreshes in a row the library wipes the key, and every `encrypt` and `decrypt` throws
+  `CryptographicException` ("Key access is suspended") until a refresh succeeds, with no restart.
+  An idle session is wiped after `idle_seconds` (900) and reopened by the next call. These
+  settings, and fail-open, are in the native policy's `[session]` table, owned by an
+  administrator; application code can't change or weaken them. `buildAsync` opens every key with
+  a throwaway encrypt, so a missing, untrusted or unusable key file fails at startup, not at the
+  first `encrypt`.
+- **One DEK, one algorithm.** Each key is AES-256-GCM (the default) or ChaCha20-Poly1305, fixed
+  when the ring is built: `withAlgorithm` sets the ring's default, and `withKeyFile` and
+  `withEphemeralKey` can override it per key. Values are `enc::v{version}::{base64}` either way,
+  and nothing in a value or a key file says which algorithm made it: the key version decides. So
+  **every consumer of a key file configures the algorithm that came with it** - the pipeline
+  delivers the two together (see [Deliver a DEK](docs/how-to/deliver-a-dek.md)). A key configured
+  with the wrong algorithm never yields wrong plaintext: every value fails with an
+  `AuthenticationTagMismatchException` that names the key version and the algorithm configured.
+- **Three kinds of key, two lifetimes.**
+  - *Key files* exist so the application can **decrypt** what its pipeline wrote. Each deployment
+    gets a fresh random DEK: the pipeline generates it, protects that deployment's configuration
+    with it, and delivers it to the host, where `hkdfguard wrap` turns it into a key file. Keys are
+    never rotated in place, so release cadence is rotation cadence. How old a DEK may get is the
+    native policy's `[payloads]` limits (see [Key rotation](#key-rotation)).
+  - *Ephemeral keys* (`withEphemeralKey`, registered at a higher version so they become the
+    current version) are what the running process **encrypts** with - caches and other
+    in-process values. They are gone at the next restart, deliberately, and so is everything
+    encrypted under them: **never persist runtime ciphertext.** `withEphemeralKeyStorage` chooses
+    the kind for the whole ring:
+    - *Managed* (`EphemeralKeyStorage.MANAGED`, the default): a random DEK in the JVM's memory,
+      with no KEK. It works where no native library is installed. **Unlike a key file's DEK, it is
+      protected only by the process's memory**; use native ephemeral keys where that matters.
+    - *Native* (`EphemeralKeyStorage.NATIVE`): the native library generates the DEK, wraps it under
+      the service's KEK and runs a session for it exactly as for a key file. The ring holds only
+      the wrapped payload, in memory, and the DEK never reaches Java. Closing the key (when
+      retention retires it, or the ring closes) wipes its native session at once. A copy of the
+      payload - from a memory dump, say - still opens for as long as the KEK exists, so a service
+      whose keys must not outlive the process at all should use a KEK from the native library's
+      ephemeral provider.
+- **Purpose-scoped protectors.** A `DataProtector` binds a name (its purpose) to every operation as
+  AAD, so a value protected for one purpose never decrypts under another, even under the same key.
 
 ## Modules
 
@@ -18,12 +82,13 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 |---------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, span/attribute/event/metric names, `HkdfGuardLog` |
 | `hkdfguard-abstractions`              | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose` |
-| `hkdfguard-cryptoprovider-aesgcm256`  | HkdfGuard.CryptoProvider.AesGcm256   | `AesGcmCryptoProviderImpl`, `AesGcmCryptoProviderFactoryImpl`, `AesGcmPipelineDataProtectorImpl` |
+| `hkdfguard-cryptoprovider-managed`    | HkdfGuard.CryptoProvider.Managed     | Keys held in the JVM, encrypted through the JDK's JCE: `ManagedCryptoProviderFactory` (managed ephemeral keys only; it can't open key files) and `PipelineDataProtectorImpl`, the pipeline's protector over a DEK it generates. AES-256-GCM and ChaCha20-Poly1305 |
 | `hkdfguard-remote-common`             | -                                    | Internal: the strict JSON reader `hkdfguard-cache`, the HashiCorp Vault modules and the pipeline writers take secrets out of response bodies with. Not an API for applications |
 | `hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a port of vault-client-go generated from Vault's OpenAPI spec for the endpoints HkdfGuard needs (logins and tokens, KV, cubbyhole, transit, a few of `sys/`), holding tokens only protected by a key ring; and what the two HashiCorp Vault modules share: `VaultTokenProvider`, `StaticVaultToken`, `VaultTokenSource`, `StaticVaultTokenSource`, `VaultRequestException`, `VaultHttp` |
 | `hkdfguard-platform`                  | -                                    | Internal: the OS calls and path checks `hkdfguard-native-interop` and `hkdfguard-securefile` share - Windows security descriptors and SIDs, Linux and macOS file status, the symbolic-link-following path walk (Java 25+). Not an API for applications |
-| `hkdfguard-native-interop`            | HkdfGuard.Native.Interop             | Loads and verifies the native library and binds its C API: `NativeStatus`, `NativeProcessHardening` (Java 25+) |
-| `hkdfguard-securefile`                | HkdfGuard.SecureFile                 | `KeyFileTrust`: the native library's trusted locations, as Java sees them; `TrustedFile`: the same location checks for any file Java reads itself (a secret's, a certificate), with a caller-given size limit. Key files are read only by the native library (Java 25+) |
+| `hkdfguard-native-interop`            | HkdfGuard.Native.Interop             | Loads and verifies the native library (0.9.4 or later) and binds its C API: `HkdfGuardNative` (the calls, and `getCapabilities()`, what the installed library supports), `NativeCapability`, `NativeStatus`, `NativeProcessHardening` (Java 25+) |
+| `hkdfguard-native`                    | HkdfGuard.Native                     | `NativeCryptoProviderFactory`: key files and native ephemeral keys, opened in the native library, which does every encryption and decryption under them (managed ephemeral keys come from `hkdfguard-cryptoprovider-managed`); `NativeSecretSource`: certificate passwords written by `hkdfguard protect`, Linux only (see [Certificate passwords](#certificate-passwords)) (Java 25+) |
+| `hkdfguard-securefile`                | HkdfGuard.SecureFile                 | `KeyFileTrust`: who besides administrators may have written a file; `TrustedFile`: location checks for any file Java reads itself (a secret's, a certificate), with a caller-given size limit. Key files are read only by the native library (Java 25+) |
 | `hkdfguard-dataencryptionkey`         | HkdfGuard.DataEncryptionKey          | `KeyRingImpl`, `KeyRingBuilder`, `DataEncryptionKeyImpl`, `DefaultFormatProviderImpl` |
 | `hkdfguard-cache`                     | HkdfGuard.Cache                      | `ProtectedCacheImpl`, `ProtectedCacheCollectionImpl`; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody`: the shared base of the secret-store caches below |
 | `hkdfguard-cache-awssecretsmanager`   | HkdfGuard.Cache.AwsSecretsManager    | `AwsSecretsManagerSecretCacheImpl` over AWS Secrets Manager, through the AWS SDK for Java 2.x |
@@ -37,9 +102,8 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 | `hkdfguard-pipeline-azurekeyvault`    | HkdfGuard.Pipeline.AzureKeyVault     | `AzureKeyVaultSecretPipelineWriterImpl`: `name` for a secret's whole value or `name#key` for a member of a JSON object value, read with Get Secret through the writer's own `SecretClient`, whose pipeline policy hands the response body to the writer and `SecretClient` an empty object (Java 25+) |
 | `hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriterImpl`: `id` for the latest version's whole payload or `id#key` for a member of a JSON object payload, read with AccessSecretVersion; each payload checked against its CRC32C and the secret it names, encrypted straight from the parsed bytes and zeroed, as is gRPC's receive buffer (Java 25+) |
 | `hkdfguard-pipeline-hashicorpvault`   | HkdfGuard.Pipeline.HashiCorpVault    | `HashiCorpVaultSecretPipelineWriterImpl` over one HashiCorp Vault KV engine, version 1 or 2, through `java.net.http`: `path` or `path#key`, a name without a key reading `HashiCorpVaultPipelineOptions.defaultKey`; the token comes from a `VaultTokenSource`, in plaintext zeroed once sent, so no key ring is needed (Java 25+) |
-| `hkdfguard-options`                   | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions`, `OptionsValidationException` |
+| `hkdfguard-options`                   | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions` (a version, a path and an optional algorithm), `OptionsValidationException` |
 | `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache`; files are read through `TrustedFile` (see [Loading a certificate](#loading-a-certificate)) (Java 25+) |
-| `hkdfguard-systemdcredentials`        | HkdfGuard.SystemdCredentials         | Linux only at run time. `SystemdCredentials` (`encryptAsync`/`decryptAsync` through `systemd-creds`, `readLoadedCredential`), `SystemdCredential`, `SystemdCredentialKey`, `SystemdCredentialsOptions`, and `SystemdCredentialSource`, a `ProtectedReadOnlyCache` over loaded credentials and encrypted credential files, each read only from a trusted location (see [Reading systemd credentials](#reading-systemd-credentials)) (Java 25+) |
 | `hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver (and the parts of ConfigurationResolver it uses) | `ProtectedCacheValueProvider`: a value provider over any `ProtectedReadOnlyCache`, so `${name}` items in a template resolve from the protected caches, each value decrypted into a scratch array copied into the resolver's buffer and zeroed, never a string; `ResolvingProtectedCacheCollection`: a cache collection whose values may be templates, resolved on first lookup, then cached encrypted until invalidated. Ported alongside them: `ConfigurationItemResolver`, `ConfigurationItemReaderImpl`, `DefaultToken`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationResolverBuilderImpl` (see [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md)) |
 | `hkdfguard-spring-boot-starter`       | HkdfGuard.DependencyInjection, HkdfGuard.EncryptedConfiguration | Spring Boot 4 auto-configuration of the key ring, `ProtectedEnvironment`, and an Actuator health indicator |
 
@@ -48,28 +112,29 @@ generates `hkdfguard-integration-hashicorpvault`'s typed API from Vault's OpenAP
 fail whenever the checked-in code isn't what the spec generates (see
 [docs/how-to/use-hashicorp-vault-client.md](docs/how-to/use-hashicorp-vault-client.md)). And
 `hkdfguard-test-support`: `NativeTestEnvironment`, the helper the
-native integration tests of several modules share (which provisioned service they use, and where key
-files may be written), and `WindowsTempDirectory`, the folder the Windows key-file tests of
-hkdfguard-securefile write to. It is
-test code only - a test-scope dependency of hkdfguard-dataencryptionkey, hkdfguard-cache,
-hkdfguard-cache-filepersecret, hkdfguard-cache-jsonsecretsfile and hkdfguard-securefile, compiled straight into hkdfguard-native-interop's tests (which it
-depends on) - and is never published, signed or shipped in a release.
+native integration tests of several modules share (which provisioned service they use),
+`NativeKeyFileDirectories` (where their key files go: beneath the native library's key file
+roots), and `WindowsTempDirectory`, the folder the Windows file tests of hkdfguard-securefile
+write to. It is test code only - a test-scope dependency of hkdfguard-native, hkdfguard-securefile,
+hkdfguard-cache-filepersecret, hkdfguard-cache-jsonsecretsfile and hkdfguard-options-certificate,
+compiled straight into hkdfguard-native-interop's tests (which it depends on) - and is never
+published, signed or shipped in a release.
 
 Naming: interfaces drop the .NET `I` prefix (`ICryptoProvider` -> `CryptoProvider`), and the classes
-implementing them end in `Impl` (.NET's `AzureKeyVaultSecretCache` is `AzureKeyVaultSecretCacheImpl`).
-Plain data classes and static helpers that implement no interface (`HkdfGuardOptions`,
-`KeyFileOptions`, `KeyFileTrust`, `TrustedFile`) keep their .NET names.
+implementing them end in `Impl` (.NET's `AzureKeyVaultSecretCache` is `AzureKeyVaultSecretCacheImpl`,
+and its `PipelineDataProtector` is `PipelineDataProtectorImpl`, since the interface already has
+that name). Plain data classes and static helpers that implement no interface (`HkdfGuardOptions`,
+`KeyFileOptions`, `KeyFileTrust`, `TrustedFile`), and the native module's classes
+(`NativeCryptoProviderFactory`, `NativeSecretSource`), keep their .NET names.
 
 ## Example
 
 ```java
 var ring = new KeyRingBuilder()
         .withServiceName("com.example.orders")
-        .withKeyWrapper(new NativeHkdfKeyWrapperV1Impl("com.example.orders"))
-        .withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl())
-        .withKeyRefreshInterval(60)
-        .withKeyFile(3, "/etc/myapp/wrapped-dek-v3.bin")
-        .withEphemeralKey(100)
+        .withCryptoProviderFactory(new NativeCryptoProviderFactory())
+        .withKeyFile(3, "/etc/hkdfguard/keys/com.example.orders/v3.key") // AES-256-GCM, the ring's default
+        .withEphemeralKey(100)                                            // what new values are encrypted under
         .buildAsync()
         .join();
 
@@ -78,21 +143,33 @@ var result = new char[protector.getMaxDecryptedLength(encrypted)];
 int length = protector.decrypt(encrypted, result);
 ```
 
+`NativeCryptoProviderFactory` (in `hkdfguard-native`) opens the key file in the native library; the
+ephemeral key is managed unless the ring says `withEphemeralKeyStorage(EphemeralKeyStorage.NATIVE)`.
+A key file written for ChaCha20-Poly1305 is registered with its algorithm:
+`withKeyFile(3, path, AeadAlgorithm.CHACHA20_POLY1305)`, or `withAlgorithm(...)` for the ring's
+default. Key files go in a folder per service beneath a key file root of the native policy (on
+Linux `/etc/hkdfguard/keys` or `/var/lib/hkdfguard/keys` by default); a key file anywhere else fails
+the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, unless the policy's
+`[key_files] roots` lists its folder.
+
 ## Differences from .NET, by design
 
 - **Async** is `CompletableFuture`; there is no `CancellationToken` - cancel the future instead.
   Argument errors throw from the call itself; failures revealing a key complete the future
   exceptionally. A cache's `decryptAsync` reports every failure, a null name included, through its
-  future. `InvalidDataException` for secrets is `InvalidSecretDataException`. Background refresh and
-  rotation run on daemon background threads.
+  future. `InvalidDataException` for secrets is `InvalidSecretDataException`. Ephemeral key
+  rotation runs on daemon background threads, and opening a native key on a virtual thread.
 - **Disposal** is `close()` (blocking) and `closeAsync()`.
 - **Spans** (`ReadOnlySpan<char>`/`Span<byte>`) become `CharSequence` for read-only text and
   `byte[]`/`char[]` for buffers. `TryGet...(out ...)` becomes `find...` returning `Optional`/`OptionalInt`.
 - **Exceptions**: `ArgumentException` -> `IllegalArgumentException`, `ArgumentNullException` ->
   `NullPointerException`, `ObjectDisposedException`/`InvalidOperationException` ->
   `IllegalStateException`, `KeyNotFoundException` -> `NoSuchElementException`, `FormatException` ->
-  `EncryptedFormatException`; `CryptographicException` and `AuthenticationTagMismatchException` keep
-  their names.
+  `EncryptedFormatException`, `PlatformNotSupportedException` -> `UnsupportedOperationException`,
+  and for files `FileNotFoundException` -> `NoSuchFileException`, `UnauthorizedAccessException` ->
+  `AccessDeniedException`, `InvalidDataException` -> `InvalidKeyFileException`;
+  `CryptographicException`, `AuthenticationTagMismatchException` and
+  `EncryptionLimitReachedException` keep their names.
   One difference: `DataProtector.decrypt` reports a value whose key version the ring doesn't hold
   as an `AuthenticationTagMismatchException` (the `NoSuchElementException` is its cause), the same
   error a tampered value gets, so whoever submits values can't learn which versions exist. Don't
@@ -102,28 +179,29 @@ int length = protector.decrypt(encrypted, result);
   logging is off (the default): the logged exception is a `RedactedException` naming the type and
   its causes' types, and a span gets only `exception.type`. Messages can quote secret names, file
   paths and what a remote service answered. `setSensitiveLoggingEnabled(true)` on any
-  `HkdfGuardTelemetry` component logs exceptions whole, and puts key file paths back in the key
-  file age messages. Exceptions thrown to your code are unchanged. Names and server text quoted in
+  `HkdfGuardTelemetry` component logs exceptions whole. Exceptions thrown to your code are
+  unchanged. Names and server text quoted in
   messages are cut to 128 characters (`LogText.quote`) with control and invisible characters
   replaced by `?`; `VaultResponse.toString()` omits `data`, and `JsonValue.toString()` says only
   what kind of value it is - use `toJson()` for its text.
 - **Memory hygiene**: the JVM has no pinned or stack allocation for arrays, so zeroing erases the
-  live copy of a secret but not copies a compacting GC may have left. Native KMS buffers are
-  off-heap and zeroed before release. BouncyCastle's AES cipher also keeps an expanded key schedule,
-  from which the key can be recovered; closing a session releases it rather than overwriting it, so
-  it stays in the heap until the collector reuses that memory. A key ring's background refresh
-  adds no such copy: the key it reveals is compared with the one in use (by a per-process HMAC) and
-  zeroed, and the session and its ciphers carry on. A refresh that reveals a different key is a
-  failed refresh, counted by the refresh-failure policy, and that key is never used. Process hardening, which blocks core
-  dumps and debugger attachment, is what keeps such copies out of reach.
+  live copy of a secret but not copies a compacting GC may have left. Where .NET says "pinned",
+  Java means "zeroed on close". Key files' and native ephemeral keys' DEKs never reach the JVM, so
+  this concerns plaintexts, decrypted secrets, and the DEKs of managed ephemeral keys and the
+  pipeline. The JCE keeps its own copy of a managed key, in its `SecretKeySpec` and cipher state:
+  closing a key destroys the spec where the JDK allows and drops the ciphers, but the JDK's copies
+  stay in the heap until the collector reuses that memory. Buffers passed to the native library
+  are off-heap and zeroed before release. Process hardening, which blocks core dumps and debugger
+  attachment, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
-  with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. Event 11,
-  `BackgroundTaskTerminated`, is Java's own, so the key-file age events the other ports number 11
-  (`KeyFileAgeWarning`) and 12 (`KeyFileExpired`) are 12 and 13 here. Event 14,
-  `FailOpenEnabled`, is also Java's own: a ring built with `withFailOpenOnRefreshFailure()` (or
-  `failOpenOnRefreshFailure`) logs one warning when it is built, since nothing else says the
-  setting is in force until a refresh fails. Event 15, `KeyWrapperWithoutContext`, is a warning
-  logged when an Azure Key Vault or Vault transit key wrapper is created without a context.
+  with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. The ids
+  are .NET's, plus event 11, `BackgroundTaskTerminated`, which is Java's own. Events 15-19 come
+  from native keys: `NativeKeyAccessSuspended` (critical) and `NativeKeyAccessResumed` as the
+  library suspends and resumes a key, `NativeEncryptionLimitReached`, `NativeKeyRotationRequired`
+  (critical, a native key past the policy's `encrypt_max_age_seconds`) and `NativePayloadExpired`
+  (critical, past `max_age_seconds`), each logged once per change of state. Event 14,
+  `EphemeralKeyRotationStarted`, is logged when an early rotation starts (see
+  [Key rotation](#key-rotation)).
 - **Parsing `enc::v{version}::{base64}`** accepts only the text `format` writes: the version with
   no leading zeros, `-0` or `+`, and canonical base64 with no stray bits before its padding. Any
   other spelling is an `EncryptedFormatException`, so a value has one text.
@@ -140,38 +218,94 @@ int length = protector.decrypt(encrypted, result);
 
 ## Encryption budget
 
-With random 96-bit nonces, AES-GCM is safe for about 2^32 encryptions under one key (NIST
-SP 800-38D). Each crypto provider counts the encryptions under its key, warns at 2^28, and
-refuses to encrypt past 2^31 (`AesGcmCryptoProviderImpl.MAX_ENCRYPTIONS_PER_KEY`) with
-`EncryptionLimitReachedException`. Decryption is never limited.
+With random 96-bit nonces, NIST SP 800-38D caps one AES-GCM key at 2^32 encryptions, and the same
+nonce rule applies to ChaCha20-Poly1305. Every key counts its own encryptions, and refuses to
+encrypt past 2^31 - half the limit, because a per-process count can't see other instances sharing
+a key - with `EncryptionLimitReachedException`. Decryption is never limited. A managed key counts
+in `EncryptionBudget` and logs event 10 (`EncryptionBudgetWarning`) at 2^28; a native key is
+counted by the library, which writes its own audit event at 2^28.
 
 That count is kept per process, by design. It is exact for the key an application should encrypt
-with at runtime: an ephemeral key, generated at startup and held only in that process's memory, so
-no other process or restart ever adds to its use. Key files are different. They carry what the
-deployment pipeline encrypted and are meant to be decrypted at runtime; every process that loads a
-key file, and every restart, starts a fresh count for it.
+with at runtime: an ephemeral key, which only one process ever holds. When the current ephemeral
+key reaches its limit, the ring rotates early (see [Key rotation](#key-rotation)). Key files are
+different. They carry what the deployment pipeline encrypted and are meant to be decrypted at
+runtime; every process that loads a key file, and every restart, starts a fresh count for it.
 
 **For encrypt operations, add an ephemeral key** at a version above every key file
-(`KeyRingBuilder.withEphemeralKey(2)` beside `withKeyFile(1, ...)`). New values are then encrypted under it, while the pipeline's values still decrypt
-under their key files. A value encrypted under an ephemeral key can't be decrypted once the process
-exits, which suits caches and other in-process data; never persist it.
+(`KeyRingBuilder.withEphemeralKey(2)` beside `withKeyFile(1, ...)`). New values are then encrypted
+under it, while the pipeline's values still decrypt under their key files. A value encrypted under
+an ephemeral key can't be decrypted once the process exits, which suits caches and other
+in-process data; never persist it. If an application does encrypt values that must outlive the
+process under a key file, bound that key's use by deploying a new key file at a higher version
+regularly, and set the native policy's `encrypt_max_age_seconds` to enforce it.
 
-If an application does encrypt values that must outlive the process under a key file, its
-encryptions under that file are not counted together across instances and restarts. Bound them by
-deploying a new key file at a higher version regularly. `keyFileMaxAgeDays` (365 days by default)
-enforces this: a current key file stops encrypting at that age, and decryption under it never stops.
+## Key rotation
 
-Rotate at least yearly. AES-GCM is only safe for a limited number of encryptions under one key,
-and a key file outlives the process that counts them. So a key file stops encrypting 365 days
-after it was last written (`KeyRingBuilder.withKeyFileMaxAgeDays`, or `keyFileMaxAgeDays` in
-`HkdfGuardOptions` - `KeyFileMaxAgeDays` in `appsettings.json`, `hkdfguard.key-file-max-age-days`
-in Spring - sets anywhere from 1 to 3650). A warning is logged at 90% of that age. After it,
-encrypting throws `EncryptionLimitReachedException`, and values under that key file still decrypt.
-The age is the file's last-modified time, so copy key files with their timestamps and don't
-`touch` them. A key file last written more than a day in the future fails the build with an
-`InvalidKeyFileException`, since its age could never be reached.
-The age is the file's modification time, so copy key files with their timestamps kept (`cp -p`,
-`rsync -t`). A plain copy resets the clock.
+The library has no rotation schedule for key files, by design. Each kind of key is rotated by an
+event outside the running process, or by the ring itself:
+
+| Key | Rotated when | How |
+|---|---|---|
+| Key files | Every release | The release pipeline generates a fresh DEK, encrypts that release's configuration under it and delivers it to the host, which wraps it into a new key file deployed at a new version. Nothing is carried over from the previous release. |
+| Ephemeral keys (`withEphemeralKey`) | Every 24 hours by default, on every restart, and early when the current one can no longer encrypt | Generated fresh, never written anywhere. The ring adds each new one as the next version, so every later `encrypt` uses it. |
+
+A rotation keeps the key it replaced for a **retention** period (24 hours by default), so values
+encrypted just before it still decrypt; the next rotation after that retires it, closing it -
+zeroing a managed key's DEK, or releasing a native key's session - and anything still encrypted
+under it no longer decrypts. Key files are never retired.
+
+```java
+builder.withEphemeralKeyRotation(Duration.ofHours(6));   // 1 hour to ~49 days; default 24 hours
+builder.withEphemeralKeyRetention(Duration.ofHours(12)); // at least 1 minute; default 24 hours
+builder.withoutEphemeralKeyRotation();                   // keep the startup key until restart (early rotation still happens)
+builder.withLogger(logger);                              // logs each rotation, retirement and failure
+```
+
+In `HkdfGuardOptions` these are `ephemeralKeyRotationHours` (1-1193),
+`ephemeralKeyRetentionHours` (1-87600) and `disableEphemeralKeyRotation`.
+
+**Early rotation.** When an `encrypt` under the ring's current version fails with
+`EncryptionLimitReachedException` and that version is an ephemeral key - its budget is spent, or
+a native key has reached the policy's `encrypt_max_age_seconds` - the ring starts a rotation in
+the background and logs event 14. The failing call still throws; it never waits for a new key,
+which for a native key is a KEK operation. A caller that retries after a short delay finds the new
+key current. Early rotations start at most once a minute, and happen even with
+`withoutEphemeralKeyRotation()`. A rotated key keeps the algorithm of the key it replaces. If
+creating a key fails, the current key stays in use and the failure is logged.
+
+**How old a DEK may get is the native policy's.** Every wrapped DEK records, authenticated, when
+it was created. The policy's `[payloads]` table limits its age, for key files and native ephemeral
+keys alike:
+
+```toml
+[payloads]
+encrypt_max_age_seconds = 7776000    # 90 days: past it, encrypt throws EncryptionLimitReachedException; decrypt still works
+max_age_seconds = 63072000           # 2 years: past it, the key can't be used at all
+```
+
+Neither is set by default. Java has no age setting of its own: a key file's write time stopped
+meaning its DEK's age once `hkdfguard rewrap` could rewrite a file without changing its DEK. When
+a limit stops a key, the ring logs it once (events 18 and 19); the remedy is a new key file at a
+higher version. With native ephemeral keys, **set the rotation interval below
+`encrypt_max_age_seconds`**, so early rotation stays the exception, and **the retention below
+`max_age_seconds`**. Managed ephemeral keys have no age limit; rotation bounds them.
+
+What this means in practice:
+
+- **Release regularly.** A key file's DEK lives as long as its release, so release cadence is
+  rotation cadence. If a release stays in production for a long time, redeploy it to rotate its key.
+- **Rotate by adding a version.** The native library switches to a key file replaced in place at
+  its next refresh, and values the old DEK wrote then fail to decrypt. **Replace a version's key
+  file only in the same deployment that replaces every value under that version** with the new
+  pipeline run's output.
+- **Expect the cache to be empty after a restart.** Everything encrypted under an ephemeral key
+  becomes unreadable once the process restarts, so treat cached values as rebuildable.
+- **Keep native ephemeral keys within the session limit.** Each native ephemeral key the rings in
+  a process hold is one wrapped-key session, about `retention / interval + 1` per ring. **Keep the
+  total across the process's rings under the policy's `[session] max_wrapped_sessions`** (16 by
+  default); past it, creating a key fails with a `CryptographicException` naming
+  `max_wrapped_sessions`. Key files have a limit of their own, `max_sessions` (8 by default), per
+  process and caller identity.
 
 ## Configuration
 
@@ -181,18 +315,26 @@ binder such as Spring's `@ConfigurationProperties` or Jackson fills it directly;
 .NET `appsettings.json` `HkdfGuard` section reads unchanged. An unknown key is an error, unlike
 .NET's binder, so a misspelt setting can't silently fall back to a default. `requireValid()`
 reports every problem at once, and `applyTo` copies the settings onto a builder. The fields are
-`serviceName`, `keyRefreshInterval`, `maxRefreshFailures`, `failOpenOnRefreshFailure`,
-`ephemeralKeyRotationHours`, `disableEphemeralKeyRotation`, `ephemeralKeyRetentionHours`,
-`keyFileMaxAgeDays` (1-3650, 365 when unset), `keyFiles` and `ephemeralKeys`:
+`serviceName`, `algorithm` (`Aes256Gcm`, the default, or `ChaCha20Poly1305`),
+`ephemeralKeyStorage` (`Managed`, the default, or `Native`), `ephemeralKeyRotationHours`,
+`disableEphemeralKeyRotation`, `ephemeralKeyRetentionHours`, `keyFiles` (each a `version`, a
+`path` and an optional `algorithm`) and `ephemeralKeys`. Refresh, fail-open and key age are the
+native policy's, not settings here:
 
 ```java
+// {"ServiceName": "com.example.orders",
+//  "KeyFiles": [{"Version": 3, "Path": "/etc/hkdfguard/keys/com.example.orders/v3.key", "Algorithm": "ChaCha20Poly1305"}],
+//  "EphemeralKeys": [100]}
 var options = HkdfGuardOptions.fromMap(settings).requireValid();
 var ring = options.applyTo(new KeyRingBuilder())
-        .withKeyWrapper(new NativeHkdfKeyWrapperV1Impl(options.getServiceName()))
-        .withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl())
+        .withCryptoProviderFactory(new NativeCryptoProviderFactory())
         .buildAsync()
         .join();
 ```
+
+Have the pipeline write the `KeyFiles` entry, version, path and algorithm together, rather than
+setting it by hand where the three could drift apart (see
+[Deliver a DEK](docs/how-to/deliver-a-dek.md)).
 
 ## Loading a certificate
 
@@ -203,7 +345,8 @@ PKCS#12 or PEM file) - and `requirePrivateKey` (true by default). It is a JavaBe
 `CertificateOptions.fromMap` reads the same `appsettings.json` section .NET binds, matching keys and
 enum values ignoring case, `_` and `-`. A file's password is never in the options:
 `passwordSecretName` names the secret a `ProtectedReadOnlyCache` holds it under - a
-`FilePerSecretCacheImpl`, a secret-store cache, `SystemdCredentialSource` - and an unprotected key
+`NativeSecretSource` on Linux (see [Certificate passwords](#certificate-passwords)),
+`FilePerSecretCacheImpl` or a secret-store cache - and an unprotected key
 is refused unless `allowUnprotectedPrivateKey` is set, for development:
 
 ```java
@@ -315,11 +458,12 @@ Add `hkdfguard-spring-boot-starter` (Spring Boot 4.1) and configure the ring und
 ```yaml
 hkdfguard:
   service-name: com.example.orders
-  key-refresh-interval: 60
   key-files:
     - version: 3
-      path: /etc/myapp/wrapped-dek-v3.bin
+      path: /etc/hkdfguard/keys/com.example.orders/v3.key
+      algorithm: Aes256Gcm          # the algorithm the pipeline delivered with this key file
   ephemeral-keys: [100]
+  ephemeral-key-storage: Managed    # or Native: the DEK stays in the native library
 ```
 
 - **The ring** is built at startup only when `hkdfguard.service-name` is set, and closed with the
@@ -327,11 +471,12 @@ hkdfguard:
   problem listed. So does any other `hkdfguard.*` property set without `hkdfguard.service-name`
   (unless you declare your own `KeyRing` bean): configured key files that are never loaded would
   otherwise go unnoticed. Inject it as `KeyRing` (or `KeyRingImpl` for `createProtector`).
-  `hkdfguard.fail-open-on-refresh-failure=true` logs a warning (event 14) at startup.
-- **The key wrapper** is the native one for the configured service, created when
-  `hkdfguard-native-interop` loads: Java 25, run with `--enable-native-access=ALL-UNNAMED`. On Java
-  21, or to use another KMS, declare a `KeyWrapper` bean. Declaring a `CryptoProviderFactory`,
-  `EncryptedFormatProvider`, `HkdfGuardOptions` or `KeyRing` bean likewise replaces that part.
+- **The crypto provider factory** is `NativeCryptoProviderFactory` when `hkdfguard-native` is on the
+  class path (Java 25, run with `--enable-native-access=ALL-UNNAMED`), and otherwise
+  `ManagedCryptoProviderFactory`, which holds managed ephemeral keys and can't open key files. Key
+  files or native ephemeral keys configured without `hkdfguard-native` fail startup, naming it.
+  Declaring a `CryptoProviderFactory`, `EncryptedFormatProvider`, `HkdfGuardOptions` or `KeyRing`
+  bean replaces that part.
 - **Protected configuration:** a `ProtectedEnvironment` bean reveals configuration values that
   hold protected secrets, in any property source (`application.yml`, environment variables, a
   config server). It is the Spring counterpart of .NET's `ProtectedConfigurationRoot`: the
@@ -359,8 +504,8 @@ hkdfguard:
   encrypted for `my-service.api-key` decrypts under that name.
 - **Health:** with Actuator, `/actuator/health` gains an `hkdfguard` component that decrypts a
   random probe the current key encrypted. It reports `DOWN` when that key can't protect new
-  values, most often because it failed closed after its KEK was revoked or became unreachable.
-  It never calls the KMS. Every encryption counts against the key's AES-GCM limit, so a fresh
+  values, most often because the native library suspended it after its KEK was revoked or became
+  unreachable. Every encryption counts against the key's encryption budget, so a fresh
   probe is encrypted at most once a minute per current key (`PROBE_REENCRYPT_INTERVAL`), and other
   polls only decrypt: polling the endpoint, however often, can't exhaust the key. A key that can
   no longer encrypt shows as `DOWN` within that minute. Its details are `currentVersion` (the key checked) and, when it is
@@ -371,9 +516,11 @@ hkdfguard:
 
 ## Native access
 
-`hkdfguard-native-interop` calls the native library through FFM, a restricted API, and
-`hkdfguard-securefile` (which the AWS KMS, Azure Key Vault, Google Cloud KMS and HashiCorp Vault transit wrappers read key files through, and `hkdfguard-cache-filepersecret` and `hkdfguard-cache-jsonsecretsfile` read secret files through) makes its
-owner and permission checks through FFM too. The checks both share - security descriptors and SIDs
+`hkdfguard-native-interop` calls the native library through FFM, a restricted API; `hkdfguard-native`
+calls it through `hkdfguard-native-interop`. `hkdfguard-securefile` (which
+`hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile` and
+`hkdfguard-options-certificate` read their files through) makes its owner and permission checks
+through FFM too. The checks both share - security descriptors and SIDs
 on Windows, file status and the path walk on Linux and macOS - are made by `hkdfguard-platform`,
 which both depend on. On the class path, run with `--enable-native-access=ALL-UNNAMED`. On the module
 path, grant each of these modules you use and `hkdfguard-platform`:
@@ -384,7 +531,9 @@ path, grant each of these modules you use and `hkdfguard-platform`:
 ```
 
 The native library is installed separately and
-loaded only from its verified location, exactly as in .NET (path ACLs, Authenticode signer/root/EKU
+loaded only from its verified location. It holds every key file's and native ephemeral key's DEK,
+and receives every plaintext and value encrypted or decrypted under them, which is why the loader
+is this strict - exactly as in .NET (path ACLs, Authenticode signer/root/EKU
 and PE checks on Windows, and after loading, that the module Windows mapped is the verified file;
 ownership, code signature and dyld checks on macOS; ownership, the
 dynamic linker's environment, where it would find every dependency (asked before loading) and
@@ -412,12 +561,13 @@ could point anywhere; with no usable entry, only the system install is considere
 location and ownership checks - which read each component's extended ACL too, so an allow entry
 letting anyone but its trusted owners modify it fails, as group write would - and the Developer ID
 signature, the library's own version - its `LC_ID_DYLIB` current version, in the Mach-O header
-the signature covers - must be at least `MINIMUM_LIBRARY_VERSION` (0.9.2), so an older release,
+the signature covers - must be at least `MINIMUM_LIBRARY_VERSION` (0.9.4), so an older release,
 though genuinely signed, is refused. The file must be a thin arm64 library, as every release is: a
 universal (fat) file is refused, because the table that says which slice dyld loads is covered by
 no signature, so the slice whose version was read need not be the one loaded. On
-Windows the same 0.9.2 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
-is refused.
+Windows the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
+is refused. On Linux an older library lacks the functions this release calls, and they fail with
+`UnsupportedOperationException` (status `NOT_SUPPORTED`).
 
 These checks name the file by path, and `dlopen` opens the path again. So the loader records which
 file the path names (device and inode), its size and its times of last change, and the same for
@@ -475,7 +625,8 @@ enforces. Before loading, it requires all of the following:
 
 On macOS the loader also refuses while `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`,
 `DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH` or `DYLD_IMAGE_SUFFIX` is set: each
-makes dyld inject code or substitute a library the native library calls with every DEK.
+makes dyld inject code or substitute a library the native library calls with every DEK and
+plaintext.
 `DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` may be set, but dyld looks in their
 directories, by file name, for the libraries the native library uses, so every directory they name
 must be as well protected as the install: an absolute path with no `.` or `..` component and no
@@ -498,50 +649,78 @@ only the environment check covers, and the JVM's own injection points (`-agentpa
 `JAVA_TOOL_OPTIONS`), which need a protected service command line and environment on every
 platform.
 
-**Key files are read through the native library.** `KeyRingBuilder` reads every key file through
-its key wrapper (`KeyWrapper.readKeyFileAsync`). `NativeHkdfKeyWrapperV1Impl` reads it with the
-native library's `hkdfguard_open_file`, which returns the bytes still wrapped (it never unwraps or
-touches a KEK) and refuses a file that is missing, unreadable, the wrong size for a wrapped DEK,
-not a valid wrapped payload, or that holds what looks like an unwrapped key (32 raw bytes, optionally
-followed by one line ending (LF or CRLF), or their hex or base64) - and a file whose location isn't trusted: a symbolic link, junction or other
-reparse point, an 8.3 short name, a UNC, mapped or SUBST drive, or a file or folder another account
-could write or replace. Each refusal names the path and the native status, and is an
-`IllegalArgumentException` for -1 (invalid argument) and otherwise an `IOException`:
-`NoSuchFileException` (-32), `AccessDeniedException` (-33 access denied, -39 untrusted location),
-`InvalidKeyFileException` (-35 too short, -36 too long, -37 plaintext key, -38 malformed), or a
-plain `IOException` (-34 and anything else). `KeyWrapper.readKeyFileAsync` has no default, so
-any other key wrapper must read key files itself, and must refuse one another account could have
-written or replaced. Only the native library reads key files.
+**Only the native library reads key files.** Java hands `NativeCryptoProviderFactory` a key file's
+path and never opens the file. The library opens it on the first call and at every refresh, and
+refuses a file that is missing, unreadable, the wrong size for a wrapped DEK, not a valid wrapped
+payload, or that holds what looks like an unwrapped key (32 raw bytes, optionally followed by one
+line ending, or their hex or base64) - and a file whose location isn't trusted: not beneath a key
+file root of its policy, a symbolic link, junction or other reparse point, an 8.3 short name, a
+UNC, mapped or SUBST drive, or a file or folder another account could write or replace. When
+`buildAsync` opens a key, each refusal fails the future with an `IOException` naming the key
+version, the path and the native status: `NoSuchFileException` (-32), `AccessDeniedException` (-33
+access denied, -39 untrusted location, -40 outside every key file root), `InvalidKeyFileException`
+(-35 too short - one written before 0.9.4 must be wrapped again - -36 too long, -37 plaintext key,
+-38 malformed), or a plain `IOException` (-34). The same refusal later, when the library reopens a
+key, is a `CryptographicException` with that exception as its cause.
+
+Other failures of a native key, at any call:
+
+| Status | Java exception | Means |
+|---|---|---|
+| -112 `SESSION_SUSPENDED` | `CryptographicException` ("Key access is suspended") | Refreshes failed `max_refresh_failures` times; the library wiped the key until one succeeds. See the native audit log |
+| -113 `SESSION_LIMIT_REACHED` | `CryptographicException` naming `max_sessions` or `max_wrapped_sessions` | The process holds the policy's maximum of sessions |
+| -114 `ENCRYPTION_LIMIT_REACHED` | `EncryptionLimitReachedException` | The key's encryption budget is spent; decryption still works |
+| -115 `ALGORITHM_UNSUPPORTED` | `UnsupportedOperationException` (opening), `CryptographicException` (later) | This library build can't use the algorithm |
+| -117 `CIPHERTEXT_AUTH_FAILED` | `AuthenticationTagMismatchException` naming the version and algorithm | The value was altered, its AAD differs, or the key is configured with the wrong algorithm |
+| -118 `MEMORY_PROTECTION_FAILED` | `CryptographicException` | The policy requires locked or isolated key memory, and it couldn't be had |
+| -119 `KEY_ROTATION_REQUIRED` | `EncryptionLimitReachedException` | Past the policy's `encrypt_max_age_seconds`; deploy a new key file. Decryption still works |
+| -120 `PAYLOAD_EXPIRED` | `CryptographicException` | Past the policy's `max_age_seconds`; the key can't be used |
+| -17 / -18 `KEK_NOT_FOUND` / `KEK_ACCESS_DENIED` | `CryptographicException` | No KEK for the service, or this account may not use it |
+| `NOT_SUPPORTED` | `UnsupportedOperationException` | The installed library is older than 0.9.4, or lacks this function group (`HkdfGuardNative.getCapabilities()`) |
 
 **Status codes.** The Windows, Linux and macOS native libraries share one `HKDFGUARD_ERR_*` table,
-number for number, and every failure message names the status and what it means:
+number for number, and every failure message names the status and what it means
+(`NativeStatus`, `HkdfGuardNative.describe`):
 
 | Status | Name | | Status | Name |
 |---|---|---|---|---|
-| 0 | OK | | -20 | PROCESS_HARDENING_FAILED |
-| -1 | INVALID_ARGUMENT | | -32 | FILE_NOT_FOUND |
-| -2 | BUFFER_TOO_SMALL | | -33 | FILE_ACCESS_DENIED |
-| -3 | PROVIDER_UNAVAILABLE | | -34 | FILE_IO |
-| -4 | PROVIDER_ERROR | | -35 | FILE_TOO_SHORT |
-| -5 | CRYPTO_ERROR | | -36 | FILE_TOO_LONG |
-| -6 | INTERNAL_ERROR | | -37 | FILE_PLAINTEXT_KEY |
-| -8 | INVALID_SERVICE_NAME | | -38 | FILE_MALFORMED |
-| -9 | POLICY_INVALID | | -39 | FILE_UNTRUSTED |
-| -10 | PAYLOAD_MALFORMED | | -64 | WIN_GROUP_INVALID |
-| -11 | PAYLOAD_AUTH_FAILED | | -96 | MAC_ACCESS_CONTROL_CREATION_FAILED |
-| -12 | PAYLOAD_UNSUPPORTED | | -97 | MAC_KEY_GENERATION_FAILED |
-| -13 | PAYLOAD_VERSION_REFUSED | | -98 | MAC_KEYCHAIN_WRITE_FAILED |
-| -16 | KEK_FINGERPRINT_MISMATCH | | -99 | MAC_KEK_VERIFICATION_FAILED |
-| -17 | KEK_NOT_FOUND | | -100 | MAC_KEYCHAIN_READ_FAILED |
-| -18 | KEK_ACCESS_DENIED | | | |
-| -19 | KEK_INVALID | | | |
+| 0 | OK | | -40 | FILE_OUTSIDE_ROOTS |
+| -1 | INVALID_ARGUMENT | | -64 | WIN_GROUP_INVALID |
+| -2 | BUFFER_TOO_SMALL | | -80 | LINUX_GROUP_INVALID |
+| -3 | PROVIDER_UNAVAILABLE | | -96 | MAC_ACCESS_CONTROL_CREATION_FAILED |
+| -4 | PROVIDER_ERROR | | -97 | MAC_KEY_GENERATION_FAILED |
+| -5 | CRYPTO_ERROR | | -98 | MAC_KEYCHAIN_WRITE_FAILED |
+| -6 | INTERNAL_ERROR | | -99 | MAC_KEK_VERIFICATION_FAILED |
+| -8 | INVALID_SERVICE_NAME | | -100 | MAC_KEYCHAIN_READ_FAILED |
+| -9 | POLICY_INVALID | | -112 | SESSION_SUSPENDED |
+| -10 | PAYLOAD_MALFORMED | | -113 | SESSION_LIMIT_REACHED |
+| -11 | PAYLOAD_AUTH_FAILED | | -114 | ENCRYPTION_LIMIT_REACHED |
+| -12 | PAYLOAD_UNSUPPORTED | | -115 | ALGORITHM_UNSUPPORTED |
+| -13 | PAYLOAD_VERSION_REFUSED | | -116 | CIPHERTEXT_MALFORMED |
+| -16 | KEK_FINGERPRINT_MISMATCH | | -117 | CIPHERTEXT_AUTH_FAILED |
+| -17 | KEK_NOT_FOUND | | -118 | MEMORY_PROTECTION_FAILED |
+| -18 | KEK_ACCESS_DENIED | | -119 | KEY_ROTATION_REQUIRED |
+| -19 | KEK_INVALID | | -120 | PAYLOAD_EXPIRED |
+| -20 | PROCESS_HARDENING_FAILED | | -128 | DELIVERY_UNSUPPORTED |
+| -32 | FILE_NOT_FOUND | | -129 | DELIVERY_KEY_NOT_FOUND |
+| -33 | FILE_ACCESS_DENIED | | -130 | ENVELOPE_MALFORMED |
+| -34 | FILE_IO | | -131 | ENVELOPE_WRONG_SERVICE |
+| -35 | FILE_TOO_SHORT | | -132 | ENVELOPE_WRONG_DELIVERY_KEY |
+| -36 | FILE_TOO_LONG | | -133 | ENVELOPE_SIGNER_UNTRUSTED |
+| -37 | FILE_PLAINTEXT_KEY | | -134 | ENVELOPE_SIGNATURE_INVALID |
+| -38 | FILE_MALFORMED | | -135 | ENVELOPE_EXPIRED |
+| -39 | FILE_UNTRUSTED | | -136 | ENVELOPE_REPLAYED |
+| | | | -137 | ENVELOPE_AUTH_FAILED |
+| | | | -138 | SIGNED_DELIVERY_REQUIRED |
 
-Every other negative code (-7, -14..-15, -21..-31, -40..-63, ...) is reserved.
+The envelope statuses come from the `hkdfguard` tool's signed delivery; this library never makes
+those calls. Every other negative code is reserved.
 
 ## Process hardening
 
-DEKs pass through your process's memory, so a crash dump, or another process of the same user
-attaching a debugger or reading that memory, could recover them. `NativeProcessHardening.apply()`
+Plaintexts, decrypted secrets, and the DEKs of managed ephemeral keys pass through your process's
+memory, so a crash dump, or another process of the same user attaching a debugger or reading that
+memory, could recover them. `NativeProcessHardening.apply()`
 (in `hkdfguard-native-interop`) calls the native library's `hkdfguard_harden_process_with_flags`
 to close that off, on every platform:
 
@@ -627,9 +806,8 @@ To read a secret into
 memory your application uses, prefer `HashiCorpVaultSecretCacheImpl`, which never makes it a
 `String`; `VaultClient` returns data as ordinary `String`s and `JsonValue`s, like any API client.
 
-The cache and the transit key wrapper don't make their requests through `VaultClient` - each reads
-its secret or DEK straight into an array of its own - but follow the same rules, through the same
-code: `VaultHttp` (the address, path and token checks, the deadline over a whole response, retries
+The cache and the pipeline writer don't make their requests through `VaultClient` - each reads
+its secret straight into an array of its own - but follow the same rules, through the same code: `VaultHttp` (the address, path and token checks, the deadline over a whole response, retries
 and their backoff, Vault's error responses), the token types and `VaultRequestException`, all in
 this module.
 
@@ -655,7 +833,7 @@ int written = secrets.decrypt("Db-Password", buffer); // 0 if there's no such fi
 
 Each file must be encrypted for its own name, with the purpose
 `ProtectedConfigurationPurpose.forKey(name)`. That is what pipeline protection
-(`AesGcmPipelineDataProtectorImpl`) writes for the secret identifier `name` - the pipeline writers
+(`PipelineDataProtectorImpl`) writes for the secret identifier `name` - the pipeline writers
 write the whole folder (see
 [Writing secret files in a provisioning pipeline](#writing-secret-files-in-a-provisioning-pipeline)) - and what
 `ring.createProtector(ProtectedConfigurationPurpose.forKey(name))` writes. A file copied under
@@ -666,8 +844,8 @@ Every file is read through `TrustedFile`, so it is refused, with an `UncheckedIO
 cause is an `AccessDeniedException`, unless it and every folder above it are owned and modifiable
 only by the operating system's administrators and the principals the `KeyFileTrust` adds. Add the
 account that deploys secrets, never the one the application runs as: one that can rewrite its own
-secrets can be made to roll one back. Like the key wrappers that read key files through
-`hkdfguard-securefile`, it needs Java 25 and native access for that module and `hkdfguard-platform`
+secrets can be made to roll one back. It needs Java 25 and native access for `hkdfguard-securefile`
+and `hkdfguard-platform`
 (see [Native access](#native-access)); it is a module of its own, not part of `hkdfguard-cache` as
 in .NET, so that `hkdfguard-cache` keeps running on Java 21.
 
@@ -712,60 +890,34 @@ argument) throws `InvalidSecretDataException`. Trust, native access and Java 25 
 `FilePerSecretCacheImpl` above, and the file is read on the thread that makes the first lookup;
 concurrent lookups wait for that one load. A changed file is picked up by a new cache instance.
 
-## Reading systemd credentials
+## Certificate passwords
 
-`hkdfguard-systemdcredentials` (Linux only at run time) reads credentials that `systemd-creds` binds
-to this machine's host key, its TPM, or both (`SystemdCredentialKey`), and to their name.
-`SystemdCredentials` runs `/usr/bin/systemd-creds` (an absolute path, `SystemdCredentialsOptions`)
-through `ProcessBuilder` with an argument list, never a shell: `encryptAsync` writes the plaintext
-to its stdin and has it write the credential file; `decryptAsync` reads the value from its stdout
-into a `SystemdCredential`, which zeroes it on `close()`. Each run is on a virtual thread; a run that
-outlasts its timeout (30 seconds by default) fails with `TimeoutException`, and cancelling the
-future kills it - with every process it started, in both cases. `readLoadedCredential` reads a
-credential systemd decrypted for the service (`LoadCredentialEncrypted=`) from its in-memory
-`$CREDENTIALS_DIRECTORY`. Names are 1-255 ASCII letters, digits, `.`, `_` and `-`, not starting with
-`-`; values are at most 1 MiB, systemd's own limit (`InvalidSecretDataException` past it).
-
-A credential's value is whatever its file holds, so no file is taken on trust.
-`$CREDENTIALS_DIRECTORY` is an environment variable: it must be an absolute path, and a loaded
-credential is read only if no one but root and the user the process runs as (systemd makes the
-directory for the service) could have written or replaced the file, or any directory or symbolic
-link on its path - otherwise whoever sets the service's environment could point every lookup at
-values of their own. An encrypted credential file handed to `SystemdCredentialSource` must be
-writable by root alone: `systemd-creds` authenticates it, but on a host with no TPM it may accept a
-credential anyone could have made (`--with-key=null`). Both take a `KeyFileTrust` for anyone else
-who should be trusted (`new SystemdCredentialSource(credentials, files, directory, trust)`), such as
-the user itself for `--user` credentials. A file that is there but fails the checks fails the lookup
-with an `UncheckedIOException` holding an `AccessDeniedException`; it is never passed over for the
-next place. `SystemdCredentials.decryptAsync` itself checks nothing about where its file is. The
-checks are `hkdfguard-securefile`'s, so the module needs Java 25 and native access for it and
-`hkdfguard-platform`.
+`NativeSecretSource` (module `hkdfguard-native`, **Linux only**) is a `ProtectedReadOnlyCache` over
+passwords written by `hkdfguard protect`: each wrapped under the service's KEK, bound to its secret
+name, in a file only the native library reads back. It is what a `CertificateOptionsLoader` reads a
+PKCS#12 or PEM file's password from. On macOS keep the certificate in the keychain, and on Windows
+in the certificate store; neither needs a password, so there the constructor throws
+`UnsupportedOperationException`. It replaces `hkdfguard-systemdcredentials`, which has been
+removed.
 
 ```java
-var credentials = new SystemdCredentials();
-credentials.encryptAsync("tls-password", password, "/etc/credstore.encrypted/tls-password.cred").join(); // at deploy, as root
-
-var secrets = new SystemdCredentialSource(credentials, Map.of("tls-password", "/etc/credstore.encrypted/tls-password.cred"), null);
-var certificate = new CertificateOptionsLoader(secrets).load(options);
+var passwords = new NativeSecretSource("com.example.orders",
+        Map.of("tls-pfx-password", "/etc/hkdfguard/keys/com.example.orders/tls-pfx-password.secret"));
+try (var certificate = new CertificateOptionsLoader(passwords).load(options, "tls")) {
+    ...
+}
 ```
 
-`SystemdCredentialSource` is a `ProtectedReadOnlyCache`: a name is read first from the loaded
-credentials, then from the encrypted files it was given, decrypting on every lookup and zeroing the
-value once copied out. A name it doesn't have, or that isn't a credential name, returns 0; names
-match exactly. Decrypting a system credential directly needs root (the host key) or TPM access; an
-unprivileged service uses `LoadCredentialEncrypted=`, or `--user` credentials (`userScope`,
-systemd 256+).
+Secret names are 1-64 lowercase ASCII letters, digits, `.`, `_` and `-`
+(`NativeSecretSource.isValidSecretName`); uppercase is refused rather than folded, since the
+library binds the exact name, though lookups ignore ASCII case. A name not in the map returns 0.
+Nothing is cached: each lookup reads the file and unwraps the password again, into an array zeroed
+once copied out. A file the library refuses fails the lookup with an `UncheckedIOException` whose
+cause is a `NoSuchFileException`, an `AccessDeniedException` (unreadable, untrusted, or outside the
+policy's key file roots, -40) or an `InvalidKeyFileException`; a wrong service or secret name, or
+an altered file, fails with a `CryptographicException`.
 
-The JVM's process pipes are buffered streams: stdout is read in reads large enough to bypass its
-8 KiB buffer, straight into the credential's array, and every smaller array it outgrows is zeroed.
-That holds only while `systemd-creds` is still running, though. Once it exits, the JDK's process
-reaper drains whatever stdout still holds into an array of its own, which Java can't reach to zero,
-and the read is served from that; `systemd-creds` writes the value and exits at once, so the whole
-value may pass through it, and stays in memory until collected. Likewise a stdin write shorter than
-8 KiB - a password - passes through the JDK's own buffer, which Java can't zero. A loaded credential is read through a direct buffer of its own, zeroed once copied. The
-unit tests run against a fake `systemd-creds`, and the runner itself against child JVMs, on any OS;
-`SystemdCredentialsIntegrationTest` runs the real one on Linux when `HKDFGUARD_TEST_SYSTEMD_CREDS`
-is 1.
+See [Protect a certificate's password](docs/how-to/protect-a-certificate-password.md).
 
 ## Writing secret files in a provisioning pipeline
 
@@ -773,21 +925,33 @@ The five `hkdfguard-pipeline` modules are the other end of `FilePerSecretCacheIm
 provisioning pipeline pulls a fixed list of secrets from a secret store, encrypts each one with a
 `PipelineDataProtector` as soon as it is read, keeps only the ciphertext, and writes one file per
 secret. No key ring is involved - the protector's in-memory key is the only one - and none of them
-depends on the runtime caches. Once the files are written, hand the protector's key to the native
-wrap tool on standard input and register the wrapped key at the protector's version:
+depends on the runtime caches. `PipelineDataProtectorImpl` (in `hkdfguard-cryptoprovider-managed`)
+generates a fresh DEK for each run; no public constructor, method or option takes one, so no two
+runs share a DEK. Give it the key version the host will register the key file at, and the
+algorithm. Once the files are written, deliver the DEK to the host's `hkdfguard` tool on standard
+input, and deploy the key file's version, path and algorithm with the values:
 
 ```java
-try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3, AeadAlgorithm.AES_256_GCM);
         var token = new StaticVaultTokenSource(CharBuffer.wrap(vaultToken)); // a char[], never a String
         var writer = new HashiCorpVaultSecretPipelineWriterImpl(
                 URI.create("https://vault.example.com:8200"), token, protector,
                 List.of("myapp/db#username", "myapp/db#password", "myapp/api"),
                 null)) { // KV version 2 at "secret", reading the key "value"
     writer.pullSecretsAsync().join();
-    writer.writeProtectedSecretFiles(Path.of("/etc/hkdfguard/secrets/myapp"));
-    CharBuffer key = protector.getKeyAsBase64(); // to the wrap tool's --dek-stdin, then register as version 3
+    writer.writeProtectedSecretFiles(Path.of("out/secrets"));
+    // protector.writeDekAsync(...) to hkdfguard wrap --dek-stdin on the host, or to hkdfguard seal-dek;
+    // then deploy {Version: protector.getKeyVersion(), Path: ..., Algorithm: protector.getAlgorithm()}
 }
 ```
+
+[Deliver a DEK from a pipeline to a host](docs/how-to/deliver-a-dek.md) walks through both ways
+to deliver it - signed, through `hkdfguard seal-dek` and an envelope only the host can open, and
+plaintext, piped to `hkdfguard wrap` - and the configuration the pipeline emits. The two-argument
+constructor, `PipelineDataProtectorImpl(format, keyVersion)`, means AES-256-GCM. With
+ChaCha20-Poly1305 the values are encrypted under a key derived from the DEK, exactly as the native
+library derives it, so they decrypt on the host; `writeDekAsync` and `getKeyAsBase64` still hand
+over the DEK itself.
 
 A name is the store's name for a secret, optionally with a key it holds after `#`: `myapp/db#password`
 reads the password member of a secret holding a JSON object, and `myapp/api` the whole value (or, for
@@ -880,7 +1044,9 @@ var tar = new ProcessBuilder("ssh", "-T", "app-host", "sudo", "-n", "tar", "-x",
 try (var stdin = tar.getOutputStream()) {
     writer.writeProtectedSecretFilesAsync(stdin).join();
 }
-var wrap = new ProcessBuilder("ssh", "-T", "app-host", "sudo", "-n", "hkdfguard", "wrap", "--dek-stdin" /* , … */).start();
+var wrap = new ProcessBuilder("ssh", "-T", "app-host", "sudo", "-n", "hkdfguard", "wrap",
+        "-sn", "com.example.orders", "-kf", "/etc/hkdfguard/keys/com.example.orders/v3.key",
+        "-g", "orders", "--dek-stdin").start();
 try (var stdin = wrap.getOutputStream()) {
     protector.writeDekAsync(stdin).join();
 }
@@ -1005,7 +1171,7 @@ pools) and, as everywhere on the JVM, copies a compacting collector left behind.
 ### AWS Secrets Manager
 
 ```java
-// The application builds, configures and closes the client, as for AWS KMS.
+// The application builds, configures and closes the client.
 var client = SecretsManagerAsyncClient.create();
 var secrets = new AwsSecretsManagerSecretCacheImpl(client, ring, null);
 
@@ -1086,7 +1252,7 @@ be https - plain http is accepted only when the options set `allowLoopbackHttp`,
 loopback IP address such as `127.0.0.1`, never a name such as `localhost` - and the cache's own
 client follows no redirects, which would carry the token elsewhere; a client you supply that follows redirects is refused unless `allowRedirects` is
 set. A private CA or a client certificate is set with `tls`, the same `VaultTlsOptions` the
-transit key wrapper takes. A failure that isn't "not found" throws `VaultRequestException` with Vault's status and
+pipeline writer takes. A failure that isn't "not found" throws `VaultRequestException` with Vault's status and
 errors, never the token. Transient failures (no answer, a timed-out attempt, 429, a 5xx other than
 501) are retried `retryCount` times (3-10), backing off from `retryDelay` up to 10 seconds plus a
 random 0-100 ms.
@@ -1164,7 +1330,8 @@ Each says what can happen, when, and what to do about it.
 **File trust**
 
 - **Windows: a planted junction can make the process open an SMB connection before the file is
-  refused.** On Windows a key or secret file is opened first, and the folders it was reached through
+  refused.** On Windows a secret or certificate file Java reads itself (through `TrustedFile`) is
+  opened first, and the folders it was reached through
   are checked for reparse points and their ACLs afterwards, against the path the handle really
   opened. A junction planted in a folder on the path that points at a UNC path (`\\server\share`)
   is therefore followed, and an SMB connection made - which can send the service account's NTLM
@@ -1178,14 +1345,14 @@ Each says what can happen, when, and what to do about it.
   (`S-1-5-2`), and a domain's Domain Users, Domain Guests and Domain Computers (RIDs 513, 514 and
   515) aren't on that list, so naming one would be accepted. Name only the deploying account or a
   group that holds only deployers.
-- **Windows: anyone who can read a key file can stop it being read.** A trusted read opens the file
-  with read sharing only, so that nothing can write it while it's read; a process that holds it open
-  for writing, or opens it with no sharing at all, makes every trusted read fail until it lets go.
-  Doing that needs only read access, so keep read access to key files to administrators, the
+- **Windows: anyone who can read a secret file can stop it being read.** A trusted read opens the
+  file with read sharing only, so that nothing can write it while it's read; a process that holds it
+  open for writing, or opens it with no sharing at all, makes every trusted read fail until it lets
+  go. Doing that needs only read access, so keep read access to secret files to administrators, the
   deploying account and the service account.
 - **Linux: NFSv4 ACLs aren't read.** POSIX ACLs are checked (see [Native access](#native-access)),
-  but an NFSv4 ACL (`system.nfs4_acl`) granting write to an untrusted account isn't. Don't keep key
-  files on NFS.
+  but an NFSv4 ACL (`system.nfs4_acl`) granting write to an untrusted account isn't. Don't keep
+  secret or certificate files on NFS.
 
 **Memory**
 
@@ -1193,13 +1360,8 @@ Each says what can happen, when, and what to do about it.
   (`prod/app#password`), become `String`s, which can't be zeroed and stay in memory until collected.
   Never put secret material in a name.
 - **Copies the library can't reach.** What the JVM copies on its own - a compacting collector
-  moving an array, the JDK's process reaper draining `systemd-creds` output (see
-  [Reading systemd credentials](#reading-systemd-credentials)), an HTTP client's TLS and socket
-  buffers - isn't zeroed.
-- **Google Cloud KMS clients must be made through the wrapper.** Only a client from
-  `GoogleKmsKeyWrapperImpl.createClient()` or `withReceiveBufferScrubber(settings)` zeroes the
-  buffer each response is parsed from; a client the application builds any other way leaves the
-  last DEK it revealed in a buffer gRPC reuses.
+  moving an array, the JCE's own copy of a managed key, an HTTP client's TLS and socket buffers -
+  isn't zeroed.
 - **A `clientCertificateKeyPem` is held for the options' life.** `VaultTlsOptions` keeps that key
   for as long as it lives, since each client built from it reads it again. Use
   `clientCertificateKeyFile`, which is read only while a client is built.
@@ -1211,15 +1373,12 @@ Each says what can happen, when, and what to do about it.
   on macOS in the legacy keychain mode any process of the same user can delete the keychain item
   and create its own under the same name, and on any platform so can whoever is able to provision
   a service - new DEKs would be sealed to the replacement, whose owner can unwrap them. Existing
-  wrapped keys fail to unwrap (status -16), so it is noticed on the next read of an old key, not
-  on the next write of a new one. To refuse instead, pin the KEK:
-  `new NativeHkdfKeyWrapperV1Impl(serviceName, HexFormat.of().parseHex(fingerprint))`, with the
-  64 hex characters `hkdfguard provision` printed (or
-  `NativeHkdfKeyWrapperV1Impl.kekFingerprintOf(wrappedKey)` from a key file you trust). A pinned
-  wrapper fails a wrap whose result names another KEK, with the result erased, and refuses to
-  unwrap a payload made under another KEK without calling the native library. The check reads the
-  fingerprint the payload records; it costs no native call. The Spring Boot starter has no
-  property for it: declare the pinned wrapper as your own `KeyWrapper` bean.
+  key files then fail to open (status -16), so it is noticed on the next read of an old key, not
+  on the next write of a new one. To refuse instead, pass `--fingerprint` to `hkdfguard wrap` with
+  the 64 hex characters `hkdfguard provision` printed: `wrap` then writes nothing unless the
+  service's KEK is that one (see [Deliver a DEK](docs/how-to/deliver-a-dek.md)). A native
+  ephemeral key is wrapped by the library itself, under whichever KEK it finds then, with no such
+  check.
 - **macOS: a machine KEK can be copied by anyone allowed to use it, and retiring it doesn't recall
   a copy.** A machine-scope KEK is readable by the members of the group it was provisioned for,
   which is what lets them use it. `hkdfguard retire` deletes the key; it can't reach a copy a
@@ -1227,20 +1386,21 @@ Each says what can happen, when, and what to do about it.
   re-wrap under it rather than relying on `retire`.
 - **The native tool's setup commands are slow on purpose.** `provision`, `retire` and reading a
   KEK's fingerprint each take at least a second and hold a process-wide lock (see the native
-  libraries' READMEs for why). Wrapping and unwrapping aren't affected, and this library
+  libraries' READMEs for why). Encrypting and decrypting aren't affected, and this library
   never makes the setup calls.
 
 **Cryptography**
 
 - **A cloned or restored machine can repeat nonces: restart the application after either.**
-  Every encryption uses a random 96-bit nonce, and AES-GCM breaks if one key ever encrypts twice
-  with the same nonce. Cloning a running virtual machine, restoring a memory snapshot, or
-  checkpointing and restoring a container copies the random generator's state along with the keys
-  in memory, ephemeral keys included, so two copies can go on to produce the same nonces under the
-  same key. On Windows the JDK's default generator keeps its state in the process, so the copies
-  repeat until one is restarted. On Linux and macOS each nonce is drawn through the kernel's
-  generator, which a copy also shares until the kernel reseeds it; Linux 5.18 and later reseed at
-  once when the hypervisor reports the clone, and nothing else does so promptly. Start clones from
+  Every encryption uses a random 96-bit nonce, and AES-GCM and ChaCha20-Poly1305 break if one key
+  ever encrypts twice with the same nonce. Cloning a running virtual machine, restoring a memory
+  snapshot, or checkpointing and restoring a container copies the random generator's state along
+  with the keys in memory - the native library's sessions as well as managed ephemeral keys - so
+  two copies can go on to produce the same nonces under the same key. For managed keys, on Windows
+  the JDK's default generator keeps its state in the process, so the copies repeat until one is
+  restarted; on Linux and macOS each nonce is drawn through the kernel's generator, which a copy
+  also shares until the kernel reseeds it. Linux 5.18 and later reseed at once when the hypervisor
+  reports the clone, and nothing else does so promptly. Start clones from
   a stopped image, not a running one. After a restore or a clone of a running machine, restart the
   process before it encrypts: that gives it new ephemeral keys and a freshly seeded generator.
   Decryption is not affected.
@@ -1252,36 +1412,79 @@ Each says what can happen, when, and what to do about it.
   under the same name. Give two different secrets two different names across every store that
   shares a key ring, and keep write access to each store to the pipeline that deploys it. Binding
   the store as well would change the encrypted format in every port, so it is not done yet.
-- **AES-GCM is BouncyCastle's software implementation, which is not constant-time.**
-  `AesGcmCryptoSession` uses BouncyCastle's `AESEngine` and its default GCM multiplier. Both look
-  values up in tables at positions that depend on the key, so how long an operation takes, and
-  which cache lines it touches, depend on the key too. The JDK's own `javax.crypto` AES-GCM uses
-  the processor's AES and carry-less multiply instructions where it has them, and does not. Using
-  this difference takes an attacker who runs code on the same machine, shares a processor cache
-  with the application and can observe a very large number of operations; over a network it is
-  not practical. Don't run the application on hardware shared with tenants you don't trust.
-  BouncyCastle's lightweight API is what lets the library hand over a key as an array it then
-  zeroes, re-key a cipher with zeros when a session closes, and reuse one keyed cipher for many
-  operations (see "Memory hygiene" under
-  [Differences from .NET, by design](#differences-from-net-by-design)).
 
-**Secret stores and key wrapping**
+**Secret stores**
 
 - **A KV version 1 engine read as version 2 reports every secret missing.** The opposite mistake
   fails loudly, with a `VaultRequestException` saying which version the engine is; this one can't be
   told apart from a missing secret without permission to read the mount's configuration.
-- **AWS and Google KMS wrappers without a context accept any key file wrapped under their key.**
-  They log a warning when created without one; give each application a context of its own.
-- **Vault transit has no integrity check on the client side.** A wrapped DEK is trusted as far as
-  Vault's transit engine trusts it, as in .NET: keep the transit key's encrypt permission to the
-  pipeline that makes key files.
 
 **Behaviour that differs from .NET**
 
-The PEM key scheme allowlist, the KMS context warning, the Vault `redirectOrigins` list, the Vault
+The PEM key scheme allowlist, the Vault `redirectOrigins` list, the Vault
 response size cap, the KV version mismatch error, the Vault TLS skip-verify warning, the Unix ACL
 checks, the stricter Vault client retry, 3xx and path rules, and ASCII-only case folding in
 certificate subjects are in this library and not yet in .NET's.
+
+## Upgrading from 0.9.2
+
+This release moves every encryption and decryption under a key file into the native library.
+This repository keeps no separate release notes; this section is the list of breaking changes.
+
+**Hosts**
+
+- **The native library 0.9.4 or later** on every host. The macOS and Windows loaders refuse
+  anything older; on Linux an older library lacks the functions this release calls, and they fail
+  with `UnsupportedOperationException`.
+- **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
+  or protected-secret file written by an earlier build fails with `InvalidKeyFileException`
+  (status -35, "must be wrapped again"): deliver the DEK to `hkdfguard wrap` again, or redeploy.
+- **Key files beneath a key file root.** The library opens a key file or protected-secret file
+  only beneath a folder its policy lists in `[key_files] roots` (on Linux `/etc/hkdfguard/keys` and
+  `/var/lib/hkdfguard/keys` by default; macOS `/Library/Application Support/HkdfGuard/keys`;
+  Windows `%SystemDrive%\HkdfGuardKeys`). Any other path fails with `AccessDeniedException`
+  (status -40, `FILE_OUTSIDE_ROOTS`). Give each service its own folder there, such as
+  `/etc/hkdfguard/keys/com.example.orders/`, or add its folder to `roots`; setting `roots`
+  replaces the defaults.
+
+**Modules**
+
+| 0.9.2 | Now |
+|---|---|
+| `hkdfguard-cryptoprovider-aesgcm256` | `hkdfguard-cryptoprovider-managed` (JCE, no BouncyCastle): `ManagedCryptoProviderFactory`, `PipelineDataProtectorImpl` |
+| `hkdfguard-keywrapping-v1` | `hkdfguard-native-interop` (the loader and binding) and `hkdfguard-native` (`NativeCryptoProviderFactory`) |
+| `hkdfguard-keywrapping-awskms`, `-azurekeyvault`, `-googlekms`, `-hashicorpvault` | Removed. A pipeline delivers each DEK to the host's `hkdfguard` tool instead: see [Deliver a DEK](docs/how-to/deliver-a-dek.md) |
+| `hkdfguard-systemdcredentials` | Removed. Certificate passwords come from `hkdfguard protect` files through `NativeSecretSource` (Linux): see [Protect a certificate's password](docs/how-to/protect-a-certificate-password.md) |
+
+**Building a ring**
+
+- `withKeyWrapper` and the `KeyWrapper` interface are gone: pass
+  `withCryptoProviderFactory(new NativeCryptoProviderFactory())`, which opens key files in the
+  native library. `AesGcmCryptoProviderFactoryImpl` is `ManagedCryptoProviderFactory`, for managed
+  ephemeral keys only.
+- `withKeyRefreshInterval`, `withMaxRefreshFailures`, `withFailOpenOnRefreshFailure` and
+  `withKeyFileMaxAgeDays` are gone, as are `keyRefreshInterval`, `maxRefreshFailures`,
+  `failOpenOnRefreshFailure` and `keyFileMaxAgeDays` in `HkdfGuardOptions` and their
+  `hkdfguard.*` Spring properties - which, being unknown now, fail validation and startup. Refresh
+  and fail-open are the native policy's `[session]` table; key age is its `[payloads]` table (see
+  [Key rotation](#key-rotation)).
+- New: `withAlgorithm`, `withEphemeralKeyStorage`, and an algorithm argument on `withKeyFile` and
+  `withEphemeralKey`; `algorithm`, `ephemeralKeyStorage` and `keyFiles[].algorithm` in the options.
+  The default stays AES-256-GCM, so existing key files and values need no change.
+- `AesGcmPipelineDataProtectorImpl` is `PipelineDataProtectorImpl`, which also takes an algorithm.
+- A custom `CryptoProvider` now takes and returns the value form (the base64 text after
+  `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
+  and its length.
+
+**Telemetry and logging**
+
+- The `HkdfGuard.CryptoProvider.AesGcm256` instrumentation scope is `HkdfGuard.CryptoProvider.Managed`,
+  its spans `hkdfguard.crypto_provider_managed.*`, each with an `hkdfguard.algorithm` attribute;
+  no alias is kept. The key-wrapping scope, the `background_refresh` span and the
+  `consecutive_failures` and `key_file.path` attributes are gone with what produced them.
+- Log events 3-5 (refresh), 12-13 (key file age), `FailOpenEnabled` and `KeyWrapperWithoutContext`
+  are gone. Event 14 is now `EphemeralKeyRotationStarted`, and 15-19 report native key state (see
+  [Differences from .NET, by design](#differences-from-net-by-design)).
 
 ## Building
 
@@ -1294,78 +1497,88 @@ pushed: see [Publish a release to Maven Central](docs/how-to/publish-a-release.m
 
 ## Native integration tests
 
-The native tests make real calls into this platform's KMS library: `NativeKeyWrappingIntegrationTest`
-and `NativeKeyFileTest` in hkdfguard-native-interop, `NativeEndToEndTest` and
-`NativeKeyFileRingTest` in hkdfguard-dataencryptionkey, and `NativeEndToEndCacheTest` in
-hkdfguard-cache. The key-file refusals that need no KEK run wherever the Windows library is
-installed. Each platform also has its own suite, the same cases as the .NET, Go, Python and Node
-ports; every test that can't run here is reported as skipped, never as passed:
+The native integration tests make real calls against an installed native library (0.9.4 or later)
+and a provisioned service. Every test that can't run here is reported as skipped, with the reason,
+never as passed:
 
-| Platform | Suite (hkdfguard-native-interop, `interop` package) | Gating |
+| Module | Tests | What they check |
 |---|---|---|
-| Linux | `LinuxNativeLibraryLoaderSystemTest`: the loader against this machine's filesystem and dynamic linker | Linux only; the installed-library tests also need the libhkdfguard1 package |
-| Linux | `LinuxNativeIntegrationTest`: exact status codes, the library's own input checks, zeroing on failure, and the hkdfguard CLI deployment path | Linux, the libhkdfguard1 package and `HKDFGUARD_TEST_SERVICE`; some tests also need `HKDFGUARD_TEST_SERVICE_OTHER`, `tpm.require_pinned_names = true` in `/etc/hkdfguard/policy.toml`, or `/usr/bin/hkdfguard` |
-| macOS | `MacOsNativeIntegrationTest`: the installed `libhkdfguard.dylib` passes location and signature checks, the provisioning tool and unsigned or user-owned files are refused, and `hkdfguard status` agrees with the test service resolution | macOS only; most tests also need the library, or `hkdfguard` beside it, installed |
-| Windows | `WindowsNativeLibraryLoaderTest` (its installed-library tests), `NativeKeyFileTest`, `NativeKeyWrappingIntegrationTest`, `NativeEndToEndTest`, `NativeEndToEndCacheTest`, `NativeProcessHardeningTest` | Windows; `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll` installed; a provisioned KEK for the round trips |
+| hkdfguard-native | `NativeKeyFileIntegrationTest` | The shared AEAD vectors' DEK, delivered with `hkdfguard wrap --dek-stdin`, decrypts every vector under both algorithms; round trips; wrong AAD, flipped bits and truncation refused; missing, untrusted, wrong-service and pre-0.9.4 key files; and, with `HKDFGUARD_TEST_KEY_FILE_ROOTS=1`, a key file outside every root refused with -40 |
+| hkdfguard-native | `PipelineToHostIntegrationTest` | `PipelineDataProtectorImpl`, under each algorithm, writes values and pipes its DEK to `hkdfguard wrap`, and a ring over the key file reads every value back |
+| hkdfguard-native | `NativeEphemeralKeyIntegrationTest` | Native ephemeral keys round-trip under each algorithm, two don't read each other's values, and a service with no KEK fails `buildAsync` |
+| hkdfguard-native | `NativeEndToEndTest` | A tampered or plaintext key file opens no session; a ring holding a key file and a native ephemeral key; a protected cache over native keys |
+| hkdfguard-native | `NativeSecretSourceIntegrationTest` | Linux: a password written by `hkdfguard protect` reads back, and is refused under another secret name or service. Elsewhere: construction is refused |
+| hkdfguard-native-interop | `LinuxNativeLibraryLoaderSystemTest`, `WindowsNativeLibraryLoaderTest`, `MacOsNativeIntegrationTest` | Each platform's loader against this machine and the installed library |
+| hkdfguard-native-interop | `NativeProcessHardeningTest` | Hardening the test JVM itself (see below) |
 
-On Linux the test KEKs come from `scripts/provision-linux-test-key.sh`, run once with `sudo` on a
-TPM host from the account that runs the tests (`--remove` removes the policy it wrote). It provisions `com.hkdfguard.integration.test.221` and sets the pinned-names allowlist; Linux has
-no non-prompting way to ask whether a KEK exists, so name it explicitly. The cross-service
-isolation tests use a service that is never provisioned, unless `HKDFGUARD_TEST_SERVICE_OTHER`
-names a second real KEK:
+`HKDFGUARD_TEST_SERVICE` names the service. On Windows and macOS it defaults to
+`com.hkdfguard.integration.test.221`, which every HkdfGuard port shares, when the installed
+`hkdfguard status` reports it provisioned; on Linux it must be set. Setting it means the native
+tests must run. `HKDFGUARD_TEST_SERVICE_OTHER` names a second provisioned service for the
+cross-service checks (otherwise they use a service that is never provisioned). The tests only ever
+use a provisioned KEK: they never create or delete one.
 
 ```bash
-HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 \
-./mvnw verify
+HKDFGUARD_TEST_SERVICE=com.hkdfguard.integration.test.221 ./mvnw verify
 ```
 
-The Linux library refuses a key file below any group- or world-writable directory, sticky or not
-(`/tmp`, `/var/tmp`, `/dev/shm`), so the tests write key files to a private 0700 directory under
-`$XDG_RUNTIME_DIR` when that is trusted, else under `~/.cache/hkdfguard-tests`, and skip the
-key-file tests (saying why) when neither is (`NativeTestEnvironment.createTempDirectory`, in
-hkdfguard-test-support).
+**Where the tests' key files go.** The library opens key files only beneath its key file roots, so
+the tests write them in a private folder beneath one (`NativeKeyFileDirectories`, in
+hkdfguard-test-support), one subfolder per run, and skip the key-file tests, saying why, when that
+folder is missing:
 
-On macOS, with `HKDFGUARD_TEST_SERVICE` unset, the tests use `com.hkdfguard.integration.test.221` when
-the installed `hkdfguard status` reports it present, and are skipped when it reports it
-absent. The first call from the test JVM can raise a keychain dialog (click "Always Allow"); it is
-made with a 60-second deadline, so a dialog nobody answers fails the run instead of hanging it. Every
-platform's library refuses to create a KEK while wrapping or unwrapping, so these tests run only
-against a service provisioned beforehand. Without one they are reported as skipped, never as
-passed. Once a service is chosen, a missing or failing library is a test failure.
+| Platform | Folder | Made by |
+|---|---|---|
+| macOS | `~/.hkdfguard/java-tests` | The tests, on first use. `~/.hkdfguard` is a key file root only while no policy is installed (development mode); a Mac with a policy must list it in `KeyFileRoots` |
+| Linux | `/var/lib/hkdfguard/keys/<user>-tests` | Root, once: `sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /var/lib/hkdfguard/keys/"$USER"-tests` |
+| Windows | `%SystemDrive%\HkdfGuardKeys\<user>-tests` | An administrator, once, granting SYSTEM, Administrators and the test account full control and nobody else anything (below). Only the default root is used: a host whose `KeyRootPaths` moves it must make the folder under the default root too |
 
-**Windows.** Install the HkdfGuard native package, then provision the test KEK
-`com.hkdfguard.integration.test.221` once, from an elevated PowerShell at the repository root:
+```powershell
+# elevated; replace <user> with the test account
+$folder = "$env:SystemDrive\HkdfGuardKeys\<user>-tests"
+New-Item -ItemType Directory -Force $folder | Out-Null
+icacls $folder /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "<user>:(OI)(CI)F"
+```
+
+The Windows library trusts the test account's own key files only under the developer security
+model (`SecurityModel` = 1) or, under the production model, when the account is a direct member of
+`HkdfGuardDeployers`.
+
+`HKDFGUARD_TEST_KEY_FILE_ROOTS=1` turns on the test that a key file outside every root is refused
+(-40). It is opt-in because the library's answer can't tell a build without roots from a broken
+one. The Spring Boot starter's tests don't see the process environment, so these variables never
+reach its `hkdfguard.*` properties.
+
+**Linux.** The package installs no policy, so nothing can be provisioned until root adds one.
+`scripts/provision-linux-test-key.sh`, run once with `sudo` on a TPM host from the account that
+runs the tests, writes a test policy and provisions `com.hkdfguard.integration.test.221`
+(`--remove` removes the policy it wrote). The installed-library loader tests also need the
+`libhkdfguard1` package. Then create the tests' key file folder, above.
+
+**Windows.** Install the HkdfGuard native package, then provision the test KEK once, from an
+elevated PowerShell at the repository root:
 
 ```powershell
 ./scripts/provision-windows-test-key.ps1
-```
-
-The script runs the installed `hkdfguard.exe provision`, after checking it is the signed
-tool from its fixed install location (the same publisher, pinned root and Artifact Signing profile
-the library's own loader requires). It is safe to re-run: an existing KEK is re-verified, not
-replaced. It also retires the legacy per-platform test KEK `com.hkdfguard.native.windows.test`,
-which no test uses any more, after asking (`-KeepLegacyKey` keeps it). `-Remove` retires the test
-KEKs instead, each only after `hkdfguard status` confirms its fingerprint; `-WhatIf` shows what
-either would delete. Afterwards the tests find the KEK on their own:
-
-```powershell
 .\mvnw.cmd verify
 ```
 
-If the KEK exists but your account may not use it, add the account to the `HkdfGuardUsers` group
-(then sign out and in), or run the tests elevated.
+The script runs the installed `hkdfguard.exe provision`, after checking it is the signed tool from
+its fixed install location. It is safe to re-run: an existing KEK is re-verified, not replaced.
+It also retires the legacy test KEK `com.hkdfguard.native.windows.test`, after asking
+(`-KeepLegacyKey` keeps it). `-Remove` retires the test KEKs instead, each only after
+`hkdfguard status` confirms its fingerprint; `-WhatIf` shows what either would delete. If the KEK
+exists but your account may not use it, add the account to the `HkdfGuardUsers` group (then sign
+out and in), or run the tests elevated.
 
-**Any platform.** Name a provisioned service in `HKDFGUARD_TEST_SERVICE`; it always wins over the
-Windows default, and setting it means the native tests must run. Set `HKDFGUARD_TEST_SERVICE_OTHER`
-to a second provisioned service to test cross-service isolation against a different KEK (otherwise
-that test uses a service that is never provisioned):
+**macOS.** The installed-library tests need `libhkdfguard.dylib` at
+`/Library/Application Support/HkdfGuard/v1` (or `~/.hkdfguard/v1`) and `hkdfguard` beside it. The
+first call from the test JVM can raise a keychain dialog (click "Always Allow"); it is made with a
+60-second deadline, so a dialog nobody answers fails the run instead of hanging it.
 
-```bash
-hkdfguard provision --service-name hkdfguard.integrationtest   # elevated on Windows
-HKDFGUARD_TEST_SERVICE=hkdfguard.integrationtest ./mvnw verify
-```
-
-The tests only ever use a provisioned KEK: they never create or delete one.
+**Sessions.** A process may hold the policy's `max_sessions` key-file sessions (8 by default), and
+the library keeps each until its idle timeout, so the hkdfguard-native tests open at most seven key
+files between them.
 
 **Process hardening.** `NativeProcessHardeningTest`'s Windows and Linux tests harden the test JVM
 itself, so they run only with `HKDFGUARD_TEST_PROCESS_HARDENING=1` (and the native library
@@ -1378,3 +1591,7 @@ export HKDFGUARD_TEST_PROCESS_HARDENING=1
 ./mvnw -pl hkdfguard-native-interop -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnWindows_WithRequireProtectedSignature_Succeeds'
 ./mvnw -pl hkdfguard-native-interop -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnLinux_*'
 ```
+
+The secret-store caches and pipeline writers have integration tests of their own against real
+stores (`HKDFGUARD_TEST_AWS_*`, `HKDFGUARD_TEST_AZURE_*`, `HKDFGUARD_TEST_GOOGLE_*`,
+`HKDFGUARD_TEST_VAULT_*`), skipped unless their variables are set.
