@@ -12,16 +12,12 @@
 
   <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
   <name>HkdfGuard CryptoProvider Managed</name>
-  <description>Managed AES-256-GCM and ChaCha20-Poly1305 (BouncyCastle): in-memory ephemeral keys and the pipeline data protector. No native code.</description>
+  <description>Managed AES-256-GCM and ChaCha20-Poly1305 (JCE): in-memory ephemeral keys and the pipeline data protector. No native code.</description>
 
   <dependencies>
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-abstractions</artifactId>
-    </dependency>
-    <dependency>
-      <groupId>org.bouncycastle</groupId>
-      <artifactId>bcprov-jdk18on</artifactId>
     </dependency>
 
     <dependency>

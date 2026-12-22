@@ -11,18 +11,18 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
-import java.util.Arrays;
+import java.security.spec.AlgorithmParameterSpec;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.bouncycastle.crypto.InvalidCipherTextException;
-import org.bouncycastle.crypto.engines.AESEngine;
-import org.bouncycastle.crypto.modes.AEADCipher;
-import org.bouncycastle.crypto.modes.ChaCha20Poly1305;
-import org.bouncycastle.crypto.modes.GCMBlockCipher;
-import org.bouncycastle.crypto.params.AEADParameters;
-import org.bouncycastle.crypto.params.KeyParameter;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import javax.security.auth.DestroyFailedException;
 import org.slf4j.Logger;
 
 /**
@@ -33,21 +33,24 @@ import org.slf4j.Logger;
  * {@link #create} builds one from a DEK: AES-256-GCM keyed by the DEK itself, ChaCha20-Poly1305 by
  * K_chacha derived from it (native §3.2, {@link AeadKeys}), the DEK then zeroed.
  * <p>
- * Thread-safe. A BouncyCastle AEAD cipher is not: each instance carries the nonce and buffers of the
+ * The ciphers are the JDK's own (SunJCE's {@code AES/GCM/NoPadding} and {@code ChaCha20-Poly1305}),
+ * which use the CPU's AES and carry-less-multiply instructions where it has them.
+ * <p>
+ * Thread-safe. A JCE {@link Cipher} is not: each instance carries the nonce and buffers of the
  * operation in progress, so two threads sharing one could encrypt one plaintext under the other's
  * nonce - a nonce reuse that breaks both ciphers. Every encrypt/decrypt here therefore takes a
  * cipher for its exclusive use from a small per-session pool and returns it after. The pool grows to
- * the peak number of concurrent operations and no further. Each pooled cipher is keyed once, when
- * built, and every later operation re-initializes it with only a fresh nonce and AAD.
+ * the peak number of concurrent operations and no further. Every operation initializes its cipher
+ * with the session's one {@link SecretKeySpec}, a fresh nonce and its AAD; SunJCE keeps a cipher's
+ * expanded key while it is handed the same key, so that costs no key expansion.
  * <p>
- * Key hygiene: the raw key is copied into BouncyCastle only for that one keying, and the copy is
- * zeroed straight after; what each cipher keeps is its expanded key state (for AES-GCM, the key
- * schedule and GHASH tables; for ChaCha20-Poly1305, the ChaCha state). On close every pooled cipher
- * is re-keyed with an all-zero key, and the session's own key array is zeroed. Re-keying overwrites
- * the GHASH tables and the ChaCha state in place, but BouncyCastle builds a new AES key schedule
- * array on every keying, so the old schedule is released, not overwritten: it stays in the heap
- * until the garbage collector reuses that memory, and the key can be recovered from it. The JVM
- * can't pin an array either, so a compacting collector may leave a moved copy of the key behind.
+ * Key hygiene, best effort. This provider holds only managed keys: in-memory ephemeral keys and the
+ * pipeline's DEK. A host's key-file DEKs and native ephemeral keys live in the native library's
+ * protected memory and never reach this class. Here the session's key array is zeroed on close, and
+ * the key spec destroyed where the JDK supports it, but the {@link SecretKeySpec} and each cipher
+ * keep copies (the spec's clone, the expanded key) that the JCE gives no way to wipe; they stay in
+ * the heap until the garbage collector reuses that memory. The JVM can't pin an array either, so a
+ * compacting collector may leave a moved copy of the key behind.
  * <p>
  * Every encrypt is counted against the key's {@link EncryptionBudget} after its arguments are
  * checked, so a call refused for a too-small buffer never spends the budget.
@@ -57,11 +60,8 @@ final class AeadCryptoSession implements AutoCloseable {
     static final int NONCE_SIZE = 12;
     static final int KEY_LENGTH = AeadKeys.KEY_LENGTH;
 
-    // This library's own, and the JDK's default: never Bouncy Castle's
-    // CryptoServicesRegistrar.getSecureRandom(), which is one generator for the whole process that
-    // any other code in it can replace (setSecureRandom) - with a predictable one, nonces would
-    // repeat and keys could be guessed. Also the source of the pipeline's key and the encryption
-    // budget's registry key.
+    // This library's own instance: no other code in the process can replace or reseed it. Also the
+    // source of the pipeline's key and the encryption budget's registry key.
     static final SecureRandom RANDOM = new SecureRandom();
     private static final byte[] EMPTY = new byte[0];
 
@@ -74,11 +74,12 @@ final class AeadCryptoSession implements AutoCloseable {
 
     private final AeadAlgorithm algorithm;
     private final byte[] key;
+    private final SecretKeySpec keySpec;
     private final EncryptionBudget budget;
     private final Logger logger;
     // Ciphers not currently in use by an operation. tryRent pops one (or builds one if empty),
     // returnCipher pushes it back - so a cipher is only ever touched by one thread at a time.
-    private final ConcurrentLinkedDeque<AEADCipher> idle = new ConcurrentLinkedDeque<>();
+    private final ConcurrentLinkedDeque<Cipher> idle = new ConcurrentLinkedDeque<>();
     // Serializes building a new cipher from the key against close zeroing the key.
     private final Object gate = new Object();
     private final AtomicInteger instanceCount = new AtomicInteger();
@@ -129,10 +130,11 @@ final class AeadCryptoSession implements AutoCloseable {
         this.key = key;
         this.budget = Objects.requireNonNull(budget, "budget");
         this.logger = logger;
+        this.keySpec = new SecretKeySpec(key, algorithm == AeadAlgorithm.AES_256_GCM ? "AES" : "ChaCha20");
 
-        // Build the first cipher eagerly so a bad key fails here, and the first operation never
-        // takes the construction lock.
-        idle.push(newCipher(algorithm, key));
+        // Build the first cipher eagerly so an algorithm this JDK lacks fails here, and the first
+        // operation never takes the construction lock.
+        idle.push(newCipher(algorithm));
         instanceCount.set(1);
     }
 
@@ -218,7 +220,7 @@ final class AeadCryptoSession implements AutoCloseable {
                     HkdfGuardLog.encryptionBudgetWarning(logger, budget.getCount(), budget.getLimit());
                 }
 
-                return coreEncrypt(cipher, algorithm, plaintext, associatedData, result);
+                return coreEncrypt(cipher, algorithm, keySpec, plaintext, associatedData, result);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -229,18 +231,19 @@ final class AeadCryptoSession implements AutoCloseable {
         }
     }
 
-    private static int coreEncrypt(AEADCipher cipher, AeadAlgorithm algorithm, byte[] plaintext, byte[] aad, byte[] result) {
+    private static int coreEncrypt(Cipher cipher, AeadAlgorithm algorithm, SecretKeySpec keySpec, byte[] plaintext, byte[] aad,
+                                   byte[] result) {
         // Layout: [nonce | ciphertext | tag]
         var nonce = new byte[NONCE_SIZE];
         RANDOM.nextBytes(nonce);
         System.arraycopy(nonce, 0, result, 0, NONCE_SIZE);
 
         try {
-            cipher.init(true, new AEADParameters(null, TAG_SIZE * 8, nonce, aad));
-            var written = cipher.processBytes(plaintext, 0, plaintext.length, result, NONCE_SIZE);
-            written += cipher.doFinal(result, NONCE_SIZE + written);
-            return NONCE_SIZE + written;
-        } catch (InvalidCipherTextException | IllegalStateException e) {
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, parameters(algorithm, nonce));
+            if (aad.length > 0)
+                cipher.updateAAD(aad);
+            return NONCE_SIZE + cipher.doFinal(plaintext, 0, plaintext.length, result, NONCE_SIZE);
+        } catch (GeneralSecurityException | IllegalStateException e) {
             throw new CryptographicException(algorithm.portableName() + " encryption failed.", e);
         }
     }
@@ -278,7 +281,7 @@ final class AeadCryptoSession implements AutoCloseable {
                         Attributes.of(CIPHERTEXT_LENGTH, (long) ciphertext.length, AAD_LENGTH, (long) associatedData.length));
 
             try {
-                return coreDecrypt(cipher, algorithm, ciphertext, associatedData, result);
+                return coreDecrypt(cipher, algorithm, keySpec, ciphertext, associatedData, result);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -288,7 +291,8 @@ final class AeadCryptoSession implements AutoCloseable {
         }
     }
 
-    private static int coreDecrypt(AEADCipher cipher, AeadAlgorithm algorithm, byte[] ciphertext, byte[] aad, byte[] result) {
+    private static int coreDecrypt(Cipher cipher, AeadAlgorithm algorithm, SecretKeySpec keySpec, byte[] ciphertext, byte[] aad,
+                                   byte[] result) {
         Objects.requireNonNull(result, "result");
         if (ciphertext.length < NONCE_SIZE + TAG_SIZE)
             throw new IllegalArgumentException("Ciphertext too short.");
@@ -297,20 +301,19 @@ final class AeadCryptoSession implements AutoCloseable {
         if (result.length < resultLength)
             throw new IllegalArgumentException("Result buffer too small.");
 
-        var nonce = Arrays.copyOfRange(ciphertext, 0, NONCE_SIZE);
         try {
-            cipher.init(false, new AEADParameters(null, TAG_SIZE * 8, nonce, aad));
-            // Either cipher may write plaintext before it checks the tag at the end, so on failure
-            // the result may already hold unauthenticated bytes: zero them before throwing.
-            var written = cipher.processBytes(ciphertext, NONCE_SIZE, ciphertext.length - NONCE_SIZE, result, 0);
-            written += cipher.doFinal(result, written);
-            return written;
-        } catch (InvalidCipherTextException e) {
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, parameters(algorithm, ciphertext));
+            if (aad.length > 0)
+                cipher.updateAAD(aad);
+            // SunJCE checks the tag before it writes plaintext, but that isn't the JCE's contract:
+            // on failure, zero whatever reached result before throwing.
+            return cipher.doFinal(ciphertext, NONCE_SIZE, ciphertext.length - NONCE_SIZE, result, 0);
+        } catch (AEADBadTagException e) {
             ArrayUtility.zeroMemory(result, 0, resultLength);
             // The fixed message, as for every other tag mismatch: DataProtectorImpl reports a value
             // naming an unregistered version with the same one, so the two can't be told apart.
             throw new AuthenticationTagMismatchException(e);
-        } catch (IllegalStateException e) {
+        } catch (GeneralSecurityException | IllegalStateException e) {
             ArrayUtility.zeroMemory(result, 0, resultLength);
             throw new CryptographicException(algorithm.portableName() + " decryption failed.", e);
         }
@@ -322,7 +325,7 @@ final class AeadCryptoSession implements AutoCloseable {
      *
      * @throws IllegalStateException this session has been closed
      */
-    AEADCipher rent() {
+    Cipher rent() {
         var cipher = tryRent();
         if (cipher == null)
             throw closedException();
@@ -334,14 +337,14 @@ final class AeadCryptoSession implements AutoCloseable {
      * cipher an in-flight operation returned after close is still briefly in the pool, so a closed
      * session never runs another operation.
      */
-    AEADCipher tryRent() {
+    Cipher tryRent() {
         var cipher = idle.pollFirst();
         if (cipher != null) {
             if (!closed)
                 return cipher;
 
             // Pushed back by an operation finishing after close drained the pool: release it.
-            scrub(cipher);
+            drainIdle();
             return null;
         }
 
@@ -352,7 +355,7 @@ final class AeadCryptoSession implements AutoCloseable {
                 return null;
 
             instanceCount.incrementAndGet();
-            return newCipher(algorithm, key);
+            return newCipher(algorithm);
         }
     }
 
@@ -360,7 +363,7 @@ final class AeadCryptoSession implements AutoCloseable {
      * Gives a cipher taken by {@link #rent} back to the pool. If the session was closed in the
      * meantime the cipher is released instead of pooled.
      */
-    void returnCipher(AEADCipher cipher) {
+    void returnCipher(Cipher cipher) {
         idle.push(cipher);
 
         // close may have drained the pool before this push landed; if so, drain it again so no
@@ -370,9 +373,8 @@ final class AeadCryptoSession implements AutoCloseable {
     }
 
     private void drainIdle() {
-        AEADCipher cipher;
-        while ((cipher = idle.pollFirst()) != null)
-            scrub(cipher);
+        // Dropped, not scrubbed: a JCE cipher's key state can't be overwritten (see the class description).
+        idle.clear();
     }
 
     /**
@@ -388,6 +390,11 @@ final class AeadCryptoSession implements AutoCloseable {
             closed = true;
             drainIdle();
             ArrayUtility.zeroMemory(key);
+            try {
+                keySpec.destroy();
+            } catch (DestroyFailedException notSupported) {
+                // Older JDKs can't destroy a SecretKeySpec; its copy is left to the garbage collector.
+            }
         }
     }
 
@@ -399,30 +406,19 @@ final class AeadCryptoSession implements AutoCloseable {
         return new IllegalStateException("This " + algorithm.portableName() + " session has been closed.");
     }
 
-    private static AEADCipher newCipher(AeadAlgorithm algorithm, byte[] key) {
-        AEADCipher cipher = switch (algorithm) {
-            case AES_256_GCM -> GCMBlockCipher.newInstance(AESEngine.newInstance());
-            case CHACHA20_POLY1305 -> new ChaCha20Poly1305();
-        };
-        // KeyParameter copies the key, and the cipher keeps a reference to that copy (to refuse a
-        // repeated key/nonce pair): zero it once the key schedule has been derived from it.
-        var keyParameter = new KeyParameter(key);
+    private static Cipher newCipher(AeadAlgorithm algorithm) {
         try {
-            cipher.init(false, new AEADParameters(keyParameter, TAG_SIZE * 8, new byte[NONCE_SIZE]));
-        } finally {
-            ArrayUtility.zeroMemory(keyParameter.getKey());
+            return Cipher.getInstance(algorithm == AeadAlgorithm.AES_256_GCM ? "AES/GCM/NoPadding" : "ChaCha20-Poly1305");
+        } catch (GeneralSecurityException e) {
+            // Both are in every JDK from 11; a runtime without one is broken or stripped.
+            throw new UnsupportedOperationException(algorithm.portableName() + " is not available in this Java runtime.", e);
         }
-        return cipher;
     }
 
-    // Re-keys a cipher with an all-zero key before it is dropped. That overwrites the GHASH tables
-    // and the ChaCha state in place; the AES key schedule is replaced by a new array, and the old one
-    // is left for the garbage collector (see the class description).
-    private static void scrub(AEADCipher cipher) {
-        try {
-            cipher.init(false, new AEADParameters(new KeyParameter(new byte[KEY_LENGTH]), TAG_SIZE * 8, new byte[NONCE_SIZE]));
-        } catch (RuntimeException ignored) {
-            // Best effort: the cipher is being discarded either way.
-        }
+    // The nonce is the first NONCE_SIZE bytes of source.
+    private static AlgorithmParameterSpec parameters(AeadAlgorithm algorithm, byte[] source) {
+        return algorithm == AeadAlgorithm.AES_256_GCM
+                ? new GCMParameterSpec(TAG_SIZE * 8, source, 0, NONCE_SIZE)
+                : new IvParameterSpec(source, 0, NONCE_SIZE);
     }
 }

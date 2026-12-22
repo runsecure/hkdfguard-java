@@ -1,10 +1,10 @@
 package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
-import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import java.nio.charset.StandardCharsets;
-import org.bouncycastle.crypto.digests.SHA256Digest;
-import org.bouncycastle.crypto.macs.HMac;
-import org.bouncycastle.crypto.params.KeyParameter;
+import java.security.GeneralSecurityException;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import javax.security.auth.DestroyFailedException;
 
 /**
  * The keys each AEAD uses, from a DEK (native §3.2). AES-256-GCM uses the DEK itself;
@@ -37,9 +37,9 @@ final class AeadKeys {
     /**
      * K_chacha = SP 800-108 HMAC-SHA256 counter-mode KDF of the DEK, label "hkdfguard-aead-v1",
      * context {0x02}, 32 bytes: one HMAC block, since SHA-256's output is the key's length. The JDK
-     * has no SP 800-108 KDF, so it is written out; BouncyCastle's HMac is used rather than
-     * javax.crypto.Mac because its key copy is reachable and zeroed here, where a SecretKeySpec's
-     * isn't. The vectors' chachapoly_key confirms the encoding.
+     * has no SP 800-108 KDF, so it is written out over javax.crypto.Mac. The Mac and its key spec keep
+     * copies of the DEK the JCE gives no way to wipe; that is accepted for the managed keys this module
+     * holds (see {@link AeadCryptoSession}). The vectors' chachapoly_key confirms the encoding.
      *
      * @param dek         the 32-byte DEK; not modified
      * @param destination receives K_chacha; exactly 32 bytes
@@ -51,18 +51,20 @@ final class AeadKeys {
         if (destination.length != KEY_LENGTH)
             throw new IllegalArgumentException("The destination must be exactly " + KEY_LENGTH + " bytes.");
 
-        var mac = new HMac(SHA256Digest.newInstance());
-        // KeyParameter copies the DEK; HMac keeps only the pads derived from it, which reset() leaves
-        // and init over a zero key overwrites.
-        var keyParameter = new KeyParameter(dek);
+        var keySpec = new SecretKeySpec(dek, "HmacSHA256");
         try {
-            mac.init(keyParameter);
-            var input = chaCha20Poly1305KdfInput();
-            mac.update(input, 0, input.length);
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(keySpec);
+            mac.update(chaCha20Poly1305KdfInput());
             mac.doFinal(destination, 0);
+        } catch (GeneralSecurityException e) {
+            throw new UnsupportedOperationException("HmacSHA256 is not available in this Java runtime.", e);
         } finally {
-            ArrayUtility.zeroMemory(keyParameter.getKey());
-            mac.init(new KeyParameter(new byte[KEY_LENGTH]));
+            try {
+                keySpec.destroy();
+            } catch (DestroyFailedException notSupported) {
+                // Older JDKs can't destroy a SecretKeySpec; its copy is left to the garbage collector.
+            }
         }
     }
 }

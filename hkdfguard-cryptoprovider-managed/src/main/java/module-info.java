@@ -1,5 +1,5 @@
 /**
- * The managed ciphers, AES-256-GCM and ChaCha20-Poly1305, built on BouncyCastle: in-memory
+ * The managed ciphers, AES-256-GCM and ChaCha20-Poly1305, the JDK's own (JCE): in-memory
  * ephemeral keys ({@link io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider}),
  * a {@link io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory} that mints only those,
  * and the pipeline's data protector. Nothing here touches native code: key files and native
@@ -8,7 +8,6 @@
  */
 module io.github.runsecure.hkdfguard.cryptoprovider.managed {
     requires transitive io.github.runsecure.hkdfguard.abstractions;
-    requires org.bouncycastle.provider;
 
     exports io.github.runsecure.hkdfguard.cryptoprovider.managed;
 }
