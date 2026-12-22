@@ -19,6 +19,7 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import java.time.Duration;
+import java.util.List;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -68,6 +69,25 @@ class EarlyRotationTest {
             var result = new char[16];
             assertEquals("first", new String(result, 0, protector.decrypt(underV1, result)));
             assertEquals(1, countEvent(logger, HkdfGuardLog.EPHEMERAL_KEY_ROTATED));
+        }
+    }
+
+    @Test
+    void anEarlyRotation_RunsTheRotationCallbacks_WithTheNewVersion() {
+        var factory = new TestKeys.RecordingCryptoProviderFactory();
+        factory.ephemeralEncryptLimit = 1;
+        try (var ring = await(builder(factory).withEphemeralKey(1).buildAsync())) {
+            var seen = new java.util.concurrent.CopyOnWriteArrayList<Integer>();
+            java.util.function.IntConsumer onRotated = seen::add;
+            ring.addRotationCallback(onRotated);
+            var protector = ring.createProtector("early");
+            protector.encrypt("first");
+
+            assertThrows(EncryptionLimitReachedException.class, () -> protector.encrypt("refused"));
+
+            eventually(() -> !seen.isEmpty());
+            assertEquals(List.of(2), List.copyOf(seen));
+            java.lang.ref.Reference.reachabilityFence(onRotated);
         }
     }
 

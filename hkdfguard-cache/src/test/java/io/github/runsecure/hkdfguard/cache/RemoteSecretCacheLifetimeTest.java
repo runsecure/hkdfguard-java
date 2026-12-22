@@ -7,20 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheTest.Unreachable;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.NoSuchElementException;
-import java.util.Optional;
 import java.util.OptionalInt;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -35,11 +29,13 @@ import org.junit.jupiter.api.Test;
  */
 class RemoteSecretCacheLifetimeTest {
     private final KeyRingImpl ring = TestRings.ring();
+    private final RetiringRing retiring = new RetiringRing();
     private final AtomicLong now = new AtomicLong();
 
     @AfterEach
     void closeRing() {
         ring.close();
+        retiring.close();
     }
 
     private FakeRemoteSecretCache create(RemoteSecretCacheOptions options) {
@@ -60,54 +56,16 @@ class RemoteSecretCacheLifetimeTest {
         sink.setBytesWithJsonKeys(json.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** A ring that stops holding a version when told to, as a ring does once an ephemeral key's retention runs out. */
-    private static final class RetiringRing implements KeyRing {
-        private final KeyRingImpl ring;
-        private final Set<Integer> retired = ConcurrentHashMap.newKeySet();
-
-        RetiringRing(KeyRingImpl ring) {
-            this.ring = ring;
-        }
-
-        void rotateAndRetire(int newVersion) {
-            var old = ring.getCurrentVersion();
-            ring.add(newVersion, TestRings.newKey());
-            retired.add(old);
-        }
-
-        @Override
-        public int getCurrentVersion() {
-            return ring.getCurrentVersion();
-        }
-
-        @Override
-        public VersionedKey getCurrent() {
-            return ring.getCurrent();
-        }
-
-        @Override
-        public DataEncryptionKey get(int version) {
-            if (retired.contains(version))
-                throw new NoSuchElementException("No key is registered for version " + version + ".");
-            return ring.get(version);
-        }
-
-        @Override
-        public Optional<DataEncryptionKey> find(int version) {
-            return retired.contains(version) ? Optional.empty() : ring.find(version);
-        }
-    }
-
     // --- An entry whose key has left the ring ---------------------------------------------------
 
     @Test
     void anEntryWhoseKeyHasLeftTheRing_IsFetchedAgain_UnderTheCurrentKey() {
-        var retiring = new RetiringRing(ring);
         var cache = create(retiring, SecretNameMatching.EXACT, null);
         cache.set("item", "value");
         assertEquals("value", decryptString(cache, "item"));
 
-        retiring.rotateAndRetire(2);
+        retiring.rotate();
+        retiring.retireSuperseded();
 
         assertEquals("value", decryptString(cache, "item"));
         assertTrue(cache.findMaxDecryptedLength("item").isPresent());
@@ -120,12 +78,12 @@ class RemoteSecretCacheLifetimeTest {
 
     @Test
     void anEntryWhoseKeyHasLeftTheRing_IsFetchedAgain_Asynchronously() {
-        var retiring = new RetiringRing(ring);
         var cache = create(retiring, SecretNameMatching.EXACT, null);
         cache.set("item", "value");
         assertEquals("value", decryptString(cache, "item"));
 
-        retiring.rotateAndRetire(2);
+        retiring.rotate();
+        retiring.retireSuperseded();
         cache.set("item", "newer");
 
         var chars = new char[16];
@@ -137,12 +95,12 @@ class RemoteSecretCacheLifetimeTest {
 
     @Test
     void everyKeyOfASecretWhoseKeyHasLeftTheRing_IsReplacedByOneFetch() {
-        var retiring = new RetiringRing(ring);
         var cache = create(retiring, SecretNameMatching.EXACT, null);
         cache.onFetch = (name, sink) -> setJson(sink, "{\"a\":\"1\",\"b\":\"2\"}");
         assertEquals("1", decryptString(cache, "s#a"));
 
-        retiring.rotateAndRetire(2);
+        retiring.rotate();
+        retiring.retireSuperseded();
 
         assertEquals("2", decryptString(cache, "s#b"));
         assertEquals("1", decryptString(cache, "s#a"));
@@ -151,11 +109,11 @@ class RemoteSecretCacheLifetimeTest {
 
     @Test
     void whenTheReFetchFails_TheLookupFails_AndIsRetried() {
-        var retiring = new RetiringRing(ring);
         var cache = create(retiring, SecretNameMatching.EXACT, null);
         cache.set("item", "value");
         assertEquals("value", decryptString(cache, "item"));
-        retiring.rotateAndRetire(2);
+        retiring.rotate();
+        retiring.retireSuperseded();
 
         cache.onFetch = (name, sink) -> {
             throw new Unreachable("unreachable");
@@ -168,11 +126,11 @@ class RemoteSecretCacheLifetimeTest {
 
     @Test
     void whenTheReFetchFindsTheSecretGone_ItIsMissing() {
-        var retiring = new RetiringRing(ring);
         var cache = create(retiring, SecretNameMatching.EXACT, null);
         cache.onFetch = (name, sink) -> setJson(sink, "{\"a\":\"1\"}");
         assertEquals("1", decryptString(cache, "s#a"));
-        retiring.rotateAndRetire(2);
+        retiring.rotate();
+        retiring.retireSuperseded();
 
         cache.onFetch = (name, sink) -> {
         };

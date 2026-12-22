@@ -7,6 +7,9 @@ import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.OptionalInt;
@@ -29,6 +32,14 @@ import java.util.function.ToIntFunction;
  * ring's current key at the moment it is stored, and its entry records that key's version. Decrypt
  * uses exactly that version, so values stored before a rotation still decrypt while new values use
  * the new key. The cache never owns or closes keys; the ring does.
+ * <p>
+ * <b>An entry under a retired key.</b> Once the ring retires a version (a superseded ephemeral key
+ * whose retention has run out), an entry encrypted under it can never be decrypted again, and
+ * decrypt fails with {@link NoSuchElementException}. A cache that can get the value again - one that
+ * fetches or derives it in {@link #tryPopulate} - treats such an entry as stale (see
+ * {@link #isStale} and {@link #isKeyVersionRegistered}), so the lookup populates it again. A cache
+ * that can't - one holding only what the application added - re-encrypts its entries when the ring
+ * rotates, before the old key can retire (see {@link #reEncryptUnderCurrentKey}).
  * <p>
  * <b>Every entry is bound to its name.</b> Each value is encrypted with Additional Authenticated
  * Data derived from the name it is stored under (see {@link #aadFor}), and decrypted with the AAD
@@ -161,6 +172,73 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     /** Removes the entry stored under name; true if there was one. */
     protected final boolean removeEntry(String name) {
         return data.remove(canonicalName(name)) != null;
+    }
+
+    /**
+     * Removes the entry stored under name only if it is still {@code entry}, so a replacement stored
+     * meanwhile is kept; true if it was removed.
+     */
+    protected final boolean removeEntry(String name, KeyTrackingValue entry) {
+        return data.remove(canonicalName(name), entry);
+    }
+
+    /**
+     * Whether the ring still holds {@code version}. Once the ring retires a version (a superseded
+     * ephemeral key whose retention has run out), an entry encrypted under it can never be decrypted
+     * again: decrypt then fails with {@link NoSuchElementException}. A cache that can get the value
+     * again treats such an entry as stale (see {@link #isStale}).
+     */
+    protected final boolean isKeyVersionRegistered(int version) {
+        return keyRing.find(version).isPresent();
+    }
+
+    /**
+     * Re-encrypts, under the ring's current key, every entry whose version is older than the current
+     * one but still registered, so it outlives that version's retirement. Call it when the ring
+     * rotates (see {@link KeyRing#addRotationCallback}). Each entry is replaced only if it is still
+     * the one read, so a value stored meanwhile is kept. An entry that fails is left as it was and its
+     * exception returned; the rest are still re-encrypted. Each plaintext is held only for the
+     * duration of its re-encryption, and zeroed afterwards.
+     *
+     * @return the failures, by entry; empty when every entry was re-encrypted
+     */
+    protected final List<RuntimeException> reEncryptUnderCurrentKey() {
+        int current;
+        try {
+            current = keyRing.getCurrentVersion();
+        } catch (IllegalStateException e) {
+            return List.of();
+        }
+
+        List<RuntimeException> failures = null;
+        for (var stored : data.entrySet()) {
+            var entry = stored.getValue();
+            if (entry.keyVersion() == current || !isKeyVersionRegistered(entry.keyVersion()))
+                continue;
+
+            try {
+                // Keyed by canonical name, whose AAD is the same as every spelling's (see aadFor).
+                data.replace(stored.getKey(), entry, reEncrypt(stored.getKey(), entry));
+            } catch (RuntimeException e) {
+                if (failures == null)
+                    failures = new ArrayList<>();
+                failures.add(e);
+            }
+        }
+        return failures == null ? List.of() : List.copyOf(failures);
+    }
+
+    private KeyTrackingValue reEncrypt(String name, KeyTrackingValue entry) {
+        var plaintext = new byte[AeadValue.getMaxPlaintextLength(entry.value().length)];
+        byte[] exact = null;
+        try {
+            var written = decryptEntry(name, entry, plaintext);
+            exact = written == plaintext.length ? plaintext : Arrays.copyOf(plaintext, written);
+            return encrypt(name, exact);
+        } finally {
+            ArrayUtility.zeroMemory(plaintext);
+            ArrayUtility.zeroMemory(exact);
+        }
     }
 
     /**

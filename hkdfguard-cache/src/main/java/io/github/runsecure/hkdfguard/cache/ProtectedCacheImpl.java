@@ -12,6 +12,7 @@ import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,13 +21,18 @@ import org.slf4j.LoggerFactory;
  * The default {@link ProtectedCache}, backed by a {@link KeyRing}: every add/addOrUpdate encrypts
  * under the ring's current key and records its version, and every decrypt reveals under the version
  * the entry recorded (see {@link ProtectedCacheBase}), so the cache follows key rotation while values
- * stored earlier stay readable. add's insert-if-absent is atomic, so a duplicate name is rejected
+ * stored earlier stay readable. When the ring rotates, every value is re-encrypted under the new key
+ * while the old one still decrypts ({@link KeyRing#addRotationCallback}), so values outlive the
+ * retirement of the key they were stored under; over a ring that doesn't report rotation, a value
+ * under a retired key fails with {@link java.util.NoSuchElementException}. add's insert-if-absent is atomic, so a duplicate name is rejected
  * even under concurrent callers; addOrUpdate and decrypt are otherwise lock-free. Nothing here ever
  * holds plaintext beyond the duration of a single call.
  * <p>
  * Every add/addOrUpdate counts toward {@link CacheMetrics#operations()}, tagged with the operation
  * and its result. The logger receives a debug entry per operation while sensitive logging is
- * enabled, and an error entry per failure.
+ * enabled, and an error entry per failure. Each re-encryption after a rotation is recorded as the
+ * {@link SpanNames.Cache#RE_ENCRYPT} span and operation, with an error entry per value that couldn't
+ * be re-encrypted (it keeps its old key, and fails once that key retires).
  */
 public final class ProtectedCacheImpl extends ProtectedCacheBase implements ProtectedCache {
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
@@ -36,11 +42,14 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
 
     private final Logger logger;
 
+    // Held here because the ring holds it only weakly: it lives exactly as long as this cache.
+    private final IntConsumer onRotated;
+
     /**
      * A cache logging through this class's SLF4J logger.
      *
      * @param keyRing supplies the current key for every add and the recorded version's key for every
-     *                decrypt; owned by the caller - the cache never closes keys
+     *                decrypt, and reports rotation; owned by the caller - the cache never closes keys
      */
     public ProtectedCacheImpl(KeyRing keyRing) {
         this(keyRing, null);
@@ -48,12 +57,27 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
 
     /**
      * @param keyRing see {@link #ProtectedCacheImpl(KeyRing)}
-     * @param logger  receives debug entries for sensitive operations and errors for failures; null
-     *                for this class's SLF4J logger
+     * @param logger  receives debug entries for sensitive operations and errors for failures,
+     *                including each value that couldn't be re-encrypted after a rotation; null for
+     *                this class's SLF4J logger
      */
     public ProtectedCacheImpl(KeyRing keyRing, Logger logger) {
         super(keyRing);
         this.logger = logger != null ? logger : LoggerFactory.getLogger(ProtectedCacheImpl.class);
+        onRotated = version -> reEncryptAfterRotation();
+        keyRing.addRotationCallback(onRotated);
+    }
+
+    // A value that fails keeps its old key, and fails with NoSuchElementException once that key retires.
+    private void reEncryptAfterRotation() {
+        try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.RE_ENCRYPT)) {
+            var failures = reEncryptUnderCurrentKey();
+            for (var failure : failures) {
+                op.recordException(failure);
+                HkdfGuardLog.operationFailed(logger, SpanNames.Cache.RE_ENCRYPT, failure);
+            }
+            recordOperation(SpanNames.Cache.RE_ENCRYPT, failures.isEmpty());
+        }
     }
 
     /**

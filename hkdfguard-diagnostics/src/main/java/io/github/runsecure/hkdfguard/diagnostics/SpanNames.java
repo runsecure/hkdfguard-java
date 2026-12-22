@@ -14,6 +14,7 @@ public final class SpanNames {
         public static final String ADD_OR_UPDATE = "hkdfguard.cache.add_or_update";
         public static final String DECRYPT = "hkdfguard.cache.decrypt";
         public static final String POPULATE = "hkdfguard.cache.populate";
+        public static final String RE_ENCRYPT = "hkdfguard.cache.re_encrypt";
 
         private Cache() {
         }

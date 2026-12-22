@@ -182,7 +182,9 @@ Some things to know:
 - **Resolved values are kept until you invalidate them.** A value a template uses can change, for
   example through an `addOrUpdate`, a configuration reload or a rotated remote secret. When it does,
   call `invalidate(name)` with the template's name, or `clear()`. The next lookup resolves it again.
-  A resolution already under way when you call either doesn't cache its result.
+  A resolution already under way when you call either doesn't cache its result. A resolved value is
+  also resolved again once the ring retires the key it is encrypted under, since it can't be
+  decrypted after that, so it picks up any change to its items then.
 - **Items are resolved one level deep.** An item whose value is itself a template inserts that
   template's text unresolved.
 - **A template that names a missing value throws** `ConfigurationKeyException` on lookup, rather

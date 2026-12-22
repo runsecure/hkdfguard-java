@@ -347,6 +347,95 @@ class EphemeralKeyRotationTest {
         }
     }
 
+    // --- Rotation callbacks ----------------------------------------------------------------------
+
+    @Test
+    void rotationCallback_RunsWithTheNewVersion_WhileTheKeyTheRotationRetiresIsStillRegistered() throws InterruptedException {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, new TestKeys.TrackingKey());
+            ring.configureEphemeralKeyRetention(Duration.ZERO, List.of(1)); // retired by the same rotation that supersedes it
+
+            var seen = new java.util.ArrayList<String>();
+            java.util.function.IntConsumer onRotated = version -> seen.add(version + ":" + ring.find(1).isPresent());
+            ring.addRotationCallback(onRotated);
+
+            assertTrue(ring.rotateEphemeralKey(creating(new TestKeys.TrackingKey()), null, RUNNING));
+
+            assertEquals(List.of("2:true"), seen);
+            assertTrue(ring.find(1).isEmpty()); // retired once the callback had run
+            java.lang.ref.Reference.reachabilityFence(onRotated);
+        }
+    }
+
+    @Test
+    void rotationCallback_RunsOnlyWhenAnAddedVersionSupersedesTheCurrentOne() {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            var seen = new java.util.ArrayList<Integer>();
+            java.util.function.IntConsumer onRotated = seen::add;
+            ring.addRotationCallback(onRotated);
+
+            ring.add(5, new TestKeys.TrackingKey()); // the first key supersedes nothing
+            ring.add(3, new TestKeys.TrackingKey()); // below the current version
+            ring.add(7, new TestKeys.TrackingKey());
+
+            assertEquals(List.of(7), seen);
+            java.lang.ref.Reference.reachabilityFence(onRotated);
+        }
+    }
+
+    @Test
+    void rotationCallback_AnExceptionFromOne_DoesNotFailTheAdd_OrStopTheOthers() {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, new TestKeys.TrackingKey());
+            var seen = new java.util.ArrayList<Integer>();
+            java.util.function.IntConsumer throwing = version -> {
+                throw new IllegalStateException("application bug");
+            };
+            java.util.function.IntConsumer recording = seen::add;
+            ring.addRotationCallback(throwing);
+            ring.addRotationCallback(recording);
+
+            ring.add(2, new TestKeys.TrackingKey());
+
+            assertEquals(2, ring.getCurrentVersion());
+            assertEquals(List.of(2), seen);
+            java.lang.ref.Reference.reachabilityFence(throwing);
+            java.lang.ref.Reference.reachabilityFence(recording);
+        }
+    }
+
+    @Test
+    void rotationCallback_IsHeldWeakly_SoACollectedOneIsDropped_NotRun() throws InterruptedException {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, new TestKeys.TrackingKey());
+            var runs = new AtomicInteger();
+            var reference = registerUnreferenced(ring, runs);
+
+            for (var i = 0; i < 50 && reference.get() != null; i++) {
+                System.gc();
+                Thread.sleep(10);
+            }
+
+            org.junit.jupiter.api.Assertions.assertNull(reference.get());
+            ring.add(2, new TestKeys.TrackingKey());
+            assertEquals(0, runs.get());
+        }
+    }
+
+    // Its own method, so nothing in the test keeps the callback reachable.
+    private static java.lang.ref.WeakReference<java.util.function.IntConsumer> registerUnreferenced(KeyRingImpl ring, AtomicInteger runs) {
+        java.util.function.IntConsumer onRotated = version -> runs.incrementAndGet();
+        ring.addRotationCallback(onRotated);
+        return new java.lang.ref.WeakReference<>(onRotated);
+    }
+
+    @Test
+    void rotationCallback_NullIsRefused() {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            assertThrows(NullPointerException.class, () -> ring.addRotationCallback(null));
+        }
+    }
+
     @Test
     void retire_NeverTouchesKeyFileVersions_OrTheCurrentKey() throws InterruptedException {
         try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {

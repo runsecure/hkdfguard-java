@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.integration.configurationresolver;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
+import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
@@ -65,6 +66,10 @@ import java.util.function.Supplier;
  * A resolution already under way when either is called doesn't cache its result. Which source holds
  * a value without items is remembered too, and forgotten the same way. Add every source and provider
  * before the first lookup.
+ * <p>
+ * A resolved value is encrypted under the ring's current key. When the ring retires that key, the
+ * next lookup drops the value and resolves the template again, as after {@link #invalidate}, so it
+ * reads the current values of the items it names.
  * <p>
  * A source that throws fails the lookup, as in {@code ProtectedCacheCollectionImpl}, and the same
  * advice holds: add local sources before remote ones. {@code decryptAsync} and
@@ -632,6 +637,18 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
         boolean remove(String key) {
             return removeEntry(key);
+        }
+
+        // A resolved value under a retired key can't be decrypted, but can be resolved again:
+        // dropping it makes the lookup a miss here, and the collection then resolves the template.
+        // Removed only if it is still the entry seen, so a value resolved meanwhile is kept.
+        @Override
+        protected boolean isStale(String name, KeyTrackingValue entry) {
+            if (isKeyVersionRegistered(entry.keyVersion()))
+                return false;
+
+            removeEntry(name, entry);
+            return true;
         }
     }
 }

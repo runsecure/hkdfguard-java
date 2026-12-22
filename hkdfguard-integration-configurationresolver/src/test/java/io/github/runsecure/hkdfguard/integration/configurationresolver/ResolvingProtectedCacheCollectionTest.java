@@ -536,4 +536,28 @@ class ResolvingProtectedCacheCollectionTest {
             throw new IllegalStateException("unreachable");
         }
     }
+    @Test
+    void aResolvedValueUnderARetiredKey_IsResolvedAgain_FromTheCurrentValues() {
+        try (var retiring = new RetiringRing()) {
+            var templates = new PlainSource()
+                    .with("conn", "Host=${host};Password=${password}")
+                    .with("host", "db.internal")
+                    .with("password", "first");
+            var collection = new ResolvingProtectedCacheCollection(retiring).add(templates);
+            assertEquals("Host=db.internal;Password=first", chars(collection, "conn"));
+
+            // Kept until invalidated, so a changed item is not picked up yet...
+            templates.with("password", "second");
+            assertEquals("Host=db.internal;Password=first", chars(collection, "conn"));
+
+            // ...but once its key retires the resolved value can't be read, so it is resolved again.
+            retiring.rotate();
+            retiring.retireSuperseded();
+            assertEquals("Host=db.internal;Password=second", chars(collection, "conn"));
+
+            var result = new char[64];
+            assertEquals("Host=db.internal;Password=second",
+                    new String(result, 0, collection.decryptAsync("conn", result).join()));
+        }
+    }
 }

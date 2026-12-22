@@ -104,7 +104,7 @@ Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
 | `hkdfguard-pipeline-hashicorpvault`   | HkdfGuard.Pipeline.HashiCorpVault    | `HashiCorpVaultSecretPipelineWriterImpl` over one HashiCorp Vault KV engine, version 1 or 2, through `java.net.http`: `path` or `path#key`, a name without a key reading `HashiCorpVaultPipelineOptions.defaultKey`; the token comes from a `VaultTokenSource`, in plaintext zeroed once sent, so no key ring is needed (Java 25+) |
 | `hkdfguard-options`                   | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions` (a version, a path and an optional algorithm), `OptionsValidationException` |
 | `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache`; files are read through `TrustedFile` (see [Loading a certificate](#loading-a-certificate)) (Java 25+) |
-| `hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver (and the parts of ConfigurationResolver it uses) | `ProtectedCacheValueProvider`: a value provider over any `ProtectedReadOnlyCache`, so `${name}` items in a template resolve from the protected caches, each value decrypted into a scratch array copied into the resolver's buffer and zeroed, never a string; `ResolvingProtectedCacheCollection`: a cache collection whose values may be templates, resolved on first lookup, then cached encrypted until invalidated. Ported alongside them: `ConfigurationItemResolver`, `ConfigurationItemReaderImpl`, `DefaultToken`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationResolverBuilderImpl` (see [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md)) |
+| `hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver (and the parts of ConfigurationResolver it uses) | `ProtectedCacheValueProvider`: a value provider over any `ProtectedReadOnlyCache`, so `${name}` items in a template resolve from the protected caches, each value decrypted into a scratch array copied into the resolver's buffer and zeroed, never a string; `ResolvingProtectedCacheCollection`: a cache collection whose values may be templates, resolved on first lookup, then cached encrypted until invalidated or the ring retires the key it is under. Ported alongside them: `ConfigurationItemResolver`, `ConfigurationItemReaderImpl`, `DefaultToken`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationResolverBuilderImpl` (see [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md)) |
 | `hkdfguard-spring-boot-starter`       | HkdfGuard.DependencyInjection, HkdfGuard.EncryptedConfiguration | Spring Boot 4 auto-configuration of the key ring, `ProtectedEnvironment`, and an Actuator health indicator |
 
 The build has two more modules, never published. `tools/hkdfguard-integration-hashicorpvault-generator`
@@ -300,6 +300,15 @@ What this means in practice:
   pipeline run's output.
 - **Expect the cache to be empty after a restart.** Everything encrypted under an ephemeral key
   becomes unreadable once the process restarts, so treat cached values as rebuildable.
+- **Cached values outlive retirement.** Within one process, the caches keep working when a key
+  retires. `ProtectedCacheImpl` re-encrypts every value under the new key each time the ring
+  rotates, while the old key still decrypts; a value that can't be re-encrypted is logged (the
+  `hkdfguard.cache.re_encrypt` span and operation) and keeps its old key, and once that key retires
+  its lookup throws `NoSuchElementException`. The secret-store caches fetch a secret again, and
+  `ResolvingProtectedCacheCollection` resolves a template again, when the key its cached value is
+  under has retired. The ring tells a cache it rotated through `KeyRing.addRotationCallback`, which
+  `KeyRingImpl` implements; over a custom `KeyRing` that doesn't, `ProtectedCacheImpl` gets no
+  re-encryption.
 - **Keep native ephemeral keys within the session limit.** Each native ephemeral key the rings in
   a process hold is one wrapped-key session, about `retention / interval + 1` per ring. **Keep the
   total across the process's rings under the policy's `[session] max_wrapped_sessions`** (16 by
@@ -1472,6 +1481,13 @@ This repository keeps no separate release notes; this section is the list of bre
   `withEphemeralKey`; `algorithm`, `ephemeralKeyStorage` and `keyFiles[].algorithm` in the options.
   The default stays AES-256-GCM, so existing key files and values need no change.
 - `AesGcmPipelineDataProtectorImpl` is `PipelineDataProtectorImpl`, which also takes an algorithm.
+- `KeyRing` has a new default method, `addRotationCallback(IntConsumer)`, which does nothing. A
+  custom `KeyRing` still compiles, but a `ProtectedCacheImpl` over it isn't told of rotation, so
+  its values fail once their key retires: implement it (holding the callback weakly and calling it
+  with each new current version, before the superseded key can retire) if the ring retires keys.
+  `KeyRingImpl` implements it. Values cached by `ProtectedCacheImpl`, the secret-store caches and
+  `ResolvingProtectedCacheCollection` no longer fail with `NoSuchElementException` once the key
+  they were cached under retires.
 - A custom `CryptoProvider` now takes and returns the value form (the base64 text after
   `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
   and its length.

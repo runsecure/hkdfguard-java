@@ -14,11 +14,13 @@ import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -31,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 
@@ -75,6 +78,10 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     private final ReentrantLock addGate = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile long currentVersion = NO_CURRENT_VERSION;
+
+    // Callbacks run when an added version becomes current (addRotationCallback), held weakly.
+    // Guarded by themselves.
+    private final List<WeakReference<IntConsumer>> rotationCallbacks = new ArrayList<>();
 
     // Ephemeral key creation, shared by the schedule and early rotation, given the algorithm of the
     // version being replaced; null on a ring without ephemeral keys, which therefore never rotates.
@@ -271,12 +278,12 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
         }
     }
 
-    // Runs logging that must not stop the rotation loop.
+    // Runs logging, or a rotation callback, that must not stop the rotation loop or fail an add.
     private static void quietly(Runnable action) {
         try {
             action.run();
         } catch (Throwable ignored) {
-            // Diagnostics are best effort.
+            // Diagnostics are best effort, and a callback's failure is its own.
         }
     }
 
@@ -466,6 +473,7 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
         Objects.requireNonNull(key, "key");
         var telemetry = HkdfGuardTelemetry.DATA_PROTECTION;
         try (var op = telemetry.startSpan(SpanNames.DataProtection.KEY_RING_ADD)) {
+            var superseded = false;
             addGate.lock();
             try {
                 if (closed.get())
@@ -478,6 +486,7 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
                 var becameCurrent = current == NO_CURRENT_VERSION || version > current;
                 if (becameCurrent)
                     currentVersion = version;
+                superseded = becameCurrent && current != NO_CURRENT_VERSION;
 
                 if (telemetry.isSensitiveLoggingEnabled())
                     telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_RING_ADD,
@@ -488,7 +497,42 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
             } finally {
                 addGate.unlock();
             }
+
+            // Outside the gate, so a callback can use the ring. A rotation retires keys only after
+            // its add returns, so every callback has finished by then.
+            if (superseded)
+                notifyRotated(version);
         }
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @throws NullPointerException onRotated is null
+     */
+    @Override
+    public void addRotationCallback(IntConsumer onRotated) {
+        Objects.requireNonNull(onRotated, "onRotated");
+        synchronized (rotationCallbacks) {
+            rotationCallbacks.add(new WeakReference<>(onRotated));
+        }
+    }
+
+    // Runs every live rotation callback, quietly, dropping those whose owner has been collected.
+    private void notifyRotated(int version) {
+        var live = new ArrayList<IntConsumer>();
+        synchronized (rotationCallbacks) {
+            rotationCallbacks.removeIf(callback -> {
+                var target = callback.get();
+                if (target == null)
+                    return true;
+                live.add(target);
+                return false;
+            });
+        }
+
+        for (var callback : live)
+            quietly(() -> callback.accept(version));
     }
 
     /**
