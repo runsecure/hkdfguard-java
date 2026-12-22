@@ -1496,7 +1496,8 @@ This repository keeps no separate release notes; this section is the list of bre
 
 - The `HkdfGuard.CryptoProvider.AesGcm256` instrumentation scope is `HkdfGuard.CryptoProvider.Managed`,
   its spans `hkdfguard.crypto_provider_managed.*`, each with an `hkdfguard.algorithm` attribute;
-  no alias is kept. The key-wrapping scope, the `background_refresh` span and the
+  no alias is kept. The key-wrapping scope, the `background_refresh` span, its
+  `hkdfguard.key_access_suspended` event (`EventNames.KEY_ACCESS_SUSPENDED`) and the
   `consecutive_failures` and `key_file.path` attributes are gone with what produced them.
 - Log events 3-5 (refresh), 12-13 (key file age), `FailOpenEnabled` and `KeyWrapperWithoutContext`
   are gone. Event 14 is now `EphemeralKeyRotationStarted`, and 15-19 report native key state (see
