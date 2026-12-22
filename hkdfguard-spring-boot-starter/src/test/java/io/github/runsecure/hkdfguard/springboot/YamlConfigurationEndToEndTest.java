@@ -6,10 +6,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
+import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
-import io.github.runsecure.hkdfguard.springboot.TestKeyWrappers.TestKekWrapper;
+import io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.TestKekFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -46,8 +46,8 @@ import org.yaml.snakeyaml.Yaml;
  * <li>Pipeline: random secrets are encrypted with {@link AesGcmPipelineDataProtectorImpl}, each
  * bound to its own canonical property name, and written into a nested {@code application.yml}
  * alongside plain settings and the {@code hkdfguard.*} settings themselves. The pipeline's key is
- * then wrapped under the deployment's KEK ({@link TestKekWrapper}, standing in for the native
- * wrapper) into a key file.</li>
+ * then wrapped under the deployment's KEK ({@link TestKekFactory}, standing in for the native
+ * library) into a key file.</li>
  * <li>Runtime: Spring loads the YAML, the starter builds the ring from the key file, and the
  * {@link ProtectedEnvironment} bean decrypts every value by its property name.</li>
  * </ol>
@@ -100,7 +100,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void theConfigurationFile_HoldsOnlyCiphertextForSecrets() throws IOException {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
         var yaml = Files.readString(deployment.configuration());
 
@@ -115,7 +115,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void plainSettings_PassThroughUnchanged() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
 
         start(deployment, kek, context -> PLAIN_SETTINGS.forEach((name, value) -> assertThat(context.getEnvironment().getProperty(name)).isEqualTo(value)));
@@ -123,7 +123,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void aSecretOverriddenByAnEnvironmentVariable_DecryptsByThePropertyName() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
             var deployment = writeDeployment(protector, kek, Map.of("connection-strings.admin", "from-the-file"));
             // The same pipeline run encrypts the override, so it is under the deployment's key and
@@ -139,7 +139,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void aSecretMovedToAnotherKeyInTheFile_FailsAuthentication() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
         var names = new ArrayList<>(deployment.secrets().keySet());
         var first = names.getFirst();
@@ -161,7 +161,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void aTamperedCiphertextInTheFile_FailsAuthentication() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
         var target = deployment.secrets().keySet().iterator().next();
 
@@ -177,15 +177,15 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void theKeyFile_UnwrapsOnlyUnderTheDeploymentsKek() {
-        var deployment = runPipeline(7, new TestKekWrapper());
+        var deployment = runPipeline(7, new TestKekFactory());
 
-        runner(deployment, new TestKekWrapper()).run(context -> assertThat(context.getStartupFailure())
-                .hasStackTraceContaining("The wrapped key did not unwrap under this KEK."));
+        runner(deployment, new TestKekFactory()).run(context -> assertThat(context.getStartupFailure())
+                .hasStackTraceContaining("The key file did not unwrap under this KEK."));
     }
 
     @Test
     void aNewDeploymentsKey_CannotReadThePreviousDeploymentsConfiguration() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var previous = runPipeline(7, kek);
         var current = runPipeline(7, kek);
 
@@ -199,7 +199,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void aMissingSecret_DecryptsToNothing_RatherThanThrowing() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
 
         start(deployment, kek, context -> {
@@ -222,15 +222,15 @@ class YamlConfigurationEndToEndTest {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                         HkdfGuardEncryptedConfigurationAutoConfiguration.class))
-                .withClassLoader(new FilteredClassLoader("io.github.runsecure.hkdfguard.keywrapping"))
+                .withClassLoader(new FilteredClassLoader("io.github.runsecure.hkdfguard.nativelib"))
                 .run(context -> assertThat(context).doesNotHaveBean(ProtectedEnvironment.class));
     }
 
     @Test
     void anApplicationsOwnProtectedEnvironment_ReplacesTheDefault() {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(7, kek);
-        var own = new ProtectedEnvironment(new org.springframework.core.env.StandardEnvironment(), TestKeyWrappers.ring());
+        var own = new ProtectedEnvironment(new org.springframework.core.env.StandardEnvironment(), TestCryptoProviders.ring());
 
         runner(deployment, kek).withBean(ProtectedEnvironment.class, () -> own)
                 .run(context -> assertThat(context.getBean(ProtectedEnvironment.class)).isSameAs(own));
@@ -242,24 +242,22 @@ class YamlConfigurationEndToEndTest {
      * The deployment pipeline: encrypt every secret under one fresh key, each bound to its own
      * property name; write the YAML; wrap the key under the KEK into a key file.
      */
-    private Deployment runPipeline(int seed, KeyWrapper kek) {
+    private Deployment runPipeline(int seed, TestKekFactory kek) {
         try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
             return writeDeployment(protector, kek, generateSecrets(new Random(seed)));
         }
     }
 
-    private Deployment writeDeployment(AesGcmPipelineDataProtectorImpl protector, KeyWrapper kek, Map<String, String> secrets) {
+    private Deployment writeDeployment(AesGcmPipelineDataProtectorImpl protector, TestKekFactory kek, Map<String, String> secrets) {
         try {
             var run = UUID.randomUUID().toString().replace("-", "");
             var configuration = directory.resolve("application." + run + ".yml");
             var keyFile = directory.resolve("dek." + run + ".bin");
 
-            // Hand the key to the wrap step, as the pipeline does with the native platform's wrapper.
+            // Hand the key to the wrap step, as the pipeline does with the native library's wrap tool.
             var dek = Base64.getDecoder().decode(protector.getKeyAsBase64().toString());
-            var wrapped = new byte[256];
             try {
-                var wrappedLength = kek.wrapAsync(dek, wrapped).join();
-                Files.write(keyFile, Arrays.copyOf(wrapped, wrappedLength));
+                Files.write(keyFile, kek.wrap(dek));
             } finally {
                 ArrayUtility.zeroMemory(dek);
             }
@@ -267,7 +265,6 @@ class YamlConfigurationEndToEndTest {
             var yaml = new LinkedHashMap<String, Object>();
             PLAIN_SETTINGS.forEach((name, value) -> setValue(yaml, name, value));
             setValue(yaml, "hkdfguard.service-name", "com.example.orders");
-            setValue(yaml, "hkdfguard.key-refresh-interval", "60");
             setValue(yaml, "hkdfguard.key-files[0].version", String.valueOf(KEY_VERSION));
             setValue(yaml, "hkdfguard.key-files[0].path", keyFile.toString());
             secrets.forEach((name, secret) -> setValue(yaml, name, protector.encrypt(secret, name)));
@@ -280,11 +277,11 @@ class YamlConfigurationEndToEndTest {
     }
 
     /** The application: Spring loads the YAML and the starter builds the ring from it. */
-    private static ApplicationContextRunner runner(Deployment deployment, KeyWrapper kek) {
+    private static ApplicationContextRunner runner(Deployment deployment, TestKekFactory kek) {
         return new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                         HkdfGuardEncryptedConfigurationAutoConfiguration.class))
-                .withBean(KeyWrapper.class, () -> kek)
+                .withBean(CryptoProviderFactory.class, () -> kek)
                 // Which key file the application reads, as a deployment's own settings would say. Spring
                 // takes a list from one property source, so the entry is given whole.
                 .withPropertyValues("hkdfguard.key-files[0].version=" + KEY_VERSION, "hkdfguard.key-files[0].path=" + deployment.keyFile())
@@ -298,7 +295,7 @@ class YamlConfigurationEndToEndTest {
                 });
     }
 
-    private static void start(Deployment deployment, KeyWrapper kek, Consumer<AssertableApplicationContext> check) {
+    private static void start(Deployment deployment, TestKekFactory kek, Consumer<AssertableApplicationContext> check) {
         runner(deployment, kek).run(context -> {
             assertThat(context).hasNotFailed();
             check.accept(context);
@@ -306,7 +303,7 @@ class YamlConfigurationEndToEndTest {
     }
 
     private void assertEverySecretRoundTrips(int seed) {
-        var kek = new TestKekWrapper();
+        var kek = new TestKekFactory();
         var deployment = runPipeline(seed, kek);
 
         start(deployment, kek, context -> {

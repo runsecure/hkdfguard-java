@@ -2,9 +2,9 @@ package io.github.runsecure.hkdfguard.springboot;
 
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
@@ -43,13 +43,15 @@ import org.springframework.util.StringUtils;
  * <li>Any other {@code hkdfguard.*} property set without {@code hkdfguard.service-name} fails
  * startup, unless the application declares its own {@link KeyRing}: key files that are configured
  * but never loaded would otherwise go unnoticed until the first decrypt.</li>
- * <li>The key wrapper is the native {@code NativeHkdfKeyWrapperV1Impl} for the configured service
- * when hkdfguard-native-interop is available (Java 25, run with
- * {@code --enable-native-access=ALL-UNNAMED}); the crypto provider factory is AES-256-GCM; the
- * format provider is the ring's default.</li>
+ * <li>The crypto provider factory is the native library's {@code NativeCryptoProviderFactory}
+ * when hkdfguard-native is available (Java 25, run with {@code --enable-native-access=ALL-UNNAMED}),
+ * and otherwise the managed one, which holds ephemeral keys in this process and can't open key
+ * files: only the native library reads them. Key files or native ephemeral keys configured without
+ * the native factory fail startup, naming hkdfguard-native. The format provider is the ring's
+ * default.</li>
  * </ul>
  *
- * <p>Declaring a bean of any of these types - {@link HkdfGuardOptions}, {@link KeyWrapper},
+ * <p>Declaring a bean of any of these types - {@link HkdfGuardOptions},
  * {@link CryptoProviderFactory}, {@link KeyRing}, or an {@link EncryptedFormatProvider} - replaces or
  * supplies that part.
  */
@@ -61,7 +63,7 @@ public class HkdfGuardAutoConfiguration {
 
     private static final int MAX_PROPERTIES_SHOWN = 10;
 
-    static final String NATIVE_KEY_WRAPPER_CLASS = "io.github.runsecure.hkdfguard.nativelib.interop.NativeHkdfKeyWrapperV1Impl";
+    static final String NATIVE_FACTORY_CLASS = "io.github.runsecure.hkdfguard.nativelib.NativeCryptoProviderFactory";
 
     /** Created by Spring; applications don't construct it. */
     public HkdfGuardAutoConfiguration() {
@@ -129,69 +131,71 @@ public class HkdfGuardAutoConfiguration {
         }
     }
 
-    /** @return AES-256-GCM, the provider every HkdfGuard port uses */
-    @Bean
-    @ConditionalOnMissingBean
-    public CryptoProviderFactory hkdfGuardCryptoProviderFactory() {
-        return new AesGcmCryptoProviderFactoryImpl();
-    }
-
     /**
-     * The native KMS wrapper for {@code hkdfguard.service-name}. Created by name: this starter
-     * targets Java 21 and the native wrapper needs Java 25, so on an older runtime (or without
-     * hkdfguard-native-interop) its class doesn't load and this bean is skipped.
+     * The native library's factory when hkdfguard-native is on the class path, else the managed one.
+     * The native one is created by name: this starter targets Java 21 and hkdfguard-native needs
+     * Java 25, so on an older runtime (or without hkdfguard-native) its class doesn't load and the
+     * managed factory is used.
      *
-     * @param options the bound options, naming the service
      * @param context supplies the application's class loader
-     * @return the native wrapper
+     * @return the native factory, or the managed one
+     * @throws IllegalStateException the native factory is there but could not be created
      */
     @Bean
     @ConditionalOnMissingBean
-    @ConditionalOnClass(name = NATIVE_KEY_WRAPPER_CLASS)
-    @ConditionalOnProperty(prefix = PREFIX, name = "service-name")
-    public KeyWrapper hkdfGuardKeyWrapper(HkdfGuardOptions options, ApplicationContext context) {
+    public CryptoProviderFactory hkdfGuardCryptoProviderFactory(ApplicationContext context) {
+        Class<? extends CryptoProviderFactory> type;
         try {
-            var type = Class.forName(NATIVE_KEY_WRAPPER_CLASS, true, context.getClassLoader()).asSubclass(KeyWrapper.class);
-            return type.getConstructor(String.class).newInstance(options.getServiceName());
+            type = Class.forName(NATIVE_FACTORY_CLASS, true, context.getClassLoader()).asSubclass(CryptoProviderFactory.class);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return new ManagedCryptoProviderFactory();
+        }
+        try {
+            return type.getConstructor().newInstance();
         } catch (InvocationTargetException e) {
-            // The constructor's own failure - a bad name, or a native library that's missing or
-            // fails verification - is the one worth reporting.
+            // The constructor's own failure - a native library that's missing or fails
+            // verification - is the one worth reporting.
             if (e.getCause() instanceof RuntimeException cause)
                 throw cause;
-            throw new IllegalStateException("The native key wrapper could not be created.", e.getCause());
+            throw new IllegalStateException("The native crypto provider factory could not be created.", e.getCause());
         } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException("The native key wrapper could not be created.", e);
+            throw new IllegalStateException("The native crypto provider factory could not be created.", e);
         }
     }
 
     /**
-     * Validates the options and builds the ring from them. Building reveals every key file's key
-     * through the key wrapper, so a KEK that is missing or refused fails startup rather than the
-     * first decrypt.
+     * Validates the options and builds the ring from them. Building opens every key file through
+     * the native library, so a key file or KEK that is missing or refused fails startup rather than
+     * the first decrypt.
      *
      * @param options         the bound options
-     * @param keyWrapper      the key wrapper, native unless the application declares its own
-     * @param factory         the crypto provider factory
+     * @param factory         the crypto provider factory, native when hkdfguard-native is available
      * @param formatProvider  a format provider, if the application declares one
      * @return the built ring, closed with the context
      * @throws io.github.runsecure.hkdfguard.options.OptionsValidationException the options are
      *                                                                          invalid; it lists every
      *                                                                          problem
-     * @throws IllegalStateException no key wrapper is available, or building failed
+     * @throws IllegalStateException key files or native ephemeral keys are configured with the
+     *                               managed factory, which can't open them; or building failed
      */
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean(KeyRing.class)
     @ConditionalOnProperty(prefix = PREFIX, name = "service-name")
-    public KeyRingImpl hkdfGuardKeyRing(HkdfGuardOptions options, ObjectProvider<KeyWrapper> keyWrapper, CryptoProviderFactory factory,
+    public KeyRingImpl hkdfGuardKeyRing(HkdfGuardOptions options, CryptoProviderFactory factory,
                                         ObjectProvider<EncryptedFormatProvider> formatProvider) {
         options.requireValid();
 
-        var wrapper = keyWrapper.getIfAvailable();
-        if (wrapper == null)
-            throw new IllegalStateException("hkdfguard.service-name is set, but there is no KeyWrapper. Add hkdfguard-native-interop and run on Java 25 "
-                    + "with --enable-native-access=ALL-UNNAMED, or declare a KeyWrapper bean.");
+        if (factory instanceof ManagedCryptoProviderFactory) {
+            if (!options.getKeyFiles().isEmpty())
+                throw new IllegalStateException("hkdfguard.key-files are configured, but only the native library opens key files. Add "
+                        + "hkdfguard-native and run on Java 25 with --enable-native-access=ALL-UNNAMED, or declare a CryptoProviderFactory bean.");
+            if (options.getEphemeralKeyStorage() == EphemeralKeyStorage.NATIVE && !options.getEphemeralKeys().isEmpty())
+                throw new IllegalStateException("hkdfguard.ephemeral-key-storage is native, but only the native library holds native ephemeral "
+                        + "keys. Add hkdfguard-native and run on Java 25 with --enable-native-access=ALL-UNNAMED, set "
+                        + "hkdfguard.ephemeral-key-storage to managed, or declare a CryptoProviderFactory bean.");
+        }
 
-        var builder = options.applyTo(new KeyRingBuilder()).withKeyWrapper(wrapper).withCryptoProviderFactory(factory);
+        var builder = options.applyTo(new KeyRingBuilder()).withCryptoProviderFactory(factory);
         formatProvider.ifAvailable(builder::withFormatProvider);
         try {
             return builder.buildAsync().join();

@@ -9,8 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
+import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import java.io.IOException;
@@ -18,7 +21,6 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,42 +41,27 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class HkdfGuardOptionsTest {
     /**
-     * Always reveals and "generates" the same fixed key: isolates applyTo/build from the native KMS
-     * while still running a real KeyRingBuilder build.
+     * Opens every key file as a fresh in-memory key, recording each path and algorithm it was asked
+     * for: isolates applyTo/build from the native library while still running a real KeyRingBuilder
+     * build.
      */
-    static final class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key = new byte[32];
+    static final class TestFactory implements CryptoProviderFactory {
+        final List<String> opened = new ArrayList<>();
 
-        FixedKeyWrapper() {
-            new SecureRandom().nextBytes(key);
+        @Override
+        public CompletableFuture<CryptoProvider> openKeyFileAsync(String serviceName, String keyFilePath, AeadAlgorithm algorithm) {
+            opened.add(Path.of(keyFilePath).getFileName() + " " + algorithm);
+            return CompletableFuture.completedFuture(InMemoryCryptoProvider.create(algorithm));
         }
 
         @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            return CompletableFuture.failedFuture(new UnsupportedOperationException("FixedKeyWrapper only reveals."));
+        public CompletableFuture<CryptoProvider> createNativeEphemeralAsync(String serviceName, AeadAlgorithm algorithm) {
+            return CompletableFuture.completedFuture(InMemoryCryptoProvider.create(algorithm));
         }
 
         @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        // Test double: plain file I/O. A real key wrapper must refuse a key file another account could
-        // have written or replaced (the native one reads through hkdfguard_open_file).
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(java.nio.file.Path path) {
-            try {
-                return CompletableFuture.completedFuture(java.nio.file.Files.readAllBytes(path));
-            } catch (java.io.IOException | RuntimeException e) {
-                return CompletableFuture.failedFuture(e);
-            }
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
+        public CryptoProvider createEphemeral(AeadAlgorithm algorithm) {
+            return InMemoryCryptoProvider.create(algorithm);
         }
     }
 
@@ -86,17 +73,16 @@ class HkdfGuardOptionsTest {
     }
 
     private static KeyRingImpl build(KeyRingBuilder builder) {
-        return builder.withKeyWrapper(new FixedKeyWrapper())
-                .withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl())
-                .withKeyRefreshInterval(60)
-                .buildAsync()
-                .join();
+        return build(builder, new TestFactory());
+    }
+
+    private static KeyRingImpl build(KeyRingBuilder builder, TestFactory factory) {
+        return builder.withCryptoProviderFactory(factory).buildAsync().join();
     }
 
     private static HkdfGuardOptions validOptions() {
         var options = new HkdfGuardOptions();
         options.setServiceName("my.service");
-        options.setKeyRefreshInterval(60);
         options.setEphemeralKeys(List.of(1));
         return options;
     }
@@ -114,17 +100,17 @@ class HkdfGuardOptionsTest {
         }
 
         @Test
-        void setsServiceNameKeyRefreshIntervalAndMaxRefreshFailures() {
+        void setsServiceNameAlgorithmAndEphemeralKeyStorage() {
             var options = new HkdfGuardOptions();
             options.setServiceName("my.service");
-            options.setKeyRefreshInterval(60);
-            options.setMaxRefreshFailures(3);
+            options.setAlgorithm(AeadAlgorithm.CHACHA20_POLY1305);
+            options.setEphemeralKeyStorage(EphemeralKeyStorage.NATIVE);
 
             var builder = options.applyTo(new KeyRingBuilder());
 
             assertEquals("my.service", builder.getServiceName());
-            assertEquals(60, builder.getKeyRefreshInterval());
-            assertEquals(3, builder.getMaxRefreshFailures());
+            assertEquals(AeadAlgorithm.CHACHA20_POLY1305, builder.getAlgorithm());
+            assertEquals(EphemeralKeyStorage.NATIVE, builder.getEphemeralKeyStorage());
         }
 
         @Test
@@ -132,18 +118,10 @@ class HkdfGuardOptionsTest {
             var builder = new HkdfGuardOptions().applyTo(new KeyRingBuilder());
 
             assertNull(builder.getServiceName());
-            assertNull(builder.getKeyRefreshInterval());
-            assertEquals(KeyRingBuilder.DEFAULT_MAX_REFRESH_FAILURES, builder.getMaxRefreshFailures());
+            assertEquals(AeadAlgorithm.AES_256_GCM, builder.getAlgorithm());
+            assertEquals(EphemeralKeyStorage.MANAGED, builder.getEphemeralKeyStorage());
             assertEquals(Duration.ofHours(24), builder.getEphemeralKeyRotationInterval());
             assertEquals(KeyRingBuilder.DEFAULT_EPHEMERAL_KEY_RETENTION, builder.getEphemeralKeyRetention());
-            assertEquals(KeyRingBuilder.DEFAULT_KEY_FILE_MAX_AGE_DAYS, builder.getKeyFileMaxAgeDays());
-        }
-
-        @Test
-        void keyFileMaxAgeDaysSetsTheMaximumAge() {
-            var options = new HkdfGuardOptions();
-            options.setKeyFileMaxAgeDays(30);
-            assertEquals(30, options.applyTo(new KeyRingBuilder()).getKeyFileMaxAgeDays());
         }
 
         @Test
@@ -168,17 +146,10 @@ class HkdfGuardOptionsTest {
         }
 
         @Test
-        void failOpenOnRefreshFailureClearsTheBuildersPolicy() {
-            var options = new HkdfGuardOptions();
-            options.setFailOpenOnRefreshFailure(true);
-            assertNull(options.applyTo(new KeyRingBuilder()).getMaxRefreshFailures());
-        }
-
-        @Test
         void anOptionTheBuilderRejectsThrows() {
             // applyTo doesn't validate; the builder's own checks still hold.
             var options = new HkdfGuardOptions();
-            options.setKeyRefreshInterval(0);
+            options.setEphemeralKeyRotationHours(0);
             assertThrows(IllegalArgumentException.class, () -> options.applyTo(new KeyRingBuilder()));
         }
 
@@ -200,6 +171,7 @@ class HkdfGuardOptionsTest {
         @Test
         void withKeyFilesRegistersEachOnBuild() throws IOException {
             var options = new HkdfGuardOptions();
+            options.setServiceName("my.service");
             options.setKeyFiles(List.of(new KeyFileOptions(1, keyFile().toString())));
 
             try (var ring = build(options.applyTo(new KeyRingBuilder()))) {
@@ -208,8 +180,25 @@ class HkdfGuardOptionsTest {
         }
 
         @Test
+        void eachKeyFileOpensWithItsOwnAlgorithm_OrTheRings() throws IOException {
+            var options = new HkdfGuardOptions();
+            options.setServiceName("my.service");
+            options.setAlgorithm(AeadAlgorithm.CHACHA20_POLY1305);
+            var second = Files.write(directory.resolve("wrapped-dek-v2.bin"), new byte[] {1});
+            options.setKeyFiles(List.of(new KeyFileOptions(1, keyFile().toString()),
+                    new KeyFileOptions(2, second.toString(), AeadAlgorithm.AES_256_GCM)));
+            var factory = new TestFactory();
+
+            try (var ring = build(options.applyTo(new KeyRingBuilder()), factory)) {
+                assertEquals(2, ring.getCurrentVersion());
+            }
+            assertEquals(List.of("wrapped-dek-v1.bin CHACHA20_POLY1305", "wrapped-dek-v2.bin AES_256_GCM"), factory.opened);
+        }
+
+        @Test
         void withKeyFilesAndEphemeralKeysTheHighestVersionBecomesCurrent() throws IOException {
             var options = new HkdfGuardOptions();
+            options.setServiceName("my.service");
             options.setKeyFiles(List.of(new KeyFileOptions(1, keyFile().toString())));
             options.setEphemeralKeys(List.of(2));
 
@@ -255,34 +244,42 @@ class HkdfGuardOptionsTest {
             assertTrue(anyFailure(options, "serviceName"));
         }
 
-        @ParameterizedTest
-        @ValueSource(ints = {-1, 0, 301})
-        void aKeyRefreshIntervalOutOfRangeFails(int interval) {
-            var options = validOptions();
-            options.setKeyRefreshInterval(interval);
-            assertTrue(anyFailure(options, "keyRefreshInterval"));
-        }
-
-        @ParameterizedTest
-        @ValueSource(ints = {1, 300})
-        void aKeyRefreshIntervalInRangeSucceeds(int interval) {
-            var options = validOptions();
-            options.setKeyRefreshInterval(interval);
-            assertEquals(List.of(), options.validate());
-        }
-
-        @Test
-        void aKeyRefreshIntervalUnsetSucceeds() {
-            var options = validOptions();
-            options.setKeyRefreshInterval(null);
-            assertEquals(List.of(), options.validate());
-        }
-
         @Test
         void noKeyFilesOrEphemeralKeysFails() {
             var options = validOptions();
             options.setEphemeralKeys(List.of());
             assertTrue(anyFailure(options, "key file or ephemeral key"));
+        }
+
+        @Test
+        void keyFilesWithoutAServiceNameFail() {
+            var options = new HkdfGuardOptions();
+            options.setKeyFiles(List.of(new KeyFileOptions(1, "/tmp/dek.bin")));
+            assertTrue(options.validate().contains("serviceName is required with key files: it names the KEK they are wrapped under."));
+        }
+
+        @Test
+        void nativeEphemeralKeysWithoutAServiceNameFail() {
+            var options = new HkdfGuardOptions();
+            options.setEphemeralKeyStorage(EphemeralKeyStorage.NATIVE);
+            options.setEphemeralKeys(List.of(1));
+            assertTrue(options.validate().contains("serviceName is required with native ephemeral keys: it names the KEK they are wrapped under."));
+        }
+
+        @Test
+        void managedEphemeralKeysNeedNoServiceNameForThat() {
+            var options = new HkdfGuardOptions();
+            options.setEphemeralKeys(List.of(1));
+            assertFalse(anyFailure(options, "required with"));
+        }
+
+        @Test
+        void anAlgorithmAndAStorageAreValid() {
+            var options = validOptions();
+            options.setAlgorithm(AeadAlgorithm.CHACHA20_POLY1305);
+            options.setEphemeralKeyStorage(EphemeralKeyStorage.NATIVE);
+            options.setKeyFiles(List.of(new KeyFileOptions(0, "/tmp/dek.bin", AeadAlgorithm.AES_256_GCM)));
+            assertEquals(List.of(), options.validate());
         }
 
         @ParameterizedTest
@@ -343,29 +340,6 @@ class HkdfGuardOptionsTest {
         }
 
         @ParameterizedTest
-        @ValueSource(ints = {0, -1, 101, Integer.MAX_VALUE})
-        void maxRefreshFailuresOutsideOneToOneHundredFails(int failures) {
-            var options = validOptions();
-            options.setMaxRefreshFailures(failures);
-            assertTrue(anyFailure(options, "maxRefreshFailures"));
-        }
-
-        @ParameterizedTest
-        @ValueSource(ints = {1, 10, 100})
-        void maxRefreshFailuresFromOneToOneHundredSucceeds(int failures) {
-            var options = validOptions();
-            options.setMaxRefreshFailures(failures);
-            assertEquals(List.of(), options.validate());
-        }
-
-        @Test
-        void maxRefreshFailuresUnsetSucceeds() {
-            var options = validOptions();
-            options.setMaxRefreshFailures(null);
-            assertEquals(List.of(), options.validate());
-        }
-
-        @ParameterizedTest
         @ValueSource(ints = {1, 24, HkdfGuardOptions.MAX_EPHEMERAL_KEY_ROTATION_HOURS})
         void ephemeralKeyRotationHoursInRangeSucceed(int hours) {
             var options = validOptions();
@@ -391,8 +365,8 @@ class HkdfGuardOptionsTest {
         }
 
         @ParameterizedTest
-        @ValueSource(ints = {1, 24, 24 * 365})
-        void ephemeralKeyRetentionHoursAtLeastOneSucceed(int hours) {
+        @ValueSource(ints = {1, 24, 24 * 365, HkdfGuardOptions.MAX_EPHEMERAL_KEY_RETENTION_HOURS})
+        void ephemeralKeyRetentionHoursInRangeSucceed(int hours) {
             var options = validOptions();
             options.setEphemeralKeyRetentionHours(hours);
 
@@ -401,31 +375,11 @@ class HkdfGuardOptionsTest {
         }
 
         @ParameterizedTest
-        @ValueSource(ints = {0, -1})
-        void ephemeralKeyRetentionHoursBelowOneFail(int hours) {
+        @ValueSource(ints = {0, -1, HkdfGuardOptions.MAX_EPHEMERAL_KEY_RETENTION_HOURS + 1})
+        void ephemeralKeyRetentionHoursOutOfRangeFail(int hours) {
             var options = validOptions();
             options.setEphemeralKeyRetentionHours(hours);
             assertTrue(anyFailure(options, "ephemeralKeyRetentionHours"));
-        }
-
-        @ParameterizedTest
-        @ValueSource(ints = {1, 365, 3650})
-        void keyFileMaxAgeDaysWithinRangeSucceed(int days) {
-            var options = validOptions();
-            options.setKeyFileMaxAgeDays(days);
-
-            assertEquals(List.of(), options.validate());
-            assertEquals(days, options.applyTo(new KeyRingBuilder()).getKeyFileMaxAgeDays());
-        }
-
-        @ParameterizedTest
-        @ValueSource(ints = {0, -1, 3651})
-        void keyFileMaxAgeDaysOutOfRangeFail(int days) {
-            var options = validOptions();
-            options.setKeyFileMaxAgeDays(days);
-
-            assertEquals(List.of("keyFileMaxAgeDays must be between 1 and 3650."), options.validate());
-            assertThrows(IllegalArgumentException.class, () -> options.applyTo(new KeyRingBuilder()));
         }
 
         @Test
@@ -444,28 +398,13 @@ class HkdfGuardOptionsTest {
         }
 
         @Test
-        void failOpenAloneSucceeds() {
-            var options = validOptions();
-            options.setFailOpenOnRefreshFailure(true);
-            assertEquals(List.of(), options.validate());
-        }
-
-        @Test
-        void failOpenWithMaxRefreshFailuresFails() {
-            var options = validOptions();
-            options.setFailOpenOnRefreshFailure(true);
-            options.setMaxRefreshFailures(3);
-            assertTrue(anyFailure(options, "failOpenOnRefreshFailure"));
-        }
-
-        @Test
         void validateReportsEveryFailureAtOnce() {
             var options = new HkdfGuardOptions();
             options.setServiceName("bad..name");
-            options.setKeyRefreshInterval(0);
-            options.setMaxRefreshFailures(0);
+            options.setEphemeralKeyRotationHours(0);
+            options.setEphemeralKeyRetentionHours(0);
 
-            assertEquals(4, options.validate().size()); // service name, interval, max failures, and no keys
+            assertEquals(4, options.validate().size()); // service name, rotation, retention, and no keys
         }
 
         @Test
@@ -477,13 +416,13 @@ class HkdfGuardOptionsTest {
         @Test
         void requireValidThrowsWithEveryFailure() {
             var options = new HkdfGuardOptions();
-            options.setKeyRefreshInterval(0);
+            options.setEphemeralKeyRotationHours(0);
 
             var thrown = assertThrows(OptionsValidationException.class, options::requireValid);
 
             assertEquals(3, thrown.getFailures().size());
             assertInstanceOf(IllegalArgumentException.class, thrown);
-            assertTrue(thrown.getMessage().contains("keyRefreshInterval must be between 1 and 300 seconds."));
+            assertTrue(thrown.getMessage().contains("ephemeralKeyRotationHours must be between 1 and 1193."));
         }
     }
 
@@ -516,12 +455,17 @@ class HkdfGuardOptionsTest {
             var keyFile = new KeyFileOptions();
             assertEquals(0, keyFile.getVersion());
             assertEquals("", keyFile.getPath());
+            assertNull(keyFile.getAlgorithm());
 
             keyFile.setVersion(3);
             keyFile.setPath(null);
             assertEquals(new KeyFileOptions(3, ""), keyFile);
             assertEquals(new KeyFileOptions(3, "").hashCode(), keyFile.hashCode());
-            assertEquals("KeyFileOptions[version=3, path=]", keyFile.toString());
+            assertEquals("KeyFileOptions[version=3, path=, algorithm=null]", keyFile.toString());
+
+            keyFile.setAlgorithm(AeadAlgorithm.CHACHA20_POLY1305);
+            assertEquals(new KeyFileOptions(3, "", AeadAlgorithm.CHACHA20_POLY1305), keyFile);
+            assertFalse(keyFile.equals(new KeyFileOptions(3, "")));
         }
 
         @Test
@@ -547,24 +491,22 @@ class HkdfGuardOptionsTest {
             // As Jackson or any JSON parser hands back appsettings.json's "HkdfGuard" section.
             var settings = Map.<String, Object>of(
                     "ServiceName", "com.example.orders",
-                    "KeyRefreshInterval", 60,
-                    "MaxRefreshFailures", 3,
+                    "Algorithm", "ChaCha20Poly1305",
+                    "EphemeralKeyStorage", "Native",
                     "EphemeralKeyRotationHours", 12,
                     "EphemeralKeyRetentionHours", 48,
-                    "KeyFileMaxAgeDays", 730,
-                    "KeyFiles", List.of(Map.of("Version", 1, "Path", "/etc/myapp/wrapped-dek-v1.bin")),
+                    "KeyFiles", List.of(Map.of("Version", 1, "Path", "/etc/myapp/wrapped-dek-v1.bin", "Algorithm", "Aes256Gcm")),
                     "EphemeralKeys", List.of(2));
 
             var options = HkdfGuardOptions.fromMap(settings);
 
             var expected = new HkdfGuardOptions();
             expected.setServiceName("com.example.orders");
-            expected.setKeyRefreshInterval(60);
-            expected.setMaxRefreshFailures(3);
+            expected.setAlgorithm(AeadAlgorithm.CHACHA20_POLY1305);
+            expected.setEphemeralKeyStorage(EphemeralKeyStorage.NATIVE);
             expected.setEphemeralKeyRotationHours(12);
             expected.setEphemeralKeyRetentionHours(48);
-            expected.setKeyFileMaxAgeDays(730);
-            expected.setKeyFiles(List.of(new KeyFileOptions(1, "/etc/myapp/wrapped-dek-v1.bin")));
+            expected.setKeyFiles(List.of(new KeyFileOptions(1, "/etc/myapp/wrapped-dek-v1.bin", AeadAlgorithm.AES_256_GCM)));
             expected.setEphemeralKeys(List.of(2));
             assertEquals(expected, options);
             assertEquals(List.of(), options.validate());
@@ -574,14 +516,14 @@ class HkdfGuardOptionsTest {
         void readsSpringStyleKebabCaseAndSnakeCase() {
             var options = HkdfGuardOptions.fromMap(Map.of(
                     "service-name", "a.b",
-                    "key_refresh_interval", 5,
-                    "fail-open-on-refresh-failure", true,
+                    "ephemeral_key_storage", "managed",
+                    "algorithm", "AES_256_GCM",
                     "disable_ephemeral_key_rotation", true,
                     "ephemeralKeys", List.of(1)));
 
             assertEquals("a.b", options.getServiceName());
-            assertEquals(5, options.getKeyRefreshInterval());
-            assertTrue(options.isFailOpenOnRefreshFailure());
+            assertEquals(EphemeralKeyStorage.MANAGED, options.getEphemeralKeyStorage());
+            assertEquals(AeadAlgorithm.AES_256_GCM, options.getAlgorithm());
             assertTrue(options.isDisableEphemeralKeyRotation());
             assertEquals(List.of(1), options.getEphemeralKeys());
         }
@@ -589,16 +531,16 @@ class HkdfGuardOptionsTest {
         @Test
         void convertsStringsAsPropertiesFilesAndEnvironmentVariablesSupplyThem() {
             var options = HkdfGuardOptions.fromMap(Map.of(
-                    "KeyRefreshInterval", " 60 ",
-                    "MaxRefreshFailures", "+3",
-                    "FailOpenOnRefreshFailure", "False",
+                    "EphemeralKeyRotationHours", " 60 ",
+                    "EphemeralKeyRetentionHours", "+3",
+                    "Algorithm", " chacha20poly1305 ",
                     "DisableEphemeralKeyRotation", "TRUE",
                     "EphemeralKeys", List.of("1", 2L),
                     "KeyFiles", List.of(Map.of("Version", "3", "Path", "k.bin"))));
 
-            assertEquals(60, options.getKeyRefreshInterval());
-            assertEquals(3, options.getMaxRefreshFailures());
-            assertFalse(options.isFailOpenOnRefreshFailure());
+            assertEquals(60, options.getEphemeralKeyRotationHours());
+            assertEquals(3, options.getEphemeralKeyRetentionHours());
+            assertEquals(AeadAlgorithm.CHACHA20_POLY1305, options.getAlgorithm());
             assertTrue(options.isDisableEphemeralKeyRotation());
             assertEquals(List.of(1, 2), options.getEphemeralKeys());
             assertEquals(List.of(new KeyFileOptions(3, "k.bin")), options.getKeyFiles());
@@ -613,7 +555,7 @@ class HkdfGuardOptionsTest {
         @Test
         void treatsNullAsUnset() {
             var settings = new HashMap<String, Object>();
-            for (var key : List.of("ServiceName", "KeyRefreshInterval", "FailOpenOnRefreshFailure", "KeyFiles", "EphemeralKeys"))
+            for (var key : List.of("ServiceName", "Algorithm", "EphemeralKeyStorage", "DisableEphemeralKeyRotation", "KeyFiles", "EphemeralKeys"))
                 settings.put(key, null);
 
             assertEquals(new HkdfGuardOptions(), HkdfGuardOptions.fromMap(settings));
@@ -632,7 +574,7 @@ class HkdfGuardOptionsTest {
 
         @Test
         void leavesValidationToTheCaller() {
-            assertTrue(anyFailure(HkdfGuardOptions.fromMap(Map.of("KeyRefreshInterval", 0)), "keyRefreshInterval"));
+            assertTrue(anyFailure(HkdfGuardOptions.fromMap(Map.of("EphemeralKeyRotationHours", 0)), "ephemeralKeyRotationHours"));
         }
 
         @Test
@@ -643,11 +585,11 @@ class HkdfGuardOptionsTest {
 
         @Test
         void thenRequireValidThenApplyToBuildsARing() throws IOException {
-            var settings = Map.of("ServiceName", "my.service", "KeyRefreshInterval", 60,
+            var settings = Map.of("ServiceName", "my.service",
                     "KeyFiles", List.of(Map.of("Version", 1, "Path", keyFile().toString())), "EphemeralKeys", List.of(2));
 
             var builder = HkdfGuardOptions.fromMap(settings).requireValid().applyTo(new KeyRingBuilder());
-            try (var ring = builder.withKeyWrapper(new FixedKeyWrapper()).withCryptoProviderFactory(new AesGcmCryptoProviderFactoryImpl()).buildAsync().join()) {
+            try (var ring = build(builder)) {
                 assertEquals(2, ring.getCurrentVersion());
             }
         }
@@ -665,13 +607,18 @@ class HkdfGuardOptionsTest {
                     Arguments.of(Map.of("ServiceNmae", "a.b"), "settings has an unknown key 'ServiceNmae'"),
                     Arguments.of(twice, "settings gives 'serviceName' more than once"),
                     Arguments.of(Map.of("ServiceName", 5), "settings.serviceName must be a string; it is Integer"),
-                    Arguments.of(Map.of("KeyRefreshInterval", "sixty"), "settings.keyRefreshInterval must be an integer; it is 'sixty'"),
-                    Arguments.of(Map.of("KeyRefreshInterval", 60.5), "must be an integer; it is 60.5 (Double)"),
-                    Arguments.of(Map.of("KeyRefreshInterval", true), "must be an integer"),
-                    Arguments.of(Map.of("KeyRefreshInterval", 1L << 31), "settings.keyRefreshInterval is out of range for an integer"),
-                    Arguments.of(Map.of("KeyRefreshInterval", "99999999999"), "out of range"),
-                    Arguments.of(Map.of("FailOpenOnRefreshFailure", "yes"), "settings.failOpenOnRefreshFailure must be true or false"),
-                    Arguments.of(Map.of("FailOpenOnRefreshFailure", 1), "must be true or false"),
+                    Arguments.of(Map.of("EphemeralKeyRotationHours", "sixty"), "settings.ephemeralKeyRotationHours must be an integer; it is 'sixty'"),
+                    Arguments.of(Map.of("EphemeralKeyRotationHours", 60.5), "must be an integer; it is 60.5 (Double)"),
+                    Arguments.of(Map.of("EphemeralKeyRotationHours", true), "must be an integer"),
+                    Arguments.of(Map.of("EphemeralKeyRotationHours", 1L << 31), "settings.ephemeralKeyRotationHours is out of range for an integer"),
+                    Arguments.of(Map.of("EphemeralKeyRotationHours", "99999999999"), "out of range"),
+                    Arguments.of(Map.of("DisableEphemeralKeyRotation", "yes"), "settings.disableEphemeralKeyRotation must be true or false"),
+                    Arguments.of(Map.of("DisableEphemeralKeyRotation", 1), "must be true or false"),
+                    Arguments.of(Map.of("Algorithm", "Aes128Gcm"), "settings.algorithm: 'Aes128Gcm' is not an AEAD algorithm"),
+                    Arguments.of(Map.of("Algorithm", 1), "settings.algorithm must be Aes256Gcm or ChaCha20Poly1305; it is 1 (Integer)"),
+                    Arguments.of(Map.of("EphemeralKeyStorage", "Tpm"), "settings.ephemeralKeyStorage: 'Tpm' is not an ephemeral key storage"),
+                    Arguments.of(Map.of("EphemeralKeyStorage", true), "settings.ephemeralKeyStorage must be Managed or Native"),
+                    Arguments.of(Map.of("KeyFiles", List.of(Map.of("Version", 1, "Path", "a", "Algorithm", "Rot13"))), "settings.keyFiles[0].algorithm: 'Rot13'"),
                     Arguments.of(Map.of("EphemeralKeys", "1"), "settings.ephemeralKeys must be a list; it is String"),
                     Arguments.of(Map.of("EphemeralKeys", 1), "must be a list"),
                     Arguments.of(Map.of("EphemeralKeys", List.of(1, "x")), "settings.ephemeralKeys[1] must be an integer"),

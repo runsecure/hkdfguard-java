@@ -1,6 +1,6 @@
 package io.github.runsecure.hkdfguard.springboot;
 
-import static io.github.runsecure.hkdfguard.springboot.TestKeyWrappers.ring;
+import static io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.ring;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -304,7 +304,7 @@ class ProtectedEnvironmentTest {
             values.put("database.password", pipeline.encrypt("from-the-pipeline", "database.password"));
             var dek = Base64.getDecoder().decode(pipeline.getKeyAsBase64().toString());
 
-            try (var pipelineRing = TestKeyWrappers.ringOver(dek, 1, new DefaultFormatProviderImpl())) {
+            try (var pipelineRing = TestCryptoProviders.ringOver(dek, 1, new DefaultFormatProviderImpl())) {
                 var result = new char[64];
                 var written = new ProtectedEnvironment(environment, pipelineRing).decrypt("database.password", result);
                 assertEquals("from-the-pipeline", new String(result, 0, written));
@@ -319,7 +319,7 @@ class ProtectedEnvironmentTest {
     void decryptBytes_ForSmallAndLargeValues_RoundTrips(int repeats) {
         // 1500 repeats is 15,000 UTF-8 bytes, mixing 1-, 2- and 3-byte characters.
         var plaintext = "é-秘密-".repeat(repeats);
-        try (var bigRing = TestKeyWrappers.ringOver(TestKeyWrappers.randomKey(), 1, new DefaultFormatProviderImpl(100_000))) {
+        try (var bigRing = TestCryptoProviders.ringOver(TestCryptoProviders.randomKey(), 1, new DefaultFormatProviderImpl(100_000))) {
             values.put("big.secret", bigRing.createProtector(ProtectedConfigurationPurpose.forKey("big.secret")).encrypt(plaintext));
             var root = new ProtectedEnvironment(environment, bigRing);
 

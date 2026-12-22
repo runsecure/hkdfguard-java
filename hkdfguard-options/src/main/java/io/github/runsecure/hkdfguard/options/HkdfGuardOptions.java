@@ -490,7 +490,7 @@ public final class HkdfGuardOptions {
 
     @Override
     public String toString() {
-        return "HkdfGuardOptions[serviceName=" + serviceName + , algorithm=" + algorithm + ", ephemeralKeyStorage=" + ephemeralKeyStorage
+        return "HkdfGuardOptions[serviceName=" + serviceName + ", algorithm=" + algorithm + ", ephemeralKeyStorage=" + ephemeralKeyStorage
                 + ", ephemeralKeyRotationHours=" + ephemeralKeyRotationHours
                 + ", disableEphemeralKeyRotation=" + disableEphemeralKeyRotation + ", ephemeralKeyRetentionHours=" + ephemeralKeyRetentionHours
                 + ", keyFiles=" + keyFiles + ", ephemeralKeys=" + ephemeralKeys + "]";

@@ -16,23 +16,16 @@
       "description": "The service whose KEK protects the ring's keys: 1-128 ASCII letters, digits or '.', e.g. com.example.orders. Setting it turns the key ring on; any other hkdfguard property set without it fails startup, unless the application declares its own KeyRing."
     },
     {
-      "name": "hkdfguard.key-refresh-interval",
-      "type": "java.lang.Integer",
+      "name": "hkdfguard.algorithm",
+      "type": "io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Seconds (1-300) between re-reveals of each key through the KEK, confirming the KEK is still available. Required."
+      "description": "The ring's default algorithm, used by every key without one of its own: aes256gcm or chacha20poly1305. Unset keeps AES-256-GCM."
     },
     {
-      "name": "hkdfguard.max-refresh-failures",
-      "type": "java.lang.Integer",
+      "name": "hkdfguard.ephemeral-key-storage",
+      "type": "io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Consecutive failed refreshes tolerated before a key fails closed, 1 to 100. Unset keeps the builder's default."
-    },
-    {
-      "name": "hkdfguard.fail-open-on-refresh-failure",
-      "type": "java.lang.Boolean",
-      "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Keep serving on the last good key however many refreshes fail, so revoking the KEK never stops the process. A warning is logged at startup when it is on. Can't be combined with max-refresh-failures.",
-      "defaultValue": false
+      "description": "Where ephemeral keys live: managed (in this process) or native (held by the native library under the service's KEK; needs hkdfguard-native). Unset keeps managed."
     },
     {
       "name": "hkdfguard.ephemeral-key-rotation-hours",
@@ -51,19 +44,13 @@
       "name": "hkdfguard.ephemeral-key-retention-hours",
       "type": "java.lang.Integer",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Hours a superseded ephemeral key stays available for decryption. At least 1. Unset keeps 24 hours."
-    },
-    {
-      "name": "hkdfguard.key-file-max-age-days",
-      "type": "java.lang.Integer",
-      "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Days (1-3650) after a key file was last written that it stops encrypting; decryption under it still works. A warning is logged at 90%. Its age is its modification time, so copy key files with timestamps kept. Unset keeps 365 days."
+      "description": "Hours (1-87600) a superseded ephemeral key stays available for decryption. Unset keeps 24 hours."
     },
     {
       "name": "hkdfguard.key-files",
       "type": "java.util.List<io.github.runsecure.hkdfguard.options.KeyFileOptions>",
       "sourceType": "io.github.runsecure.hkdfguard.options.HkdfGuardOptions",
-      "description": "Versions whose wrapped DEK is read from a file, each with a version and a path."
+      "description": "Versions whose DEK the native library opens from a key file, each with a version, a path and optionally an algorithm. Needs hkdfguard-native."
     },
     {
       "name": "hkdfguard.ephemeral-keys",

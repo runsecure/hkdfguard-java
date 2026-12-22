@@ -2,24 +2,23 @@ package io.github.runsecure.hkdfguard.springboot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
+import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmCryptoProviderFactoryImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
 import io.github.runsecure.hkdfguard.options.KeyFileOptions;
 import io.github.runsecure.hkdfguard.options.OptionsValidationException;
+import io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.TestKekFactory;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
-import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -33,43 +32,6 @@ import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class HkdfGuardAutoConfigurationTest {
-    /** Reveals and "generates" one fixed key, so a real ring builds without the native KMS. */
-    static class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key = new byte[32];
-
-        FixedKeyWrapper() {
-            new SecureRandom().nextBytes(key);
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            return CompletableFuture.failedFuture(new UnsupportedOperationException());
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        // Test double: plain file I/O. A real key wrapper must refuse a key file another account could
-        // have written or replaced (the native one reads through hkdfguard_open_file).
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(java.nio.file.Path path) {
-            try {
-                return CompletableFuture.completedFuture(java.nio.file.Files.readAllBytes(path));
-            } catch (java.io.IOException | RuntimeException e) {
-                return CompletableFuture.failedFuture(e);
-            }
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-    }
-
     /** A ring holding one key, standing in for an application's own KeyRing bean. */
     record SingleKeyRing(DataEncryptionKey key) implements KeyRing {
         @Override
@@ -93,25 +55,25 @@ class HkdfGuardAutoConfigurationTest {
         }
     }
 
-    /** A key whose provider has failed closed, as after too many failed refreshes. */
+    /** A key that has stopped working, as one whose native library refuses it. */
     static final class FailedClosedKey implements DataEncryptionKey {
         @Override
-        public byte[] encrypt(byte[] plaintext) {
+        public AeadAlgorithm getAlgorithm() {
+            return AeadAlgorithm.AES_256_GCM;
+        }
+
+        @Override
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
             throw new IllegalStateException("The key has failed closed.");
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            throw new IllegalStateException("The key has failed closed.");
+        public int getValueBufferLength(int plaintextLength) {
+            return plaintextLength;
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            throw new IllegalStateException("The key has failed closed.");
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
+        public int decrypt(byte[] value, byte[] aad, byte[] result) {
             throw new IllegalStateException("The key has failed closed.");
         }
     }
@@ -119,38 +81,38 @@ class HkdfGuardAutoConfigurationTest {
     /** A key that "decrypts" to zeros, whatever it encrypted. */
     static final class CorruptKey implements DataEncryptionKey {
         @Override
-        public byte[] encrypt(byte[] plaintext) {
-            return plaintext.clone();
+        public AeadAlgorithm getAlgorithm() {
+            return AeadAlgorithm.AES_256_GCM;
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            return plaintext.clone();
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
+            System.arraycopy(plaintext, 0, value, 0, plaintext.length);
+            return plaintext.length;
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            return ciphertext.length;
+        public int getValueBufferLength(int plaintextLength) {
+            return plaintextLength;
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
-            return ciphertext.length;
+        public int decrypt(byte[] value, byte[] aad, byte[] result) {
+            return value.length;
         }
     }
 
-    private static final FilteredClassLoader WITHOUT_NATIVE_WRAPPER = new FilteredClassLoader("io.github.runsecure.hkdfguard.keywrapping");
+    private static final FilteredClassLoader WITHOUT_NATIVE = new FilteredClassLoader("io.github.runsecure.hkdfguard.nativelib");
 
-    // The native wrapper is filtered out unless a test asks for it: creating it loads the real library.
+    // The native factory is filtered out unless a test asks for it: the real one loads the library.
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                     HkdfGuardHealthAutoConfiguration.class))
-            .withClassLoader(WITHOUT_NATIVE_WRAPPER);
+            .withClassLoader(WITHOUT_NATIVE);
 
+    // Ephemeral keys only: the managed factory builds it.
     private final ApplicationContextRunner configured = runner
-            .withBean(KeyWrapper.class, FixedKeyWrapper::new)
-            .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.key-refresh-interval=60",
-                    "hkdfguard.ephemeral-keys[0]=1", "hkdfguard.ephemeral-keys[1]=2");
+            .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.ephemeral-keys[0]=1", "hkdfguard.ephemeral-keys[1]=2");
 
     @TempDir
     Path directory;
@@ -164,21 +126,20 @@ class HkdfGuardAutoConfigurationTest {
             assertThat(context).hasSingleBean(HkdfGuardOptions.class);
             assertThat(context).hasSingleBean(CryptoProviderFactory.class);
             assertThat(context).doesNotHaveBean(KeyRing.class);
-            assertThat(context).doesNotHaveBean(KeyWrapper.class);
             assertThat(context).doesNotHaveBean(HkdfGuardHealthIndicator.class);
         });
     }
 
     @Test
     void propertiesWithoutAServiceNameFailStartup_NamingThem() {
-        runner.withPropertyValues("hkdfguard.key-refresh-interval=60", "hkdfguard.key-files[0].version=3",
+        runner.withPropertyValues("hkdfguard.algorithm=chacha20poly1305", "hkdfguard.key-files[0].version=3",
                         "hkdfguard.key-files[0].path=/etc/dek-v3.bin", "hkdfguard.ephemeral-keys[0]=4")
                 .run(context -> {
                     assertThat(context).hasFailed();
                     assertThat(context.getStartupFailure()).rootCause()
                             .isInstanceOf(IllegalStateException.class)
                             .hasMessageContaining("hkdfguard.service-name is not set")
-                            .hasMessageContaining("key-refresh-interval")
+                            .hasMessageContaining("hkdfguard.algorithm")
                             .hasMessageContaining("key-files")
                             .hasMessageContaining("ephemeral-keys")
                             // The properties' names, never their values.
@@ -188,14 +149,14 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void aBlankServiceNameFailsStartupToo() {
-        runner.withPropertyValues("hkdfguard.service-name=  ", "hkdfguard.fail-open-on-refresh-failure=true")
+        runner.withPropertyValues("hkdfguard.service-name=  ", "hkdfguard.disable-ephemeral-key-rotation=true")
                 .run(context -> assertThat(context.getStartupFailure()).rootCause()
                         .hasMessageContaining("A service name is required"));
     }
 
     @Test
     void theServiceNameCheckRunsUnderLazyInitialization() {
-        runner.withPropertyValues("hkdfguard.key-refresh-interval=60")
+        runner.withPropertyValues("hkdfguard.ephemeral-keys[0]=1")
                 .withInitializer(context -> context.addBeanFactoryPostProcessor(
                         new org.springframework.boot.LazyInitializationBeanFactoryPostProcessor()))
                 .run(context -> assertThat(context.getStartupFailure()).rootCause()
@@ -205,10 +166,10 @@ class HkdfGuardAutoConfigurationTest {
     @Test
     void propertiesWithoutAServiceNameAreTheApplicationsToUseWhenItDeclaresItsOwnRing() {
         runner.withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
-                .withPropertyValues("hkdfguard.key-refresh-interval=60", "hkdfguard.ephemeral-keys[0]=4")
+                .withPropertyValues("hkdfguard.ephemeral-key-rotation-hours=12", "hkdfguard.ephemeral-keys[0]=4")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
-                    assertThat(context.getBean(HkdfGuardOptions.class).getKeyRefreshInterval()).isEqualTo(60);
+                    assertThat(context.getBean(HkdfGuardOptions.class).getEphemeralKeyRotationHours()).isEqualTo(12);
                 });
     }
 
@@ -221,27 +182,27 @@ class HkdfGuardAutoConfigurationTest {
     @Test
     void bindsKebabCasePropertiesOntoTheOptions() {
         runner.withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
-                .withPropertyValues("hkdfguard.max-refresh-failures=4", "hkdfguard.ephemeral-key-rotation-hours=12",
-                        "hkdfguard.ephemeral-key-retention-hours=48", "hkdfguard.key-file-max-age-days=730", "hkdfguard.key-files[0].version=3",
-                        "hkdfguard.key-files[0].path=/etc/dek-v3.bin")
+                .withPropertyValues("hkdfguard.algorithm=ChaCha20Poly1305", "hkdfguard.ephemeral-key-storage=native",
+                        "hkdfguard.ephemeral-key-rotation-hours=12", "hkdfguard.ephemeral-key-retention-hours=48", "hkdfguard.key-files[0].version=3",
+                        "hkdfguard.key-files[0].path=/etc/dek-v3.bin", "hkdfguard.key-files[0].algorithm=Aes256Gcm")
                 .run(context -> {
                     var options = context.getBean(HkdfGuardOptions.class);
-                    assertThat(options.getMaxRefreshFailures()).isEqualTo(4);
+                    assertThat(options.getAlgorithm()).isEqualTo(AeadAlgorithm.CHACHA20_POLY1305);
+                    assertThat(options.getEphemeralKeyStorage()).isEqualTo(EphemeralKeyStorage.NATIVE);
                     assertThat(options.getEphemeralKeyRotationHours()).isEqualTo(12);
                     assertThat(options.getEphemeralKeyRetentionHours()).isEqualTo(48);
-                    assertThat(options.getKeyFileMaxAgeDays()).isEqualTo(730);
-                    assertThat(options.getKeyFiles()).containsExactly(new KeyFileOptions(3, "/etc/dek-v3.bin"));
+                    assertThat(options.getKeyFiles()).containsExactly(new KeyFileOptions(3, "/etc/dek-v3.bin", AeadAlgorithm.AES_256_GCM));
                 });
     }
 
     @Test
-    void buildsTheRingFromPropertiesAndAKeyWrapperBean() {
+    void buildsTheRingFromProperties_WithTheManagedFactory_WhenTheNativeOneIsUnavailable() {
         configured.run(context -> {
             assertThat(context).hasNotFailed();
             var ring = context.getBean(KeyRing.class);
             assertThat(ring).isInstanceOf(KeyRingImpl.class);
             assertThat(ring.getCurrentVersion()).isEqualTo(2);
-            assertThat(context.getBean(CryptoProviderFactory.class)).isInstanceOf(AesGcmCryptoProviderFactoryImpl.class);
+            assertThat(context.getBean(CryptoProviderFactory.class)).isInstanceOf(ManagedCryptoProviderFactory.class);
 
             var protector = ((KeyRingImpl) ring).createProtector("ConnectionStrings:Admin");
             var result = new char[64];
@@ -252,11 +213,35 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void buildsKeyFileVersionsFromProperties() throws IOException {
-        var keyFile = Files.write(directory.resolve("wrapped-dek-v5.bin"), "wrapped".getBytes(StandardCharsets.US_ASCII));
-        runner.withBean(KeyWrapper.class, FixedKeyWrapper::new)
-                .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.key-refresh-interval=60",
-                        "hkdfguard.key-files[0].version=5", "hkdfguard.key-files[0].path=" + keyFile)
-                .run(context -> assertThat(context.getBean(KeyRing.class).getCurrentVersion()).isEqualTo(5));
+        var factory = new TestKekFactory();
+        var keyFile = Files.write(directory.resolve("wrapped-dek-v5.bin"), factory.wrap(TestCryptoProviders.randomKey()));
+        runner.withBean(CryptoProviderFactory.class, () -> factory)
+                .withPropertyValues("hkdfguard.service-name=com.example.orders",
+                        "hkdfguard.key-files[0].version=5", "hkdfguard.key-files[0].path=" + keyFile, "hkdfguard.key-files[0].algorithm=chacha20poly1305")
+                .run(context -> {
+                    assertThat(context.getBean(KeyRing.class).getCurrentVersion()).isEqualTo(5);
+                    assertThat(context.getBean(KeyRing.class).getCurrent().key().getAlgorithm()).isEqualTo(AeadAlgorithm.CHACHA20_POLY1305);
+                });
+    }
+
+    @Test
+    void keyFilesWithTheManagedFactoryFailStartup_NamingHkdfguardNative() {
+        runner.withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.key-files[0].version=5",
+                        "hkdfguard.key-files[0].path=/etc/dek-v5.bin")
+                .run(context -> assertThat(context.getStartupFailure()).rootCause()
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("only the native library opens key files")
+                        .hasMessageContaining("hkdfguard-native"));
+    }
+
+    @Test
+    void nativeEphemeralKeysWithTheManagedFactoryFailStartup_NamingHkdfguardNative() {
+        runner.withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.ephemeral-key-storage=native",
+                        "hkdfguard.ephemeral-keys[0]=1")
+                .run(context -> assertThat(context.getStartupFailure()).rootCause()
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("hkdfguard.ephemeral-key-storage is native")
+                        .hasMessageContaining("hkdfguard-native"));
     }
 
     @Test
@@ -270,23 +255,23 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void invalidOptionsFailStartupListingEveryProblem() {
-        configured.withPropertyValues("hkdfguard.key-refresh-interval=0", "hkdfguard.max-refresh-failures=0").run(context -> {
+        configured.withPropertyValues("hkdfguard.ephemeral-key-rotation-hours=0", "hkdfguard.ephemeral-key-retention-hours=0").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).rootCause()
                     .isInstanceOf(OptionsValidationException.class)
                     .satisfies(e -> assertThat(((OptionsValidationException) e).getFailures()).containsExactly(
-                            "keyRefreshInterval must be between 1 and 300 seconds.", "maxRefreshFailures must be between 1 and 100."));
+                            "ephemeralKeyRotationHours must be between 1 and 1193.", "ephemeralKeyRetentionHours must be between 1 and 87600."));
         });
     }
 
     @Test
-    void aFailClosedLimitAboveOneHundredFailsStartup() {
-        configured.withPropertyValues("hkdfguard.max-refresh-failures=101").run(context -> {
+    void aRetentionAboveTenYearsFailsStartup() {
+        configured.withPropertyValues("hkdfguard.ephemeral-key-retention-hours=87601").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).rootCause()
                     .isInstanceOf(OptionsValidationException.class)
                     .satisfies(e -> assertThat(((OptionsValidationException) e).getFailures()).containsExactly(
-                            "maxRefreshFailures must be between 1 and 100."));
+                            "ephemeralKeyRetentionHours must be between 1 and 87600."));
         });
     }
 
@@ -298,46 +283,44 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void anUnknownPropertyFailsStartup() {
-        configured.withPropertyValues("hkdfguard.key-refresh-intreval=60")
-                .run(context -> assertThat(context.getStartupFailure()).hasStackTraceContaining("key-refresh-intreval"));
+        configured.withPropertyValues("hkdfguard.ephemeral-key-rotaton-hours=12")
+                .run(context -> assertThat(context.getStartupFailure()).hasStackTraceContaining("ephemeral-key-rotaton-hours"));
     }
 
     @Test
-    void aServiceNameWithoutAnyKeyWrapperFailsStartupSayingWhatToAdd() {
-        runner.withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.key-refresh-interval=60", "hkdfguard.ephemeral-keys[0]=1")
-                .run(context -> assertThat(context.getStartupFailure()).rootCause()
-                        .isInstanceOf(IllegalStateException.class)
-                        .hasMessageContaining("there is no KeyWrapper")
-                        .hasMessageContaining("declare a KeyWrapper bean"));
+    void theRemovedRefreshAndAgePropertiesFailStartup() {
+        for (var removed : new String[] {"key-refresh-interval=60", "max-refresh-failures=3", "fail-open-on-refresh-failure=true",
+                "key-file-max-age-days=365"})
+            configured.withPropertyValues("hkdfguard." + removed)
+                    .run(context -> assertThat(context.getStartupFailure()).hasStackTraceContaining(removed.substring(0, removed.indexOf('='))));
     }
 
     @Test
-    void aKeyWrapperThatFailsFailsStartup() {
-        runner.withBean(KeyWrapper.class, () -> new FixedKeyWrapper() {
-                    // Test double: plain file I/O. A real key wrapper must refuse a key file another account could
-                    // have written or replaced (the native one reads through hkdfguard_open_file).
+    void aCryptoProviderFactoryThatFailsFailsStartup() {
+        runner.withBean(CryptoProviderFactory.class, () -> new CryptoProviderFactory() {
                     @Override
-                    public CompletableFuture<byte[]> readKeyFileAsync(java.nio.file.Path path) {
-                        try {
-                            return CompletableFuture.completedFuture(java.nio.file.Files.readAllBytes(path));
-                        } catch (java.io.IOException | RuntimeException e) {
-                            return CompletableFuture.failedFuture(e);
-                        }
+                    public CompletableFuture<CryptoProvider> openKeyFileAsync(String serviceName, String keyFilePath, AeadAlgorithm algorithm) {
+                        return CompletableFuture.failedFuture(new UnsupportedOperationException());
                     }
 
                     @Override
-                    public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-                        return CompletableFuture.failedFuture(new SecurityException("The KEK is not provisioned."));
+                    public CompletableFuture<CryptoProvider> createNativeEphemeralAsync(String serviceName, AeadAlgorithm algorithm) {
+                        return CompletableFuture.failedFuture(new UnsupportedOperationException());
+                    }
+
+                    @Override
+                    public CryptoProvider createEphemeral(AeadAlgorithm algorithm) {
+                        throw new SecurityException("The KEK is not provisioned.");
                     }
                 })
-                .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.key-refresh-interval=60", "hkdfguard.ephemeral-keys[0]=1")
+                .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.ephemeral-keys[0]=1")
                 .run(context -> assertThat(context.getStartupFailure()).rootCause().hasMessage("The KEK is not provisioned."));
     }
 
     @Test
     void anApplicationsOwnBeansReplaceTheDefaults() {
         var options = new HkdfGuardOptions();
-        var factory = new AesGcmCryptoProviderFactoryImpl();
+        var factory = new ManagedCryptoProviderFactory();
         var ring = new SingleKeyRing(new CorruptKey());
         runner.withBean(HkdfGuardOptions.class, () -> options)
                 .withBean(CryptoProviderFactory.class, () -> factory)
@@ -351,26 +334,21 @@ class HkdfGuardAutoConfigurationTest {
     }
 
     @Test
-    void createsTheNativeKeyWrapperForTheServiceWhenItsLibraryIsInstalled() {
-        // Creating the native wrapper loads and verifies the real library, so this runs only where
-        // it is installed. The ring itself is the application's, so nothing calls the KMS.
-        assumeTrue(System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")
-                && Files.isRegularFile(Path.of(System.getenv("ProgramFiles"), "HkdfGuard", "v1", "HkdfGuard.dll")),
-                "The Windows native KMS library is not installed.");
-
+    void createsTheNativeFactoryByNameWhenItsClassIsAvailable() {
+        // The test sources hold a stand-in at the native factory's name; the real one is in hkdfguard-native.
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class))
                 .withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
                 .withPropertyValues("hkdfguard.service-name=com.example.orders")
-                .run(context -> assertThat(context.getBean(KeyWrapper.class).getClass().getName())
-                        .isEqualTo(HkdfGuardAutoConfiguration.NATIVE_KEY_WRAPPER_CLASS));
+                .run(context -> assertThat(context.getBean(CryptoProviderFactory.class).getClass().getName())
+                        .isEqualTo(HkdfGuardAutoConfiguration.NATIVE_FACTORY_CLASS));
     }
 
     @Test
-    void theNativeKeyWrapperIsSkippedWhenItsClassIsUnavailable() {
+    void theManagedFactoryIsUsedWhenTheNativeClassIsUnavailable() {
         runner.withPropertyValues("hkdfguard.service-name=com.example.orders")
                 .withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
-                .run(context -> assertThat(context).doesNotHaveBean(KeyWrapper.class));
+                .run(context -> assertThat(context.getBean(CryptoProviderFactory.class)).isInstanceOf(ManagedCryptoProviderFactory.class));
     }
 
     // --- Health --------------------------------------------------------------------------------
@@ -442,7 +420,7 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void healthIsSkippedWithoutActuator() {
-        configured.withClassLoader(new FilteredClassLoader("io.github.runsecure.hkdfguard.keywrapping", "org.springframework.boot.health"))
+        configured.withClassLoader(new FilteredClassLoader("io.github.runsecure.hkdfguard.nativelib", "org.springframework.boot.health"))
                 .run(context -> {
                     assertThat(context).hasSingleBean(KeyRing.class);
                     assertThat(context).doesNotHaveBean("hkdfguardHealthIndicator");

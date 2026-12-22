@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.springboot;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
@@ -26,28 +27,27 @@ class HkdfGuardHealthIndicatorTest {
         volatile RuntimeException decryptFailure;
 
         @Override
-        public byte[] encrypt(byte[] plaintext) {
-            return encrypt(plaintext, new byte[0]);
+        public AeadAlgorithm getAlgorithm() {
+            return AeadAlgorithm.AES_256_GCM;
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
             try {
                 if (encryptFailure != null)
                     throw encryptFailure;
                 encryptions.incrementAndGet();
-                var ciphertext = new byte[plaintext.length];
                 for (int i = 0; i < plaintext.length; i++)
-                    ciphertext[i] = plaintext[plaintext.length - 1 - i];
-                return ciphertext;
+                    value[i] = plaintext[plaintext.length - 1 - i];
+                return plaintext.length;
             } finally {
                 Arrays.fill(plaintext, (byte) 0);
             }
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            return decrypt(ciphertext, new byte[0], result);
+        public int getValueBufferLength(int plaintextLength) {
+            return plaintextLength;
         }
 
         @Override

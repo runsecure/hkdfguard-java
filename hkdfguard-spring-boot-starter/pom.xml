@@ -40,14 +40,9 @@
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
     </dependency>
-    <!-- Runtime only: the native wrapper needs Java 25, and this starter targets Java 21 like the
-         rest of the core. It is created by name, and only when its class loads, so a Java 21
-         application declares its own KeyWrapper bean instead. -->
-    <dependency>
-      <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-native-interop</artifactId>
-      <scope>runtime</scope>
-    </dependency>
+    <!-- Not hkdfguard-native: it needs Java 25, and this starter targets Java 21 like the rest of
+         the core. Its NativeCryptoProviderFactory is created by name when the application adds
+         it; without it the managed factory is used, which can't open key files. -->
 
     <dependency>
       <groupId>org.springframework.boot</groupId>
