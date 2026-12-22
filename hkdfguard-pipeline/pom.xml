@@ -58,7 +58,7 @@
     </dependency>
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
+      <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
       <scope>test</scope>
     </dependency>
   </dependencies>

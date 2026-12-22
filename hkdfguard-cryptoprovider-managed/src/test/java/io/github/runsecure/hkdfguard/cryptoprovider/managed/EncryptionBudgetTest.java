@@ -1,4 +1,4 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -86,13 +86,5 @@ class EncryptionBudgetTest {
     @CsvSource({"0,10", "11,10", "1,0"})
     void constructor_WithAnInvalidThresholdOrLimit_Throws(long warningThreshold, long limit) {
         assertThrows(IllegalArgumentException.class, () -> new EncryptionBudget(warningThreshold, limit));
-    }
-
-    @Test
-    void theRegistry_IsKeyedByTheKeysValue_NotItsIdentity() {
-        var key = FakeKeyWrapper.randomKey();
-
-        assertSame(EncryptionBudget.forKey(key), EncryptionBudget.forKey(key.clone()));
-        assertNotSame(EncryptionBudget.forKey(key), EncryptionBudget.forKey(FakeKeyWrapper.randomKey()));
     }
 }

@@ -23,7 +23,7 @@
     <!-- Tests build real rings of AES-256-GCM keys from applied options. -->
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
+      <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
       <scope>test</scope>
     </dependency>
   </dependencies>

@@ -66,7 +66,7 @@
     <!-- End-to-end tests only: a crypto provider revealing its DEK through the KMS wrapper. -->
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
+      <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
       <scope>test</scope>
     </dependency>
     <!-- WindowsTempDirectory, for the Windows real-file tests. -->

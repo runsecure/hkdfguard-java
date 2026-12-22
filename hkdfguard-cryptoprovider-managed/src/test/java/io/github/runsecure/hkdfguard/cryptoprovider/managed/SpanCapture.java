@@ -1,4 +1,4 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.opentelemetry.sdk.OpenTelemetrySdk;

@@ -1,5 +1,6 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -20,7 +21,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-class AesGcmCryptoSessionTest {
+class AeadCryptoSessionTest {
     private static final HexFormat HEX = HexFormat.of();
 
     private static byte[] utf8(String s) {
@@ -29,7 +30,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void encryptDecrypt_RoundTrips() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
 
             var written = cipher.encrypt(utf8("hello world"), encrypted);
@@ -43,7 +44,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void encryptDecrypt_RoundTrips_WithAad() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             cipher.encrypt(utf8("hello world"), utf8("context"), encrypted);
 
@@ -67,7 +68,7 @@ class AesGcmCryptoSessionTest {
                 + "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662"
                 + "76fc6ece0f4e1768cddf8853bb2d551b");
 
-        try (var cipher = new AesGcmCryptoSession(key)) {
+        try (var cipher = TestKeys.aesGcm(key)) {
             var decrypted = new byte[plaintext.length];
             assertEquals(plaintext.length, cipher.decrypt(stored, aad, decrypted));
             assertArrayEquals(plaintext, decrypted);
@@ -76,7 +77,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void decrypt_WithWrongAad_ThrowsAndLeavesNoPlaintextBehind() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             cipher.encrypt(utf8("hello world"), utf8("correct-aad"), encrypted);
 
@@ -88,7 +89,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void decrypt_WithTamperedCiphertext_Throws() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             cipher.encrypt(utf8("hello world"), encrypted);
             encrypted[15] ^= (byte) 0xFF;
@@ -99,23 +100,23 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void encrypt_WithTooSmallResultBuffer_Throws() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             assertThrows(IllegalArgumentException.class, () -> cipher.encrypt(utf8("hello world"), new byte[11]));
         }
     }
 
     @Test
     void decrypt_WithTooShortOrEmptyCiphertext_Throws() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             assertThrows(IllegalArgumentException.class, () -> cipher.decrypt(new byte[10], new byte[4]));
-            assertThrows(IllegalArgumentException.class, () -> cipher.decrypt(Arrays.copyOf(FakeKeyWrapper.randomKey(), 10), new byte[4]));
+            assertThrows(IllegalArgumentException.class, () -> cipher.decrypt(Arrays.copyOf(TestKeys.randomKey(), 10), new byte[4]));
             assertThrows(IllegalArgumentException.class, () -> cipher.decrypt(new byte[0], new byte[4]));
         }
     }
 
     @Test
     void decrypt_WithTooSmallResultBuffer_Throws() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             cipher.encrypt(utf8("hello world"), encrypted);
 
@@ -125,13 +126,13 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void constructor_WithInvalidKeySizeOrAllZeroKey_Throws() {
-        assertThrows(IllegalArgumentException.class, () -> new AesGcmCryptoSession(new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
-        assertThrows(IllegalArgumentException.class, () -> new AesGcmCryptoSession(new byte[32]));
+        assertThrows(IllegalArgumentException.class, () -> TestKeys.aesGcm(new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+        assertThrows(IllegalArgumentException.class, () -> TestKeys.aesGcm(new byte[32]));
     }
 
     @Test
     void encrypt_WithAllZeroPlaintext_RoundTrips() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             var written = cipher.encrypt(new byte[11], encrypted);
 
@@ -143,7 +144,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void encrypt_WithEmptyPlaintext_RoundTripsToAnAuthenticatedEmptyMessage() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[28];
 
             assertEquals(28, cipher.encrypt(new byte[0], utf8("aad"), encrypted));
@@ -154,8 +155,8 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void close_ZeroesTheKey() {
-        var key = FakeKeyWrapper.randomKey();
-        var cipher = new AesGcmCryptoSession(key);
+        var key = TestKeys.randomKey();
+        var cipher = TestKeys.aesGcm(key);
 
         cipher.close();
 
@@ -164,7 +165,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void close_ThenEncrypt_Throws() {
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey());
+        var cipher = TestKeys.aesGcm(TestKeys.randomKey());
         cipher.close();
 
         assertThrows(IllegalStateException.class, () -> cipher.encrypt(utf8("hello"), new byte[33]));
@@ -172,7 +173,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void sequentialOperations_ReuseTheOneCipherInstance() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             var decrypted = new byte[11];
 
@@ -188,7 +189,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void rent_WhenNoInstanceIsIdle_BuildsAnotherAndReturnPoolsIt() {
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var first = cipher.rent();
             var second = cipher.rent();
 
@@ -212,7 +213,7 @@ class AesGcmCryptoSessionTest {
         var start = new CountDownLatch(1);
         var threads = new ArrayList<Thread>();
 
-        try (var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             for (var w = 0; w < workers; w++) {
                 final int worker = w;
                 threads.add(Thread.ofPlatform().start(() -> {
@@ -250,7 +251,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void close_WhileAnInstanceIsRented_ReleasesItOnReturnInsteadOfPoolingIt() {
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey());
+        var cipher = TestKeys.aesGcm(TestKeys.randomKey());
         var rented = cipher.rent();
 
         cipher.close();
@@ -264,7 +265,7 @@ class AesGcmCryptoSessionTest {
     @Test
     void tryEncrypt_OnAClosedSession_ReturnsMinusOne_LeavingPlaintextAndTheCountUntouched() {
         var budget = new EncryptionBudget();
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey(), budget, null);
+        var cipher = AeadCryptoSession.create(AeadAlgorithm.AES_256_GCM, TestKeys.randomKey(), budget, null);
         cipher.close();
         var plaintext = utf8("still here");
 
@@ -276,7 +277,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void encrypt_OnAClosedSession_Throws_AndStillZeroesThePlaintext() {
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey());
+        var cipher = TestKeys.aesGcm(TestKeys.randomKey());
         cipher.close();
         var plaintext = utf8("secret");
 
@@ -287,7 +288,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void tryDecrypt_OnAClosedSession_ReturnsMinusOne_AndDecryptThrows() {
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey());
+        var cipher = TestKeys.aesGcm(TestKeys.randomKey());
         var ciphertext = new byte[4 + 28];
         cipher.encrypt(utf8("abcd"), ciphertext);
         cipher.close();
@@ -298,7 +299,7 @@ class AesGcmCryptoSessionTest {
 
     @Test
     void close_Twice_IsSafe() {
-        var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey());
+        var cipher = TestKeys.aesGcm(TestKeys.randomKey());
 
         cipher.close();
         cipher.close();
@@ -311,7 +312,7 @@ class AesGcmCryptoSessionTest {
     void encryptDecrypt_WithSensitiveLoggingEnabled_StillRoundTrips() {
         var original = HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.isSensitiveLoggingEnabled();
         HkdfGuardTelemetry.CRYPTO_PROVIDER_AES_GCM256.setSensitiveLoggingEnabled(true);
-        try (var capture = new SpanCapture(); var cipher = new AesGcmCryptoSession(FakeKeyWrapper.randomKey())) {
+        try (var capture = new SpanCapture(); var cipher = TestKeys.aesGcm(TestKeys.randomKey())) {
             var encrypted = new byte[11 + 28];
             var written = cipher.encrypt(utf8("hello world"), utf8("aad"), encrypted);
 

@@ -1,4 +1,4 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.fail;

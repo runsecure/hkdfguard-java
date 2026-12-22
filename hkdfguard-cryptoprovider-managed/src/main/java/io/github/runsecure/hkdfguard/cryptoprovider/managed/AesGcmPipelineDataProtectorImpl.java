@@ -1,8 +1,9 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -21,7 +22,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * AES-256-GCM {@link PipelineDataProtector}: generates a random 32-byte key in memory at
- * construction and drives a single {@link AesGcmCryptoSession} around it for its whole lifetime -
+ * construction and drives a single {@link AeadCryptoSession} around it for its whole lifetime -
  * no key wrapper, no key ring, no refresh. Each encrypt/decrypt binds the secret identifier as AAD
  * (via {@link ProtectedConfigurationPurpose}); output is formatted via the supplied
  * {@link EncryptedFormatProvider} and tagged with {@code keyVersion}. close zeroes the key and its
@@ -40,7 +41,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
     private final EncryptionBudget budget;
     private final Object gate = new Object();
     private char[] base64;
-    private volatile AesGcmCryptoSession session;
+    private volatile AeadCryptoSession session;
 
     /**
      * @param formatProvider formats/parses the protected values, e.g. DefaultFormatProviderImpl
@@ -59,14 +60,15 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
     AesGcmPipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, byte[] key, EncryptionBudget budget) {
         this.formatProvider = Objects.requireNonNull(formatProvider, "formatProvider");
         this.keyVersion = keyVersion;
-        this.session = new AesGcmCryptoSession(key, budget, null);
+        // AES-256-GCM is keyed by the DEK itself, so the session's key is this array; close zeroes it.
+        this.session = AeadCryptoSession.create(AeadAlgorithm.AES_256_GCM, key, budget, null);
         this.key = key;
         this.budget = budget;
     }
 
     private static byte[] newKey() {
         var key = new byte[KEY_LENGTH];
-        AesGcmCryptoSession.RANDOM.nextBytes(key);
+        AeadCryptoSession.RANDOM.nextBytes(key);
         return key;
     }
 
@@ -87,7 +89,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         return keyVersion;
     }
 
-    /** Encryptions performed under this key so far - see {@link AesGcmCryptoProviderImpl#MAX_ENCRYPTIONS_PER_KEY}. */
+    /** Encryptions performed under this key so far; the key refuses to encrypt past 2^31. */
     public long getEncryptionCount() {
         return budget.getCount();
     }
@@ -181,9 +183,12 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
                 var aad = ProtectedConfigurationPurpose.aadFor(secretIdentifier);
                 var plaintextBytes = Utf8Utility.encode(plaintext);
                 try {
-                    var ciphertext = new byte[AesGcmCryptoSession.NONCE_SIZE + plaintextBytes.length + AesGcmCryptoSession.TAG_SIZE];
-                    current.encrypt(plaintextBytes, aad, ciphertext);
-                    return formatProvider.format(new KeyTrackingValue(keyVersion, ciphertext));
+                    // The value form (AeadValue): what follows enc::v<n>:: in the stored string.
+                    var value = new byte[AeadValue.getLength(plaintextBytes.length)];
+                    var written = AeadValueCodec.trySeal(current, plaintextBytes, aad, value);
+                    if (written < 0)
+                        throw new IllegalStateException("This pipeline data protector has been closed.");
+                    return formatProvider.format(keyVersion, value, written);
                 } finally {
                     ArrayUtility.zeroMemory(plaintextBytes);
                 }
@@ -215,8 +220,13 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
                 if (value.keyVersion() != keyVersion)
                     throw new NoSuchElementException("No key is registered for version " + value.keyVersion() + ".");
 
-                // AEAD ciphertext is always longer than the plaintext it encloses.
-                return Utf8Utility.decodeWritten(value.value().length, bytes -> current.decrypt(value.value(), aad, bytes), result);
+                // The value's length bounds the plaintext it encloses (AeadValue.getMaxPlaintextLength).
+                return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(value.value().length), bytes -> {
+                    var written = AeadValueCodec.tryOpen(current, value.value(), aad, bytes);
+                    if (written < 0)
+                        throw new IllegalStateException("This pipeline data protector has been closed.");
+                    return written;
+                }, result);
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -229,7 +239,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         return formatProvider.getMaxDecryptedLength(encrypted);
     }
 
-    private AesGcmCryptoSession session() {
+    private AeadCryptoSession session() {
         var current = session;
         if (current == null)
             throw new IllegalStateException("This pipeline data protector has been closed.");

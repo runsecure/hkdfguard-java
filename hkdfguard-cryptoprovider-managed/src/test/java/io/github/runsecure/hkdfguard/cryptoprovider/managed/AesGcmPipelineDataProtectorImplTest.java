@@ -1,4 +1,4 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -220,7 +220,7 @@ class AesGcmPipelineDataProtectorImplTest {
 
     @Test
     void getKeyAsBase64_EncodesTheKey_AsAReadOnlyViewOfOneBuffer() {
-        var key = FakeKeyWrapper.randomKey();
+        var key = TestKeys.randomKey();
         try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone())) {
             var first = protector.getKeyAsBase64();
             var second = protector.getKeyAsBase64();
@@ -246,7 +246,7 @@ class AesGcmPipelineDataProtectorImplTest {
 
     @Test
     void writeDekAsync_WritesTheBase64KeyAsAscii_WithoutALineEnding_AndLeavesTheStreamOpen() throws Exception {
-        var key = FakeKeyWrapper.randomKey();
+        var key = TestKeys.randomKey();
         try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone());
              var stdin = new RecordingStream()) {
             protector.writeDekAsync(stdin).get(10, TimeUnit.SECONDS);
@@ -346,7 +346,7 @@ class AesGcmPipelineDataProtectorImplTest {
     @Test
     void encrypt_CountsAgainstTheKeysBudgetAndStopsAtTheLimit() {
         try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION,
-                FakeKeyWrapper.randomKey(), new EncryptionBudget(1, 2))) {
+                TestKeys.randomKey(), new EncryptionBudget(1, 2))) {
             var formatted = protector.encrypt("one", ID);
             protector.encrypt("two", ID);
 
@@ -358,7 +358,7 @@ class AesGcmPipelineDataProtectorImplTest {
 
     @Test
     void close_ZeroesTheKeyAndItsBase64Form() {
-        var key = FakeKeyWrapper.randomKey();
+        var key = TestKeys.randomKey();
         var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key);
         protector.getKeyAsBase64();
         var base64 = protector.base64Buffer();

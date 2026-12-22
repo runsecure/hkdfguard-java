@@ -153,7 +153,8 @@ public final class AeadValue {
      * nonce ‖ ciphertext ‖ tag, at the start of {@code sealed}. A value that isn't canonical
      * ({@link #isCanonical(byte[])}) is refused before anything is written.
      *
-     * @param sealed at least {@code length / 4 * 3} bytes
+     * @param sealed at least the sealed message's length: {@code length / 4 * 3}, less one byte
+     *               for each '=' of padding
      * @return the sealed message's length, or -1 if the value isn't canonical, sealed untouched
      * @throws IllegalArgumentException sealed is too small
      */
@@ -161,11 +162,12 @@ public final class AeadValue {
         Objects.requireNonNull(sealed, "sealed");
         if (!isCanonical(value, offset, length))
             return -1;
-        if (sealed.length < length / 4 * 3)
+        var end = offset + length;
+        var padding = value[end - 1] != '=' ? 0 : value[end - 2] == '=' ? 2 : 1;
+        if (sealed.length < length / 4 * 3 - padding)
             throw new IllegalArgumentException("Destination too small.");
 
         var out = 0;
-        var end = offset + length;
         for (var i = offset; i < end; i += 4) {
             var a = sextet(value[i]);
             var b = sextet(value[i + 1]);

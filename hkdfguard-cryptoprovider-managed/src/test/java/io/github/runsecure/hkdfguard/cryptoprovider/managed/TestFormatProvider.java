@@ -1,9 +1,10 @@
-package io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256;
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
 
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import java.util.Base64;
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
+import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
 /**
@@ -15,8 +16,8 @@ final class TestFormatProvider implements EncryptedFormatProvider {
     private static final Pattern FORMAT = Pattern.compile("enc::v(-?\\d+)::([A-Za-z0-9+/]*={0,2})");
 
     @Override
-    public String format(KeyTrackingValue value) {
-        return "enc::v" + value.keyVersion() + "::" + Base64.getEncoder().encodeToString(value.value());
+    public String format(int keyVersion, byte[] value, int length) {
+        return "enc::v" + keyVersion + "::" + new String(value, 0, length, StandardCharsets.US_ASCII);
     }
 
     @Override
@@ -24,11 +25,11 @@ final class TestFormatProvider implements EncryptedFormatProvider {
         var match = FORMAT.matcher(encrypted);
         if (!match.matches())
             throw new EncryptedFormatException("Invalid encrypted format.");
-        return new KeyTrackingValue(Integer.parseInt(match.group(1)), Base64.getDecoder().decode(match.group(2)));
+        return new KeyTrackingValue(Integer.parseInt(match.group(1)), match.group(2).getBytes(StandardCharsets.US_ASCII));
     }
 
     @Override
     public int getMaxDecryptedLength(CharSequence encrypted) {
-        return parse(encrypted).value().length;
+        return AeadValue.getMaxPlaintextLength(parse(encrypted).value().length);
     }
 }
