@@ -65,7 +65,7 @@ import org.slf4j.LoggerFactory;
  * <p>
  * <b>Every value is bound to its name.</b> A member's value must be encrypted with the purpose
  * {@link ProtectedConfigurationPurpose#forKey ProtectedConfigurationPurpose.forKey(name)} - as
- * {@code AesGcmPipelineDataProtectorImpl.encrypt(value, name)} writes it - and a value moved under
+ * {@code PipelineDataProtectorImpl.encrypt(value, name)} writes it - and a value moved under
  * any other name fails authentication. The file is delivered as one, so it is loaded as one: a
  * value that fails authentication, or names a key version the ring doesn't hold, fails the whole
  * load with a {@link CryptographicException} or {@link NoSuchElementException}, and nothing is

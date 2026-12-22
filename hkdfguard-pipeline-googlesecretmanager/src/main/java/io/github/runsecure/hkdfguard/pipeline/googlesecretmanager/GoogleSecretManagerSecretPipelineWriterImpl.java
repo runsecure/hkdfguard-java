@@ -40,12 +40,16 @@ import java.util.zip.CRC32C;
  * It is independent of hkdfguard-cache-googlesecretmanager's runtime cache, and of any key ring, with
  * its own client. Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
  * <pre>{@code
- * try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+ * try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3,
+ *             AeadAlgorithm.AES_256_GCM); // or AeadAlgorithm.CHACHA20_POLY1305
  *         var writer = GoogleSecretManagerSecretPipelineWriterImpl.create("my-project", protector,
  *                 List.of("db-login#username", "db-login#password", "api-key"))) {
  *     writer.pullSecretsAsync().join();
  *     writer.writeProtectedSecretFiles(Path.of("C:\\HkdfGuardSecrets\\myapp"));
- *     // Then hand protector.getKeyAsBase64() to the wrap tool, and register the key at version 3.
+ *     // Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+ *     // for signed delivery - with protector.writeDekAsync(stdin).join(), and deploy the host's
+ *     // key file entry with it: version 3, the key file's path, and protector.getAlgorithm().
+ *     // The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
  * }
  * }</pre>
  * <p>

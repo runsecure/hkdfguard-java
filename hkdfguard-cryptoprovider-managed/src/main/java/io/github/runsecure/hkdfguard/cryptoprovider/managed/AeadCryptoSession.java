@@ -28,7 +28,7 @@ import org.slf4j.Logger;
 /**
  * An AEAD cipher - AES-256-GCM or ChaCha20-Poly1305 - bound to a single 32-byte key, supplied once
  * at construction. Meant to be held for a while - by {@link InMemoryCryptoProvider} or
- * {@link AesGcmPipelineDataProtectorImpl} for its whole lifetime - and closed (releasing every
+ * {@link PipelineDataProtectorImpl} for its whole lifetime - and closed (releasing every
  * cipher instance and zeroing the key) once no longer needed, rather than rebuilt per operation.
  * {@link #create} builds one from a DEK: AES-256-GCM keyed by the DEK itself, ChaCha20-Poly1305 by
  * K_chacha derived from it (native §3.2, {@link AeadKeys}), the DEK then zeroed.

@@ -7,7 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
 import io.github.runsecure.hkdfguard.cache.jsonsecretsfile.JsonSecretsFileReadOnlyCacheImplTest.InMemoryWriter;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
@@ -38,7 +38,7 @@ class PipelineInteropTest {
     private static final Map<String, String> SECRETS = secrets();
 
     private TrustedTempDirectory dir;
-    private AesGcmPipelineDataProtectorImpl protector;
+    private PipelineDataProtectorImpl protector;
     private InMemoryWriter writer;
     private KeyRingImpl ring;
 
@@ -56,7 +56,7 @@ class PipelineInteropTest {
     @BeforeEach
     void pull() throws Exception {
         dir = new TrustedTempDirectory();
-        protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
+        protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
         writer = new InMemoryWriter(protector, SECRETS);
         writer.pullSecretsAsync().get(10, TimeUnit.SECONDS);
 

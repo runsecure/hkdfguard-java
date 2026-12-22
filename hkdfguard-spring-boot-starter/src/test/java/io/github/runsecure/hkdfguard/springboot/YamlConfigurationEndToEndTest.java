@@ -7,7 +7,7 @@ import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.TestKekFactory;
 import java.io.IOException;
@@ -43,7 +43,7 @@ import org.yaml.snakeyaml.Yaml;
  * End to end, from a deployment pipeline encrypting configuration to a Spring Boot application
  * decrypting it, with real files in between:
  * <ol>
- * <li>Pipeline: random secrets are encrypted with {@link AesGcmPipelineDataProtectorImpl}, each
+ * <li>Pipeline: random secrets are encrypted with {@link PipelineDataProtectorImpl}, each
  * bound to its own canonical property name, and written into a nested {@code application.yml}
  * alongside plain settings and the {@code hkdfguard.*} settings themselves. The pipeline's key is
  * then wrapped under the deployment's KEK ({@link TestKekFactory}, standing in for the native
@@ -124,7 +124,7 @@ class YamlConfigurationEndToEndTest {
     @Test
     void aSecretOverriddenByAnEnvironmentVariable_DecryptsByThePropertyName() {
         var kek = new TestKekFactory();
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
+        try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
             var deployment = writeDeployment(protector, kek, Map.of("connection-strings.admin", "from-the-file"));
             // The same pipeline run encrypts the override, so it is under the deployment's key and
             // bound to the property name - Spring maps CONNECTION_STRINGS_ADMIN to that name.
@@ -211,7 +211,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void aPipelineSecretTooLargeForTheFormat_IsRefusedAtEncryptTime() {
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
+        try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
             // ~4 KB of plaintext can't fit in a 4096-character formatted value.
             assertThatThrownBy(() -> protector.encrypt("x".repeat(4000), "certificates.too-large")).isInstanceOf(IllegalArgumentException.class);
         }
@@ -219,7 +219,7 @@ class YamlConfigurationEndToEndTest {
 
     @Test
     void withoutAKeyRing_ThereIsNoProtectedEnvironment() {
-        new ApplicationContextRunner()
+        TestContextRunners.withoutProcessEnvironment()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                         HkdfGuardEncryptedConfigurationAutoConfiguration.class))
                 .withClassLoader(new FilteredClassLoader("io.github.runsecure.hkdfguard.nativelib"))
@@ -243,12 +243,12 @@ class YamlConfigurationEndToEndTest {
      * property name; write the YAML; wrap the key under the KEK into a key file.
      */
     private Deployment runPipeline(int seed, TestKekFactory kek) {
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
+        try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), KEY_VERSION)) {
             return writeDeployment(protector, kek, generateSecrets(new Random(seed)));
         }
     }
 
-    private Deployment writeDeployment(AesGcmPipelineDataProtectorImpl protector, TestKekFactory kek, Map<String, String> secrets) {
+    private Deployment writeDeployment(PipelineDataProtectorImpl protector, TestKekFactory kek, Map<String, String> secrets) {
         try {
             var run = UUID.randomUUID().toString().replace("-", "");
             var configuration = directory.resolve("application." + run + ".yml");
@@ -278,7 +278,7 @@ class YamlConfigurationEndToEndTest {
 
     /** The application: Spring loads the YAML and the starter builds the ring from it. */
     private static ApplicationContextRunner runner(Deployment deployment, TestKekFactory kek) {
-        return new ApplicationContextRunner()
+        return TestContextRunners.withoutProcessEnvironment()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                         HkdfGuardEncryptedConfigurationAutoConfiguration.class))
                 .withBean(CryptoProviderFactory.class, () -> kek)

@@ -28,12 +28,16 @@ import java.util.Objects;
  * var builder = new SecretClientBuilder()
  *         .vaultUrl("https://myvault.vault.azure.net/")
  *         .credential(new DefaultAzureCredentialBuilder().build());
- * try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+ * try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3,
+ *             AeadAlgorithm.AES_256_GCM); // or AeadAlgorithm.CHACHA20_POLY1305
  *         var writer = new AzureKeyVaultSecretPipelineWriterImpl(builder, protector,
  *                 List.of("Db-Login#username", "Db-Login#password", "Api-Key"))) {
  *     writer.pullSecretsAsync().join();
  *     writer.writeProtectedSecretFiles(Path.of("C:\\HkdfGuardSecrets\\myapp"));
- *     // Then hand protector.getKeyAsBase64() to the wrap tool, and register the key at version 3.
+ *     // Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+ *     // for signed delivery - with protector.writeDekAsync(stdin).join(), and deploy the host's
+ *     // key file entry with it: version 3, the key file's path, and protector.getAlgorithm().
+ *     // The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
  * }
  * }</pre>
  * <p>

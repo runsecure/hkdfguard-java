@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
@@ -34,18 +35,19 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-class AesGcmPipelineDataProtectorImplTest {
+class PipelineDataProtectorImplTest {
     private static final String ID = "Pipeline:Secret";
     private static final int VERSION = 3;
 
-    private static AesGcmPipelineDataProtectorImpl create() {
+    private static PipelineDataProtectorImpl create() {
         return create(VERSION);
     }
 
-    private static AesGcmPipelineDataProtectorImpl create(int version) {
-        return new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), version);
+    private static PipelineDataProtectorImpl create(int version) {
+        return new PipelineDataProtectorImpl(new TestFormatProvider(), version);
     }
 
     private static String decrypt(PipelineDataProtector protector, String formatted, String secretIdentifier) {
@@ -204,7 +206,7 @@ class AesGcmPipelineDataProtectorImplTest {
     @Test
     void getKeyAsBase64_EncodesTheKey_AsAReadOnlyViewOfOneBuffer() {
         var key = TestKeys.randomKey();
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone())) {
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone(), AeadAlgorithm.AES_256_GCM)) {
             var first = protector.getKeyAsBase64();
             var second = protector.getKeyAsBase64();
 
@@ -221,7 +223,7 @@ class AesGcmPipelineDataProtectorImplTest {
             var formatted = pipeline.encrypt("hello", ID);
             var key = Base64.getDecoder().decode(pipeline.getKeyAsBase64().toString());
 
-            try (var reader = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key)) {
+            try (var reader = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key, AeadAlgorithm.AES_256_GCM)) {
                 assertEquals("hello", decrypt(reader, formatted, ID));
             }
         }
@@ -230,7 +232,7 @@ class AesGcmPipelineDataProtectorImplTest {
     @Test
     void writeDekAsync_WritesTheBase64KeyAsAscii_WithoutALineEnding_AndLeavesTheStreamOpen() throws Exception {
         var key = TestKeys.randomKey();
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone());
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key.clone(), AeadAlgorithm.AES_256_GCM);
              var stdin = new RecordingStream()) {
             protector.writeDekAsync(stdin).get(10, TimeUnit.SECONDS);
 
@@ -328,8 +330,8 @@ class AesGcmPipelineDataProtectorImplTest {
 
     @Test
     void encrypt_CountsAgainstTheKeysBudgetAndStopsAtTheLimit() {
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION,
-                TestKeys.randomKey(), new EncryptionBudget(1, 2))) {
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION,
+                TestKeys.randomKey(), AeadAlgorithm.AES_256_GCM, new EncryptionBudget(1, 2))) {
             var formatted = protector.encrypt("one", ID);
             protector.encrypt("two", ID);
 
@@ -342,7 +344,7 @@ class AesGcmPipelineDataProtectorImplTest {
     @Test
     void close_ZeroesTheKeyAndItsBase64Form() {
         var key = TestKeys.randomKey();
-        var protector = new AesGcmPipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key);
+        var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, key, AeadAlgorithm.AES_256_GCM);
         protector.getKeyAsBase64();
         var base64 = protector.base64Buffer();
 
@@ -373,7 +375,7 @@ class AesGcmPipelineDataProtectorImplTest {
 
     @Test
     void constructor_WithNullFormatProvider_Throws() {
-        assertThrows(NullPointerException.class, () -> new AesGcmPipelineDataProtectorImpl(null, VERSION));
+        assertThrows(NullPointerException.class, () -> new PipelineDataProtectorImpl(null, VERSION));
     }
 
     @Test
@@ -386,5 +388,158 @@ class AesGcmPipelineDataProtectorImplTest {
             assertEquals(12 + "héllo".getBytes(StandardCharsets.UTF_8).length + 16, java.util.Base64.getDecoder().decode(value).length);
             assertTrue(io.github.runsecure.hkdfguard.abstractions.AeadValue.isCanonical(value));
         }
+    }
+
+    // --- Each algorithm (spec §9.1) -------------------------------------------------------------
+
+    @Test
+    void theDefaultAlgorithm_IsAes256Gcm() {
+        try (var protector = create()) {
+            assertEquals(AeadAlgorithm.AES_256_GCM, protector.getAlgorithm());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void eachAlgorithm_RoundTrips(AeadAlgorithm algorithm) {
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, algorithm)) {
+            var formatted = protector.encrypt("hello, pipeline", ID);
+
+            assertEquals(algorithm, protector.getAlgorithm());
+            assertTrue(formatted.startsWith("enc::v3::"), formatted);
+            assertEquals("hello, pipeline", decrypt(protector, formatted, ID));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void eachAlgorithmsValues_OpenUnderAProviderOverTheDek_WithTheSameAlgorithmOnly(AeadAlgorithm algorithm) {
+        try (var pipeline = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, algorithm)) {
+            var value = new TestFormatProvider().parse(pipeline.encrypt("hello", ID)).value();
+            var dek = Base64.getDecoder().decode(pipeline.getKeyAsBase64().toString());
+            var aad = io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose.aadFor(ID);
+
+            try (var host = InMemoryCryptoProvider.fromDek(algorithm, dek.clone());
+                 var misconfigured = InMemoryCryptoProvider.fromDek(other(algorithm), dek)) {
+                var result = new byte[host.getMaxPlaintextLength(value.length)];
+                var written = host.decrypt(value, aad, result);
+                assertEquals("hello", new String(result, 0, written, StandardCharsets.UTF_8));
+                assertThrows(AuthenticationTagMismatchException.class,
+                        () -> misconfigured.decrypt(value, aad, new byte[result.length]));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void eachAlgorithm_ReadsAProvidersValues(AeadAlgorithm algorithm) {
+        var dek = TestKeys.randomKey();
+        var aad = io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose.aadFor(ID);
+        var plaintext = "from the host".getBytes(StandardCharsets.UTF_8);
+        try (var host = InMemoryCryptoProvider.fromDek(algorithm, dek.clone());
+             var pipeline = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, dek, algorithm)) {
+            var value = new byte[host.getValueBufferLength(plaintext.length)];
+            var written = host.encrypt(plaintext.clone(), aad, value);
+            var formatted = new TestFormatProvider().format(VERSION, value, written);
+
+            assertEquals("from the host", decrypt(pipeline, formatted, ID));
+        }
+    }
+
+    @Test
+    void chaCha20Poly1305_KeysItsSessionWithTheVectorsKChacha() {
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, AeadVectorTest.dek(),
+                AeadAlgorithm.CHACHA20_POLY1305)) {
+            assertArrayEquals(AeadVectorTest.chaChaKey(), protector.sessionKey());
+            assertArrayEquals(AeadVectorTest.dek(), protector.key(), "the DEK itself is kept, to hand over");
+        }
+    }
+
+    @Test
+    void chaCha20Poly1305_HandsOverTheDek_NeverItsDerivedKey() throws Exception {
+        var dek = TestKeys.randomKey();
+        var kChacha = new byte[32];
+        AeadKeys.deriveChaCha20Poly1305Key(dek, kChacha);
+        try (var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, dek.clone(),
+                AeadAlgorithm.CHACHA20_POLY1305);
+             var stdin = new RecordingStream()) {
+            protector.writeDekAsync(stdin).get(10, TimeUnit.SECONDS);
+
+            assertArrayEquals(kChacha, protector.sessionKey()); // the session holds K_chacha...
+            assertArrayEquals(Base64.getEncoder().encode(dek), stdin.toByteArray()); // ...and hands over the DEK
+            assertEquals(Base64.getEncoder().encodeToString(dek), protector.getKeyAsBase64().toString());
+            assertNotEquals(Base64.getEncoder().encodeToString(kChacha), protector.getKeyAsBase64().toString());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void close_ZeroesTheDek_TheSessionKey_AndTheBase64Buffer(AeadAlgorithm algorithm) {
+        var protector = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, algorithm);
+        protector.getKeyAsBase64();
+        var dek = protector.key();
+        var sessionKey = protector.sessionKey();
+        var base64 = protector.base64Buffer();
+        assertFalse(Arrays.equals(new byte[32], dek));
+        assertFalse(Arrays.equals(new byte[32], sessionKey));
+
+        protector.close();
+
+        assertArrayEquals(new byte[32], dek);
+        assertArrayEquals(new byte[32], sessionKey);
+        assertArrayEquals(new char[base64.length], base64);
+    }
+
+    @Test
+    void aNullAlgorithm_IsRefused_AndTheDekZeroed() {
+        assertThrows(NullPointerException.class,
+                () -> new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, (AeadAlgorithm) null));
+        var dek = TestKeys.randomKey();
+        assertThrows(NullPointerException.class, () -> new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, dek, null));
+        assertArrayEquals(new byte[32], dek);
+    }
+
+    @Test
+    void thePublicSurface_OffersNoWayToSupplyADek() {
+        var type = PipelineDataProtectorImpl.class;
+        var constructors = Arrays.stream(type.getConstructors())
+                .map(c -> Arrays.asList(c.getParameterTypes()))
+                .collect(Collectors.toSet());
+        assertEquals(java.util.Set.of(
+                java.util.List.of(io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider.class, int.class),
+                java.util.List.of(io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider.class, int.class, AeadAlgorithm.class)),
+                constructors);
+
+        // No public method takes key material: nothing byte-shaped goes in. decrypt's result is the
+        // one char[], an output; plaintext and values arrive as CharSequence, never a key.
+        var keyShaped = java.util.List.of(byte[].class, java.nio.ByteBuffer.class, String.class, char[].class,
+                CharBuffer.class, java.io.InputStream.class);
+        for (var method : type.getMethods()) {
+            if (method.getDeclaringClass() == Object.class)
+                continue;
+            var parameters = method.getParameterTypes();
+            for (var i = 0; i < parameters.length; i++) {
+                var decryptResult = method.getName().equals("decrypt") && i == 2 && parameters[i] == char[].class;
+                if (!decryptResult)
+                    assertFalse(keyShaped.contains(parameters[i]), method + " parameter " + i + " could take a DEK.");
+            }
+        }
+        // No setters, and no public fields.
+        assertTrue(Arrays.stream(type.getMethods()).noneMatch(m -> m.getName().startsWith("set")));
+        assertEquals(0, type.getFields().length);
+    }
+
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void twoProtectors_NeverShareADek(AeadAlgorithm algorithm) {
+        try (var first = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, algorithm);
+             var second = new PipelineDataProtectorImpl(new TestFormatProvider(), VERSION, algorithm)) {
+            assertNotEquals(first.getKeyAsBase64().toString(), second.getKeyAsBase64().toString());
+            assertThrows(AuthenticationTagMismatchException.class, () -> second.decrypt(first.encrypt("x", ID), ID, new char[16]));
+        }
+    }
+
+    private static AeadAlgorithm other(AeadAlgorithm algorithm) {
+        return algorithm == AeadAlgorithm.AES_256_GCM ? AeadAlgorithm.CHACHA20_POLY1305 : AeadAlgorithm.AES_256_GCM;
     }
 }

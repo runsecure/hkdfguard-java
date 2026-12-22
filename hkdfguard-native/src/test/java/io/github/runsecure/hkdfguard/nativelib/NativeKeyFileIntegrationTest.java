@@ -47,7 +47,7 @@ import org.junit.jupiter.api.Test;
  * file root. The library keeps a key file's session until its idle timeout, and a process may hold
  * only the policy's max_sessions (by default 8) at once, so the class opens four key files
  * successfully in all - a fresh DEK and the vectors' DEK, under each algorithm - plus one in the
- * pipeline test.
+ * pipeline test for each algorithm.
  */
 class NativeKeyFileIntegrationTest {
     private static final List<AeadAlgorithm> ALGORITHMS = List.of(AeadAlgorithm.AES_256_GCM, AeadAlgorithm.CHACHA20_POLY1305);

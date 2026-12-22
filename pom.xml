@@ -560,12 +560,14 @@
         <artifactId>maven-compiler-plugin</artifactId>
         <executions>
           <!-- The shipped libraries build warning-free and stay that way. Excluded: automatic-
-               module warnings (OpenTelemetry's jars are automatic modules). -->
+               module warnings (OpenTelemetry's jars are automatic modules) and the module lint,
+               which on a clean build flags hkdfguard-remote-common's qualified exports to the
+               modules that use it ("module not found"), since those are built after it. -->
           <execution>
             <id>default-compile</id>
             <configuration>
               <compilerArgs>
-                <arg>-Xlint:all,-requires-automatic,-requires-transitive-automatic</arg>
+                <arg>-Xlint:all,-requires-automatic,-requires-transitive-automatic,-module</arg>
                 <arg>-Werror</arg>
               </compilerArgs>
             </configuration>

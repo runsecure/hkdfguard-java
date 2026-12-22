@@ -13,7 +13,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.SecretPipelineWriter;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -51,7 +51,7 @@ import org.junit.jupiter.params.provider.ValueSource;
  */
 public abstract class SecretPipelineWriterContractTest {
     /** The only key in the pipeline: no key ring anywhere. */
-    protected AesGcmPipelineDataProtectorImpl protector;
+    protected PipelineDataProtectorImpl protector;
 
     /** A folder to write to, which doesn't exist until a test makes it. */
     protected Path folder;
@@ -61,7 +61,7 @@ public abstract class SecretPipelineWriterContractTest {
 
     @BeforeEach
     void createProtector() {
-        protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+        protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
         folder = temp.resolve("hkdfguard-pipeline");
     }
 

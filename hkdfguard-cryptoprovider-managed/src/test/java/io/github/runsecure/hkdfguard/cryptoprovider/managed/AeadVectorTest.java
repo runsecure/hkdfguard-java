@@ -148,7 +148,12 @@ class AeadVectorTest {
                 .orElseThrow(() -> new AssertionError("No algorithm " + nativeValue));
     }
 
-    private static byte[] dek() {
+    /** The vectors' K_chacha, for the pipeline protector's test. */
+    static byte[] chaChaKey() {
+        return HEX.parseHex((String) map(VECTORS.get("chachapoly_key")).get("key"));
+    }
+
+    static byte[] dek() {
         return HEX.parseHex((String) VECTORS.get("dek"));
     }
 

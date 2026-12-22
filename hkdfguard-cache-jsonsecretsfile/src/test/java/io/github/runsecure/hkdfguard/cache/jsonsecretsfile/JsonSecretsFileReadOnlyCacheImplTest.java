@@ -15,7 +15,7 @@ import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
@@ -165,7 +165,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
 
     @Test
     void whatAPipelineWrites_DecryptsUnderTheKeyItWraps() throws IOException {
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
+        try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
              var writer = new InMemoryWriter(protector, Map.of("db-password", "pässwörd", "api-key", "key"))) {
             await(writer.pullSecretsAsync());
             writer.writeJsonSecrets(filePath());

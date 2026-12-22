@@ -95,10 +95,20 @@ cause.
 - **Vectors.** `aead-sessions-v1-vectors.json` is copied unedited from
   `hkdfguard-native-linux` (with a note naming its commit) into this module's test
   resources.
-- **`PipelineDataProtector`** (step 3) replaces `AesGcmPipelineDataProtectorImpl`,
-  with `PipelineDataProtector(EncryptedFormatProvider, int keyVersion, AeadAlgorithm)`.
-  No public API takes a DEK. In step 1 it changes only as far as the new `format`
-  requires.
+- **`PipelineDataProtectorImpl`** (step 3, done) replaces `AesGcmPipelineDataProtectorImpl`.
+  The interface in `hkdfguard-abstractions` already holds the name `PipelineDataProtector`, so the
+  class follows this repo's `*Impl` convention instead of .NET's `PipelineDataProtector`. Java has
+  no default arguments, so .NET's one constructor with a defaulted algorithm is two public ones:
+  `(EncryptedFormatProvider, int keyVersion)`, which uses AES-256-GCM, and
+  `(EncryptedFormatProvider, int keyVersion, AeadAlgorithm)`. A reflection test checks these are
+  the only public constructors and that no public method takes key material. The package-private
+  constructor over a known DEK is for tests. `getAlgorithm()` sits on the class, not the interface,
+  as .NET's `Algorithm` does. For ChaCha20-Poly1305 the session holds `K_chacha`, derived from a
+  copy of the DEK; `writeDekAsync` and `getKeyAsBase64` hand over the DEK, never `K_chacha`, and
+  close zeroes the DEK, `K_chacha` and the base64 buffer. The four store writers' examples show
+  the algorithm argument and §9.3's delivery (the DEK to `wrap`/`seal-dek --dek-stdin`, with the
+  version and `getAlgorithm()` deployed as the host's key file entry). The README still names the
+  old class: step 5.
 
 ## 5. Ring (`hkdfguard-dataencryptionkey`), step 1
 
@@ -186,7 +196,7 @@ cause.
 
 ## 8. Steps 3–5
 
-As the spec's §17: the pipeline (`PipelineDataProtector` with both algorithms),
+As the spec's §17: the pipeline (`PipelineDataProtectorImpl` with both algorithms; done, see §4),
 `NativeSecretSource` (with `hkdfguard-systemdcredentials` deleted and
 `options-certificate` moved onto it), then the docs (`deliver-a-dek.md`,
 `protect-a-certificate-password.md`, README, release notes).

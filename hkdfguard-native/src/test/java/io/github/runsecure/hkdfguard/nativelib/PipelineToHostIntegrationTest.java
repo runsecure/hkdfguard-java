@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeKeyFileDirectories;
@@ -15,14 +15,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Pipeline to host, end to end (spec §14.4): a pipeline data protector encrypts a store's secrets
  * and pipes its DEK, through writeDekAsync, to hkdfguard wrap --dek-stdin; a ring over the
  * resulting key file, registered with the protector's version and algorithm, reads every value
- * back. AES-256-GCM only until step 3 gives the pipeline protector ChaCha20-Poly1305. One key file
- * is opened: within max_sessions alongside NativeKeyFileIntegrationTest's four.
+ * back, under each algorithm. Each run opens one key file, two in all: within max_sessions (by
+ * default 8) alongside NativeKeyFileIntegrationTest's four and NativeEndToEndTest's one.
  */
 class PipelineToHostIntegrationTest {
     private static final int KEY_VERSION = 7;
@@ -44,18 +45,22 @@ class PipelineToHostIntegrationTest {
             NativeTestEnvironment.deleteRecursively(keyDirectory);
     }
 
-    @Test
-    void aesGcmValues_ReadBackOnTheHost() throws Exception {
+    @ParameterizedTest
+    @EnumSource(AeadAlgorithm.class)
+    void eachAlgorithmsValues_ReadBackOnTheHost(AeadAlgorithm algorithm) throws Exception {
         var service = NativeHost.assumeKeyFiles();
         NativeHost.assumeTool();
         keyDirectory = NativeKeyFileDirectories.create("hkdfguard-pipeline-");
         var format = new DefaultFormatProviderImpl(64 * 1024);
         var encrypted = new LinkedHashMap<String, String>();
         Path keyFile;
+        AeadAlgorithm deployedAlgorithm;
 
         // The pipeline: no native library, no key ring - only the protector's own DEK.
-        try (var protector = new AesGcmPipelineDataProtectorImpl(format, KEY_VERSION)) {
+        try (var protector = new PipelineDataProtectorImpl(format, KEY_VERSION, algorithm)) {
             SECRETS.forEach((name, secret) -> encrypted.put(name, protector.encrypt(secret, name)));
+            // What the pipeline deploys with the key file: its version and its algorithm (§9.3).
+            deployedAlgorithm = protector.getAlgorithm();
             keyFile = NativeHost.wrap(keyDirectory, service, stdin -> protector.writeDekAsync(stdin).get(60, TimeUnit.SECONDS));
         }
 
@@ -64,7 +69,7 @@ class PipelineToHostIntegrationTest {
                 .withServiceName(service)
                 .withCryptoProviderFactory(new NativeCryptoProviderFactory())
                 .withFormatProvider(format)
-                .withKeyFile(KEY_VERSION, keyFile, AeadAlgorithm.AES_256_GCM)
+                .withKeyFile(KEY_VERSION, keyFile, deployedAlgorithm)
                 .buildAsync().get()) {
             for (var entry : encrypted.entrySet()) {
                 assertTrue(entry.getValue().startsWith("enc::v7::"), entry.getValue());

@@ -53,7 +53,7 @@ import org.slf4j.LoggerFactory;
  * <p>
  * <b>Every value is bound to its name.</b> A file's value must be encrypted with the purpose
  * {@link ProtectedConfigurationPurpose#forKey ProtectedConfigurationPurpose.forKey(name)} - as
- * {@code AesGcmPipelineDataProtectorImpl.encrypt(value, name)}, or
+ * {@code PipelineDataProtectorImpl.encrypt(value, name)}, or
  * {@code ring.createProtector(ProtectedConfigurationPurpose.forKey(name))}, writes it - and a file
  * copied under another name fails authentication with a {@link CryptographicException} when it
  * is loaded, rather than decrypting as that name's value. The binding ignores ASCII case, as

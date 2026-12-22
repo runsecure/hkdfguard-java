@@ -21,14 +21,34 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * AES-256-GCM {@link PipelineDataProtector}: generates a random 32-byte key in memory at
- * construction and drives a single {@link AeadCryptoSession} around it for its whole lifetime -
- * no key wrapper, no key ring, no refresh. Each encrypt/decrypt binds the secret identifier as AAD
- * (via {@link ProtectedConfigurationPurpose}); output is formatted via the supplied
- * {@link EncryptedFormatProvider} and tagged with {@code keyVersion}. close zeroes the key and its
- * base64 form; any use afterwards throws {@link IllegalStateException}.
+ * The deployment pipeline's {@link PipelineDataProtector} (spec §9.1): generates one random
+ * 32-byte DEK in memory at construction and encrypts every value with it under one algorithm,
+ * AES-256-GCM or ChaCha20-Poly1305 - no key ring, no refresh. Each encrypt/decrypt binds the secret
+ * identifier as AAD (via {@link ProtectedConfigurationPurpose}); output is formatted via the
+ * supplied {@link EncryptedFormatProvider} and tagged with {@code keyVersion}, in the same value
+ * form as the ring's providers.
+ * <p>
+ * <b>The DEK exists in memory only, and is persisted only on the host.</b> It is generated here,
+ * and no public API accepts one: no public constructor, method or option supplies one, so every
+ * run, and every protector, has its own. (The package-private constructor that takes a DEK is for
+ * this module's tests. Package privacy is no barrier against code already in the process, which
+ * can reach it by reflection; the guarantee is the public API's.) It leaves the process only
+ * through {@link #writeDekAsync} or {@link #getKeyAsBase64}, to the hkdfguard CLI that wraps it on
+ * the host ({@code hkdfguard wrap --dek-stdin}) or seals it for the host
+ * ({@code hkdfguard seal-dek --dek-stdin}). Never write it to a secret store, a pipeline variable,
+ * an artifact, a cache or a log. Both hand over the DEK itself, never ChaCha20-Poly1305's derived
+ * key: the host derives that itself.
+ * <p>
+ * The host must register the resulting key file at {@link #getKeyVersion()} with the same
+ * {@link #getAlgorithm()}: neither the key file nor the DEK records it, so the pipeline delivers
+ * both with the key file's deployment settings (the host's key file entry: version, path,
+ * algorithm).
+ * <p>
+ * close zeroes the DEK, ChaCha20-Poly1305's derived key and the base64 buffer; any use afterwards
+ * throws {@link IllegalStateException}. Java can't pin memory, so a compacting collector may
+ * leave copies, and JCE keeps its own copy of the session key: the zeroing is best effort.
  */
-public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtector {
+public final class PipelineDataProtectorImpl implements PipelineDataProtector {
     private static final int KEY_LENGTH = 32;
 
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
@@ -36,6 +56,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
     private static final AttributeKey<Long> ENCRYPTED_LENGTH = AttributeKey.longKey(AttributeNames.ENCRYPTED_LENGTH);
 
     private final EncryptedFormatProvider formatProvider;
+    private final AeadAlgorithm algorithm;
     private final int keyVersion;
     private final byte[] key;
     private final EncryptionBudget budget;
@@ -44,25 +65,56 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
     private volatile AeadCryptoSession session;
 
     /**
+     * A protector that encrypts with AES-256-GCM.
+     *
      * @param formatProvider formats/parses the protected values, e.g. DefaultFormatProviderImpl
      * @param keyVersion     the version stamped on every value - the version this key will be
      *                       registered under once wrapped
+     * @throws NullPointerException formatProvider is null
      */
-    public AesGcmPipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion) {
-        this(formatProvider, keyVersion, newKey());
+    public PipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion) {
+        this(formatProvider, keyVersion, AeadAlgorithm.AES_256_GCM);
     }
 
-    /** @param key the 32-byte key - ownership transfers to this instance, which zeroes it on close */
-    AesGcmPipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, byte[] key) {
-        this(formatProvider, keyVersion, key, new EncryptionBudget());
+    /**
+     * @param formatProvider formats/parses the protected values, e.g. DefaultFormatProviderImpl
+     * @param keyVersion     the version stamped on every value - the version this key will be
+     *                       registered under once wrapped
+     * @param algorithm      the one algorithm every value is encrypted with. The host's key file
+     *                       entry for this DEK must name the same one.
+     * @throws NullPointerException formatProvider or algorithm is null
+     */
+    public PipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, AeadAlgorithm algorithm) {
+        this(formatProvider, keyVersion, newKey(), algorithm, new EncryptionBudget());
     }
 
-    AesGcmPipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, byte[] key, EncryptionBudget budget) {
-        this.formatProvider = Objects.requireNonNull(formatProvider, "formatProvider");
+    /**
+     * Tests only: a protector over a known DEK. Never public (§9.1).
+     *
+     * @param dek the 32-byte DEK - ownership transfers to this instance, which zeroes it on close
+     */
+    PipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, byte[] dek, AeadAlgorithm algorithm) {
+        this(formatProvider, keyVersion, dek, algorithm, new EncryptionBudget());
+    }
+
+    PipelineDataProtectorImpl(EncryptedFormatProvider formatProvider, int keyVersion, byte[] dek, AeadAlgorithm algorithm,
+            EncryptionBudget budget) {
+        Objects.requireNonNull(dek, "dek");
+        try {
+            Objects.requireNonNull(formatProvider, "formatProvider");
+            Objects.requireNonNull(algorithm, "algorithm");
+            // AES-256-GCM keys its session with the DEK itself, which the session zeroes too. A
+            // ChaCha20-Poly1305 session derives K_chacha from a copy it zeroes, keeping only K_chacha.
+            this.session = AeadCryptoSession.create(algorithm,
+                    algorithm == AeadAlgorithm.CHACHA20_POLY1305 ? dek.clone() : dek, budget, null);
+        } catch (RuntimeException | Error e) {
+            ArrayUtility.zeroMemory(dek);
+            throw e;
+        }
+        this.formatProvider = formatProvider;
         this.keyVersion = keyVersion;
-        // AES-256-GCM is keyed by the DEK itself, so the session's key is this array; close zeroes it.
-        this.session = AeadCryptoSession.create(AeadAlgorithm.AES_256_GCM, key, budget, null);
-        this.key = key;
+        this.algorithm = algorithm;
+        this.key = dek;
         this.budget = budget;
     }
 
@@ -72,9 +124,14 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         return key;
     }
 
-    /** The key array, for tests to check it is zeroed. */
+    /** The DEK array, for tests to check it is zeroed. */
     byte[] key() {
         return key;
+    }
+
+    /** The session's key - the DEK for AES-256-GCM, K_chacha for ChaCha20-Poly1305 - for tests to check it is zeroed. */
+    byte[] sessionKey() {
+        return session().key();
     }
 
     /** The base64 key buffer once getKeyAsBase64 has run, for tests to check it is zeroed. */
@@ -82,6 +139,11 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         synchronized (gate) {
             return base64;
         }
+    }
+
+    /** The one algorithm every value is encrypted with. */
+    public AeadAlgorithm getAlgorithm() {
+        return algorithm;
     }
 
     @Override
@@ -138,7 +200,7 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         byte[] ascii;
         synchronized (gate) {
             session();
-            ascii = Base64.getEncoder().encode(key);
+            ascii = Base64.getEncoder().encode(key); // the DEK, never K_chacha
         }
 
         var written = new CompletableFuture<Void>();
@@ -246,7 +308,10 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
         return current;
     }
 
-    /** Closes the session, zeroing the key, and zeroes its base64 form. Safe to call more than once. */
+    /**
+     * Closes the session, zeroing its key (K_chacha for ChaCha20-Poly1305), and zeroes the DEK and
+     * its base64 form. Safe to call more than once.
+     */
     @Override
     public void close() {
         synchronized (gate) {
@@ -255,8 +320,12 @@ public final class AesGcmPipelineDataProtectorImpl implements PipelineDataProtec
                 return;
 
             session = null;
-            current.close();
-            ArrayUtility.zeroMemory(base64);
+            try {
+                current.close();
+            } finally {
+                ArrayUtility.zeroMemory(key);
+                ArrayUtility.zeroMemory(base64);
+            }
         }
     }
 }

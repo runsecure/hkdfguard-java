@@ -105,7 +105,7 @@ class HkdfGuardAutoConfigurationTest {
     private static final FilteredClassLoader WITHOUT_NATIVE = new FilteredClassLoader("io.github.runsecure.hkdfguard.nativelib");
 
     // The native factory is filtered out unless a test asks for it: the real one loads the library.
-    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+    private final ApplicationContextRunner runner = TestContextRunners.withoutProcessEnvironment()
             .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class,
                     HkdfGuardHealthAutoConfiguration.class))
             .withClassLoader(WITHOUT_NATIVE);
@@ -336,7 +336,7 @@ class HkdfGuardAutoConfigurationTest {
     @Test
     void createsTheNativeFactoryByNameWhenItsClassIsAvailable() {
         // hkdfguard-native is a test dependency: the real factory, whose constructor loads no library.
-        new ApplicationContextRunner()
+        TestContextRunners.withoutProcessEnvironment()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class))
                 .withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
                 .withPropertyValues("hkdfguard.service-name=com.example.orders")

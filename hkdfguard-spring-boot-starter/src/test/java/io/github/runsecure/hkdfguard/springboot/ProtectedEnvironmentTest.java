@@ -12,7 +12,7 @@ import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
-import io.github.runsecure.hkdfguard.cryptoprovider.managed.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
@@ -300,7 +300,7 @@ class ProtectedEnvironmentTest {
 
     @Test
     void readsAValueWrittenByAPipelineDataProtectorForTheName() {
-        try (var pipeline = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1)) {
+        try (var pipeline = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1)) {
             values.put("database.password", pipeline.encrypt("from-the-pipeline", "database.password"));
             var dek = Base64.getDecoder().decode(pipeline.getKeyAsBase64().toString());
 
