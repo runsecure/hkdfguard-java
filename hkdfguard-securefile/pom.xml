@@ -30,7 +30,7 @@
   -->
 
   <properties>
-    <!-- Java 25, like hkdfguard-keywrapping-v1: the key-file checks call the operating system
+    <!-- Java 25, like hkdfguard-native-interop: the key-file checks call the operating system
          through the Foreign Function & Memory API, final only from Java 22. -->
     <maven.compiler.release>25</maven.compiler.release>
     <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>

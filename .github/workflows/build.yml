@@ -81,7 +81,7 @@ jobs:
       - name: Build and test
         run: ./mvnw -B -ntp -Pdist install
 
-      # Every module but hkdfguard-platform, hkdfguard-keywrapping-v1,
+      # Every module but hkdfguard-platform, hkdfguard-native-interop,
       # hkdfguard-securefile, hkdfguard-keywrapping-awskms,
       # hkdfguard-keywrapping-azurekeyvault, hkdfguard-keywrapping-googlekms,
       # hkdfguard-keywrapping-hashicorpvault, hkdfguard-cache-filepersecret,

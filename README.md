@@ -6,7 +6,7 @@ library decrypt with the other: the wire format, AAD rules, AES-GCM layout, span
 log event ids are identical.
 
 Requires **Java 21** or later (the previous LTS) for every module except `hkdfguard-platform`,
-`hkdfguard-keywrapping-v1`, `hkdfguard-securefile`, `hkdfguard-keywrapping-awskms`,
+`hkdfguard-native-interop`, `hkdfguard-securefile`, `hkdfguard-keywrapping-awskms`,
 `hkdfguard-keywrapping-azurekeyvault`, `hkdfguard-keywrapping-googlekms`,
 `hkdfguard-keywrapping-hashicorpvault`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`, `hkdfguard-options-certificate`, `hkdfguard-systemdcredentials` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native KMS
 calls and the key-file checks use the Java FFM API, which is final only from Java 22 - hence those
@@ -23,8 +23,8 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 | `hkdfguard-cryptoprovider-aesgcm256`  | HkdfGuard.CryptoProvider.AesGcm256   | `AesGcmCryptoProviderImpl`, `AesGcmCryptoProviderFactoryImpl`, `AesGcmPipelineDataProtectorImpl` |
 | `hkdfguard-remote-common`             | -                                    | Internal: the strict JSON reader `hkdfguard-cache`, the HashiCorp Vault modules and the pipeline writers take secrets out of response bodies with. Not an API for applications |
 | `hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a port of vault-client-go generated from Vault's OpenAPI spec for the endpoints HkdfGuard needs (logins and tokens, KV, cubbyhole, transit, a few of `sys/`), holding tokens only protected by a key ring; and what the two HashiCorp Vault modules share: `VaultTokenProvider`, `StaticVaultToken`, `VaultTokenSource`, `StaticVaultTokenSource`, `VaultRequestException`, `VaultHttp` |
-| `hkdfguard-platform`                  | -                                    | Internal: the OS calls and path checks `hkdfguard-keywrapping-v1` and `hkdfguard-securefile` share - Windows security descriptors and SIDs, Linux and macOS file status, the symbolic-link-following path walk (Java 25+). Not an API for applications |
-| `hkdfguard-keywrapping-v1`            | HkdfGuard.KeyWrapping.V1             | `NativeHkdfKeyWrapperV1Impl` over the native KMS library, `NativeProcessHardening` (Java 25+) |
+| `hkdfguard-platform`                  | -                                    | Internal: the OS calls and path checks `hkdfguard-native-interop` and `hkdfguard-securefile` share - Windows security descriptors and SIDs, Linux and macOS file status, the symbolic-link-following path walk (Java 25+). Not an API for applications |
+| `hkdfguard-native-interop`            | HkdfGuard.Native.Interop             | Loads and verifies the native library and binds its C API: `NativeStatus`, `NativeProcessHardening` (Java 25+) |
 | `hkdfguard-securefile`                | HkdfGuard.SecureFile                 | `TrustedKeyFile`, `KeyFileTrust`: the native library's key-file location and content checks, in Java; `TrustedFile`: the same location checks for any other file (a secret's, a certificate), with a caller-given size limit and none of a key file's content rules (Java 25+) |
 | `hkdfguard-keywrapping-awskms`        | HkdfGuard.KeyWrapping.AwsKms         | `AwsKmsKeyWrapperImpl` over one symmetric AWS KMS key, through the AWS SDK for Java 2.x (Java 25+) |
 | `hkdfguard-keywrapping-azurekeyvault` | HkdfGuard.KeyWrapping.AzureKeyVault  | `AzureKeyVaultKeyWrapperImpl` over an RSA wrapping key and an EC P-256 signing key in Azure Key Vault, through the Azure SDK for Java (Java 25+) |
@@ -60,7 +60,7 @@ hkdfguard-securefile and the AWS KMS, Azure Key Vault, Google Cloud KMS and Hash
 wrappers write to. It is
 test code only - a test-scope dependency of hkdfguard-dataencryptionkey, hkdfguard-cache,
 hkdfguard-cache-filepersecret, hkdfguard-cache-jsonsecretsfile, hkdfguard-securefile, hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
-hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, compiled straight into hkdfguard-keywrapping-v1's tests (which it
+hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, compiled straight into hkdfguard-native-interop's tests (which it
 depends on) - and is never published, signed or shipped in a release.
 
 Naming: interfaces drop the .NET `I` prefix (`ICryptoProvider` -> `CryptoProvider`), and the classes
@@ -338,7 +338,7 @@ hkdfguard:
   otherwise go unnoticed. Inject it as `KeyRing` (or `KeyRingImpl` for `createProtector`).
   `hkdfguard.fail-open-on-refresh-failure=true` logs a warning (event 14) at startup.
 - **The key wrapper** is the native one for the configured service, created when
-  `hkdfguard-keywrapping-v1` loads: Java 25, run with `--enable-native-access=ALL-UNNAMED`. On Java
+  `hkdfguard-native-interop` loads: Java 25, run with `--enable-native-access=ALL-UNNAMED`. On Java
   21, or to use another KMS, declare a `KeyWrapper` bean. Declaring a `CryptoProviderFactory`,
   `EncryptedFormatProvider`, `HkdfGuardOptions` or `KeyRing` bean likewise replaces that part.
 - **Protected configuration:** a `ProtectedEnvironment` bean reveals configuration values that
@@ -380,7 +380,7 @@ hkdfguard:
 
 ## Native access
 
-`hkdfguard-keywrapping-v1` calls the native KMS library through FFM, a restricted API, and
+`hkdfguard-native-interop` calls the native library through FFM, a restricted API, and
 `hkdfguard-securefile` (which the AWS KMS, Azure Key Vault, Google Cloud KMS and HashiCorp Vault transit wrappers read key files through, and `hkdfguard-cache-filepersecret` and `hkdfguard-cache-jsonsecretsfile` read secret files through) makes its
 owner and permission checks through FFM too. The checks both share - security descriptors and SIDs
 on Windows, file status and the path walk on Linux and macOS - are made by `hkdfguard-platform`,
@@ -388,7 +388,7 @@ which both depend on. On the class path, run with `--enable-native-access=ALL-UN
 path, grant each of these modules you use and `hkdfguard-platform`:
 
 ```text
---enable-native-access=io.github.runsecure.hkdfguard.keywrapping.v1,io.github.runsecure.hkdfguard.platform
+--enable-native-access=io.github.runsecure.hkdfguard.nativelib.interop,io.github.runsecure.hkdfguard.platform
 --enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform
 ```
 
@@ -556,7 +556,7 @@ Every other negative code (-7, -14..-15, -21..-31, -40..-63, ...) is reserved.
 
 DEKs pass through your process's memory, so a crash dump, or another process of the same user
 attaching a debugger or reading that memory, could recover them. `NativeProcessHardening.apply()`
-(in `hkdfguard-keywrapping-v1`) calls the native library's `hkdfguard_harden_process_with_flags`
+(in `hkdfguard-native-interop`) calls the native library's `hkdfguard_harden_process_with_flags`
 to close that off, on every platform:
 
 | Platform | What it does |
@@ -1578,13 +1578,13 @@ pushed: see [Publish a release to Maven Central](docs/how-to/publish-a-release.m
 ## Native integration tests
 
 The native tests make real calls into this platform's KMS library: `NativeKeyWrappingIntegrationTest`
-and `NativeKeyFileTest` in hkdfguard-keywrapping-v1, `NativeEndToEndTest` and
+and `NativeKeyFileTest` in hkdfguard-native-interop, `NativeEndToEndTest` and
 `NativeKeyFileRingTest` in hkdfguard-dataencryptionkey, and `NativeEndToEndCacheTest` in
 hkdfguard-cache. The key-file refusals that need no KEK run wherever the Windows library is
 installed. Each platform also has its own suite, the same cases as the .NET, Go, Python and Node
 ports; every test that can't run here is reported as skipped, never as passed:
 
-| Platform | Suite (hkdfguard-keywrapping-v1, `interop` package) | Gating |
+| Platform | Suite (hkdfguard-native-interop, `interop` package) | Gating |
 |---|---|---|
 | Linux | `LinuxNativeLibraryLoaderSystemTest`: the loader against this machine's filesystem and dynamic linker | Linux only; the installed-library tests also need the libhkdfguard1 package |
 | Linux | `LinuxNativeIntegrationTest`: exact status codes, the library's own input checks, zeroing on failure, and the hkdfguard CLI deployment path | Linux, the libhkdfguard1 package and `HKDFGUARD_TEST_SERVICE`; some tests also need `HKDFGUARD_TEST_SERVICE_OTHER`, `tpm.require_pinned_names = true` in `/etc/hkdfguard/policy.toml`, or `/usr/bin/hkdfguard` |
@@ -1657,7 +1657,7 @@ undone:
 
 ```bash
 export HKDFGUARD_TEST_PROCESS_HARDENING=1
-./mvnw -pl hkdfguard-keywrapping-v1 -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnWindows_ClosesTheProcessToItsOwnAccount'
-./mvnw -pl hkdfguard-keywrapping-v1 -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnWindows_WithRequireProtectedSignature_Succeeds'
-./mvnw -pl hkdfguard-keywrapping-v1 -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnLinux_*'
+./mvnw -pl hkdfguard-native-interop -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnWindows_ClosesTheProcessToItsOwnAccount'
+./mvnw -pl hkdfguard-native-interop -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnWindows_WithRequireProtectedSignature_Succeeds'
+./mvnw -pl hkdfguard-native-interop -am test -Dsurefire.failIfNoSpecifiedTests=false -Dtest='NativeProcessHardeningTest#apply_OnLinux_*'
 ```

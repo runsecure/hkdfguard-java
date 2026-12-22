@@ -45,7 +45,7 @@
          application declares its own KeyWrapper bean instead. -->
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-keywrapping-v1</artifactId>
+      <artifactId>hkdfguard-native-interop</artifactId>
       <scope>runtime</scope>
     </dependency>
 

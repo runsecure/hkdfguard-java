@@ -20,20 +20,19 @@
   <!--
     NativeTestEnvironment: which provisioned service the native integration tests use, and where key
     files may be written. hkdfguard-dataencryptionkey and hkdfguard-cache depend on this module with
-    test scope. hkdfguard-keywrapping-v1 can't (this module depends on it, and Maven refuses a cycle
+    test scope. hkdfguard-native-interop can't (this module depends on it, and Maven refuses a cycle
     whatever the scope), so its build compiles this module's sources into its own tests instead (see
     its build-helper-maven-plugin execution) - one copy of the source either way.
 
     WindowsTempDirectory: a temp folder, by its long path, for the Windows real-file tests of
-    hkdfguard-securefile, hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
-    hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, and for the secret
+    hkdfguard-securefile, and for the secret
     files of hkdfguard-cache-filepersecret's and hkdfguard-cache-jsonsecretsfile's tests, which depend on this module with test scope. It returns the test account's SID rather than a KeyFileTrust, so this module needn't
     depend on hkdfguard-securefile, whose own tests depend on this module.
 
-    The helper stays in the key wrapper's interop package so it can reach that package's
+    The helper stays in the native interop module's internal package so it can reach that package's
     package-private loaders, adding no public API to the shipped library. That is a split package
     only on the class path, where it is harmless: no module descriptor requires this module, so it
-    is never on a module path, and in hkdfguard-keywrapping-v1's own tests the source is compiled
+    is never on a module path, and in hkdfguard-native-interop's own tests the source is compiled
     into that module rather than added beside it.
 
     Never published, signed or packaged with sources or javadoc: the release profile's Central
@@ -43,7 +42,7 @@
   -->
 
   <properties>
-    <!-- Java 25, like hkdfguard-keywrapping-v1: the helper asks the Windows library through FFM. -->
+    <!-- Java 25, like hkdfguard-native-interop: the helper asks the Windows library through FFM. -->
     <maven.compiler.release>25</maven.compiler.release>
 
     <!-- Not published. -->
@@ -61,7 +60,7 @@
     </dependency>
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-keywrapping-v1</artifactId>
+      <artifactId>hkdfguard-native-interop</artifactId>
     </dependency>
     <!-- Assumptions and Assertions: a skipped or failed calling test. -->
     <dependency>

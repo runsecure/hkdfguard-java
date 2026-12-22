@@ -58,7 +58,7 @@
     <module>tools/hkdfguard-integration-hashicorpvault-generator</module>
     <!-- Internal: the OS calls and path checks shared by the two modules after it. -->
     <module>hkdfguard-platform</module>
-    <module>hkdfguard-keywrapping-v1</module>
+    <module>hkdfguard-native-interop</module>
     <module>hkdfguard-securefile</module>
     <module>hkdfguard-keywrapping-awskms</module>
     <module>hkdfguard-keywrapping-azurekeyvault</module>
@@ -100,7 +100,7 @@
     <!-- The bytecode level every module targets unless it says otherwise: Java 21, the previous
          Long Term Support release, so applications still on 21 can use the cryptographic core
          (diagnostics, abstractions, the AES-GCM provider, key rings and caches). Only
-         hkdfguard-platform, hkdfguard-keywrapping-v1 and hkdfguard-securefile (with
+         hkdfguard-platform, hkdfguard-native-interop and hkdfguard-securefile (with
          hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
          hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, which read key
          files through it, hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
@@ -184,7 +184,7 @@
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-v1</artifactId>
+        <artifactId>hkdfguard-native-interop</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -510,7 +510,7 @@
           <artifactId>central-publishing-maven-plugin</artifactId>
           <version>0.12.0</version>
         </plugin>
-        <!-- hkdfguard-keywrapping-v1 compiles hkdfguard-test-support's sources into its tests. -->
+        <!-- hkdfguard-native-interop compiles hkdfguard-test-support's sources into its tests. -->
         <plugin>
           <groupId>org.codehaus.mojo</groupId>
           <artifactId>build-helper-maven-plugin</artifactId>
