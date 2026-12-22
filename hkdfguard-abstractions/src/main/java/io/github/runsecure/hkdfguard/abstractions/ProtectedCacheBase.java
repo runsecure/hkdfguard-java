@@ -213,11 +213,11 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     @Override
     public CompletableFuture<OptionalInt> findMaxDecryptedLengthAsync(String name) {
         var lookup = findEntryAsync(name);
-        return KeyWrapperFutures.cancelling(lookup.thenApply(ProtectedCacheBase::maxDecryptedLength), lookup);
+        return FutureUtility.cancelling(lookup.thenApply(ProtectedCacheBase::maxDecryptedLength), lookup);
     }
 
     private static OptionalInt maxDecryptedLength(KeyTrackingValue entry) {
-        return entry == null ? OptionalInt.empty() : OptionalInt.of(entry.value().length);
+        return entry == null ? OptionalInt.empty() : OptionalInt.of(AeadValue.getMaxPlaintextLength(entry.value().length));
     }
 
     private int decryptTraced(String name, ToIntFunction<KeyTrackingValue> decrypt) {
@@ -243,10 +243,10 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
             HkdfGuardTelemetry.ROOT.logSensitiveOperation(span, SpanNames.Cache.DECRYPT, Attributes.of(NAME, String.valueOf(name)));
 
         var lookup = findEntryAsync(name);
-        var decrypted = KeyWrapperFutures.cancelling(lookup.thenApply(entry -> entry == null ? 0 : decrypt.applyAsInt(entry)), lookup);
+        var decrypted = FutureUtility.cancelling(lookup.thenApply(entry -> entry == null ? 0 : decrypt.applyAsInt(entry)), lookup);
         decrypted.whenComplete((written, error) -> {
             if (error != null)
-                ComponentTelemetry.recordException(span, KeyWrapperFutures.unwrap(error));
+                ComponentTelemetry.recordException(span, FutureUtility.unwrap(error));
             span.end();
         });
         return decrypted;
@@ -258,9 +258,9 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     }
 
     private int decryptEntry(String name, KeyTrackingValue entry, char[] result) {
-        // AEAD ciphertext is always at least as long as the plaintext it encloses, so the entry's
-        // length is a safe upper bound for the decrypted UTF-8 byte count.
-        return Utf8Utility.decodeWritten(entry.value().length, bytes -> decryptEntry(name, entry, bytes), result);
+        // The entry holds a value, base64 of nonce, ciphertext and tag, so its plaintext is at most
+        // AeadValue.getMaxPlaintextLength of its length: a safe bound for the decrypted UTF-8 bytes.
+        return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(entry.value().length), bytes -> decryptEntry(name, entry, bytes), result);
     }
 
     private KeyTrackingValue findEntry(String name) {
@@ -284,7 +284,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(population.thenApply(populated -> populated ? getEntry(name) : null), population);
+        return FutureUtility.cancelling(population.thenApply(populated -> populated ? getEntry(name) : null), population);
     }
 
     /**

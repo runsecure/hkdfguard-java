@@ -1,0 +1,68 @@
+package io.github.runsecure.hkdfguard.cryptoprovider.managed;
+
+import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import java.nio.charset.StandardCharsets;
+import org.bouncycastle.crypto.digests.SHA256Digest;
+import org.bouncycastle.crypto.macs.HMac;
+import org.bouncycastle.crypto.params.KeyParameter;
+
+/**
+ * The keys each AEAD uses, from a DEK (native §3.2). AES-256-GCM uses the DEK itself;
+ * ChaCha20-Poly1305 uses K_chacha, derived here.
+ */
+final class AeadKeys {
+    static final int KEY_LENGTH = 32;
+
+    private static final byte[] LABEL = "hkdfguard-aead-v1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte CHACHA_CONTEXT = 0x02;
+
+    private AeadKeys() {
+    }
+
+    /**
+     * The 27-byte input native §3.2 specifies for K_chacha: the SP 800-108 counter-mode encoding
+     * {@code [1]_32 ‖ "hkdfguard-aead-v1" ‖ 0x00 ‖ 0x02 ‖ [256]_32} - counter 1, the label, a zero
+     * separator, the context, and the output length in bits. Not secret.
+     */
+    static byte[] chaCha20Poly1305KdfInput() {
+        var input = new byte[4 + LABEL.length + 1 + 1 + 4];
+        input[3] = 1;
+        System.arraycopy(LABEL, 0, input, 4, LABEL.length);
+        input[4 + LABEL.length] = 0x00;
+        input[4 + LABEL.length + 1] = CHACHA_CONTEXT;
+        input[input.length - 2] = 0x01; // 256 = 0x00000100
+        return input;
+    }
+
+    /**
+     * K_chacha = SP 800-108 HMAC-SHA256 counter-mode KDF of the DEK, label "hkdfguard-aead-v1",
+     * context {0x02}, 32 bytes: one HMAC block, since SHA-256's output is the key's length. The JDK
+     * has no SP 800-108 KDF, so it is written out; BouncyCastle's HMac is used rather than
+     * javax.crypto.Mac because its key copy is reachable and zeroed here, where a SecretKeySpec's
+     * isn't. The vectors' chachapoly_key confirms the encoding.
+     *
+     * @param dek         the 32-byte DEK; not modified
+     * @param destination receives K_chacha; exactly 32 bytes
+     * @throws IllegalArgumentException dek or destination is not exactly 32 bytes
+     */
+    static void deriveChaCha20Poly1305Key(byte[] dek, byte[] destination) {
+        if (dek.length != KEY_LENGTH)
+            throw new IllegalArgumentException("The DEK must be exactly " + KEY_LENGTH + " bytes.");
+        if (destination.length != KEY_LENGTH)
+            throw new IllegalArgumentException("The destination must be exactly " + KEY_LENGTH + " bytes.");
+
+        var mac = new HMac(SHA256Digest.newInstance());
+        // KeyParameter copies the DEK; HMac keeps only the pads derived from it, which reset() leaves
+        // and init over a zero key overwrites.
+        var keyParameter = new KeyParameter(dek);
+        try {
+            mac.init(keyParameter);
+            var input = chaCha20Poly1305KdfInput();
+            mac.update(input, 0, input.length);
+            mac.doFinal(destination, 0);
+        } finally {
+            ArrayUtility.zeroMemory(keyParameter.getKey());
+            mac.init(new KeyParameter(new byte[KEY_LENGTH]));
+        }
+    }
+}

@@ -10,9 +10,9 @@
     <version>0.9.2</version>
   </parent>
 
-  <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
-  <name>HkdfGuard CryptoProvider AES-256-GCM</name>
-  <description>AES-256-GCM crypto provider (BouncyCastle) with background key refresh and a fail-closed refresh-failure policy.</description>
+  <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
+  <name>HkdfGuard CryptoProvider Managed</name>
+  <description>Managed AES-256-GCM and ChaCha20-Poly1305 (BouncyCastle): in-memory ephemeral keys and the pipeline data protector. No native code.</description>
 
   <dependencies>
     <dependency>
