@@ -35,6 +35,11 @@ final class FakeNativeAead implements NativeAead {
     Integer written;
     byte[] plaintext = {1, 2};
     int payloadLength = 200;
+    /** openSecretFile writes this many bytes of 0x5B, and reports {@link #secretPayloadWritten} if set. */
+    int secretPayloadLength = 120;
+    Integer secretPayloadWritten;
+    /** What unwrapSecret writes: the protected secret. Its call records the secret name's UTF-8 as {@code input}. */
+    byte[] secret = "correct horse".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     String description = "the library's own words";
     boolean describeThrows;
     /** Runs inside every encrypt and decrypt, before it answers: a gate for the concurrency tests. */
@@ -130,12 +135,25 @@ final class FakeNativeAead implements NativeAead {
 
     @Override
     public NativeCallResult openSecretFile(String path, byte[] wrapped) {
-        return new NativeCallResult(record("openSecretFile", null, path, null, null, null, null), 0);
+        var answer = record("openSecretFile", null, path, null, null, null, null);
+        if (answer != NativeStatus.OK)
+            return new NativeCallResult(answer, 0);
+        Arrays.fill(wrapped, 0, Math.min(secretPayloadLength, wrapped.length), (byte) 0x5B);
+        return new NativeCallResult(answer, secretPayloadWritten != null ? secretPayloadWritten : secretPayloadLength);
     }
 
     @Override
-    public NativeCallResult unwrapSecret(String service, String secretName, byte[] wrapped, byte[] secret) {
-        return new NativeCallResult(record("unwrapSecret", service, null, null, null, null, wrapped), 0);
+    public NativeCallResult unwrapSecret(String service, String secretName, byte[] wrapped, byte[] secretOut) {
+        NativeStatus answer;
+        synchronized (this) {
+            calls.add(new Call("unwrapSecret", service, null, null, null, secretName.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    copy(wrapped), Thread.currentThread().getName()));
+            answer = statuses.isEmpty() ? status : statuses.poll();
+        }
+        if (answer != NativeStatus.OK)
+            return new NativeCallResult(answer, 0);
+        System.arraycopy(secret, 0, secretOut, 0, Math.min(secret.length, secretOut.length));
+        return new NativeCallResult(answer, written != null ? written : secret.length);
     }
 
     @Override

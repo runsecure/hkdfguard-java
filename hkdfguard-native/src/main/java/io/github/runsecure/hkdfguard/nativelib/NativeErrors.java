@@ -66,6 +66,11 @@ final class NativeErrors {
 
     static final NativeErrors CURRENT = new NativeErrors();
 
+    /** Whether this is Linux, the only platform whose library protects secrets. */
+    boolean isLinux() {
+        return platform == Platform.LINUX;
+    }
+
     /**
      * A native policy setting as this platform's policy spells it: Linux's policy.toml
      * ({@code linux}), the macOS policy ({@code macOs}), or the Windows

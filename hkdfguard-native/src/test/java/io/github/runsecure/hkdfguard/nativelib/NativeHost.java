@@ -118,6 +118,35 @@ final class NativeHost {
         }
     }
 
+    /**
+     * Protects {@code secret} into a new protected-secret file with hkdfguard protect --secret-stdin,
+     * as a deployment does, and returns the file's path. Linux only. A non-zero exit fails the test.
+     */
+    static Path protect(Path directory, String service, String secretName, String secret) throws Exception {
+        var tool = assumeTool();
+        var path = directory.resolve(UUID.randomUUID().toString().replace("-", "") + ".secret");
+        var output = PrivateTempFiles.createFile("hkdfguard-protect-", ".out");
+        try {
+            var process = new ProcessBuilder(List.of(tool, "protect", "--service-name", service, "--secret-name", secretName, "--secret-stdin",
+                    "--key-file-path", path.toString()))
+                    .redirectErrorStream(true)
+                    .redirectOutput(output.toFile())
+                    .start();
+            try (var stdin = process.getOutputStream()) {
+                stdin.write(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                throw new IllegalStateException("hkdfguard protect did not exit within 60 seconds.");
+            }
+            assertEquals(0, process.exitValue(), () -> "hkdfguard protect failed: " + read(output));
+            assertTrue(Files.isRegularFile(path));
+            return path;
+        } finally {
+            Files.deleteIfExists(output);
+        }
+    }
+
     private static String read(Path output) {
         try {
             return Files.readString(output);
