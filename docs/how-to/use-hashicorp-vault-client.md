@@ -60,8 +60,8 @@ To trust a private CA or present a client certificate, set `tls` to a `VaultTlsO
 PEM, as vault-client-go does, or a password-protected PKCS#12 or JKS trust store
 (`trustStoreFile`) and client key store (`clientKeyStoreFile`). A store's password is given
 encrypted, by a protector on your key ring created for `VaultTlsOptions.PASSWORD_PURPOSE`
-(`VaultTlsOptions.protectPassword`), and decrypted only while the store is read. The transit key
-wrapper and the secret cache take the same `VaultTlsOptions` through their own `tls` option.
+(`VaultTlsOptions.protectPassword`), and decrypted only while the store is read. The secret cache
+and the pipeline writer take the same `VaultTlsOptions` through their own `tls` option.
 
 > **Security:** The address must be `https`, because every request carries a token. Plain `http`
 > is refused unless you ask for it: `allowLoopbackHttp` accepts it to a loopback IP address
@@ -92,8 +92,8 @@ clear the array afterwards. To log in, renew and replace tokens on your own sche
 These are the same token types `HashiCorpVaultSecretCacheImpl` takes. A protected token only works
 for the protector it was protected with, though, and the cache's purpose
 (`HashiCorpVaultSecretCacheImpl.TOKEN_PURPOSE`) isn't the client's, so protect a token separately
-for each. The transit key wrapper takes a `VaultTokenSource` instead, because it runs before there
-is a key ring.
+for each. The pipeline writer (`HashiCorpVaultSecretPipelineWriterImpl`) takes a
+`VaultTokenSource` instead, because it runs where there is no key ring.
 
 ## 4. Call Vault
 
@@ -173,7 +173,7 @@ can't use it as it is.
 
 The future fails with `VaultResponseException` when Vault refuses a request, carrying Vault's
 status and error messages, and with `VaultRedirectException` for a redirect the client won't
-follow. Both extend `VaultRequestException`, which the cache and the transit key wrapper fail with
+follow. Both extend `VaultRequestException`, which the cache and the pipeline writer fail with
 too. A request that gets no answer fails with the `IOException` `java.net.http` threw. One that
 outlives `requestTimeout` (60 seconds by default) fails with `TimeoutException`. An answer that
 isn't the JSON expected fails with `VaultJsonException`.

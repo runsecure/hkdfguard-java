@@ -11,7 +11,7 @@
   <packaging>pom</packaging>
 
   <name>HkdfGuard</name>
-  <description>HkdfGuard key wrapping and secret protection library for Java.</description>
+  <description>HkdfGuard data and secret protection library for Java.</description>
   <url>https://github.com/runsecure/hkdfguard-java</url>
 
   <!-- Every module is licensed under the Mozilla Public License 2.0 (see LICENSE). -->

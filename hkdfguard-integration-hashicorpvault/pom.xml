@@ -15,7 +15,7 @@
   <description>
     A HashiCorp Vault client - a port of vault-client-go, generated from Vault's OpenAPI spec for
     the endpoints HkdfGuard needs - that holds tokens only protected by a key ring; and the HTTP
-    rules, token types and errors the HashiCorp Vault cache and key wrapper share.
+    rules, token types and errors the HashiCorp Vault cache and pipeline writer share.
   </description>
 
   <!-- The tests serve a fake Vault with the JDK's com.sun.net.httpserver (module jdk.httpserver).

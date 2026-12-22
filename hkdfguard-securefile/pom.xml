@@ -13,10 +13,9 @@
   <artifactId>hkdfguard-securefile</artifactId>
   <name>HkdfGuard SecureFile</name>
   <description>
-    Reads a key file only from where no untrusted account could have written or replaced it - the
-    native library's hkdfguard_open_file rules, checked in Java - for key wrappers with no native
-    library to read through, such as a network KMS's; and, to the same rules, any other file whose
-    contents must come from a trusted location, such as a secret's.
+    Reads a file Java must read itself - a secret's, a certificate - only from where no untrusted
+    account could have written or replaced it, to the native library's key file trust rules,
+    checked in Java. Key files are read only by the native library.
   </description>
 
   <!--

@@ -9,7 +9,7 @@
  * {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenSource}), the errors
  * ({@link io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException}) and the
  * HTTP rules ({@link io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp}) the
- * HashiCorp Vault secret cache and transit key wrapper are built on.
+ * HashiCorp Vault secret cache and pipeline writer are built on.
  */
 module io.github.runsecure.hkdfguard.integration.hashicorpvault {
     requires transitive io.github.runsecure.hkdfguard.abstractions;
