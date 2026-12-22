@@ -78,7 +78,7 @@ import org.slf4j.LoggerFactory;
  * read it propagates, an {@link IOException} wrapped in an {@link UncheckedIOException}, and
  * nothing is cached.
  * <p>
- * A file is read on the thread that looks it up, as {@code TrustedKeyFile} reads a key file: it is
+ * A file is read on the thread that looks it up, through {@code TrustedFile}: it is
  * small and local. So decryptAsync and findMaxDecryptedLengthAsync are the interface's, which call
  * the synchronous members and return a completed future.
  * <p>

@@ -18,8 +18,8 @@ import java.util.function.Function;
 
 /**
  * Reads a file only after its location passes the platform's checks (WindowsKeyFileChecks,
- * UnixKeyFileChecks) - the same symbolic-link, ownership and permission checks
- * {@link TrustedKeyFile} applies - but with none of a key file's rules about its contents: for
+ * UnixKeyFileChecks) - symbolic-link, ownership and permission checks - and with no rules about its
+ * contents: for
  * secret files, certificates and anything else that must come from where only the operating
  * system's administrators and {@link KeyFileTrust} principals could have put it. What the contents
  * must look like is the caller's to check.
@@ -29,9 +29,9 @@ import java.util.function.Function;
  * buffer is allocated at that size up front, so keep it close to the largest file expected.
  * <p>
  * A trusted file is expected to be small and on a local drive, so it is read on the calling thread,
- * as {@link TrustedKeyFile} reads a key file, and the future returned is already complete. Windows,
- * Linux and Apple silicon Macs are supported; the application grants this module native access, as
- * for TrustedKeyFile.
+ * and the future returned is already complete. Windows, Linux and Apple silicon Macs are supported;
+ * the application grants this module native access. Never used for a key file, which only the
+ * native library reads (hkdfguard-dotnet docs/specs/native-integration-v1.md D13).
  */
 public final class TrustedFile {
     // The longest array the JVM reliably allocates (the JDK's own SOFT_MAX_ARRAY_LENGTH); the read

@@ -9,7 +9,6 @@ module io.github.runsecure.hkdfguard.remote {
             io.github.runsecure.hkdfguard.cache.azurekeyvault,
             io.github.runsecure.hkdfguard.cache.jsonsecretsfile,
             io.github.runsecure.hkdfguard.integration.hashicorpvault,
-            io.github.runsecure.hkdfguard.keywrapping.hashicorpvault,
             io.github.runsecure.hkdfguard.pipeline,
             io.github.runsecure.hkdfguard.pipeline.hashicorpvault,
             io.github.runsecure.hkdfguard.pipeline.awssecretsmanager,

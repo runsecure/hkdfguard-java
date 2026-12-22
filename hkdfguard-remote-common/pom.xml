@@ -18,13 +18,11 @@
   </description>
 
   <!--
-    One copy of code that hkdfguard-cache, hkdfguard-integration-hashicorpvault and
-    hkdfguard-keywrapping-hashicorpvault all need but can't take from one another: a key wrapper sits
-    below the key ring and caches, so it can't depend on hkdfguard-cache. A fix to the JSON reader
-    lands once for all three - and for the pipeline writers (hkdfguard-pipeline and the HashiCorp
+    One copy of code that hkdfguard-cache and hkdfguard-integration-hashicorpvault both need but
+    can't take from one another. A fix to the JSON reader lands once for both - and for the pipeline writers (hkdfguard-pipeline and the HashiCorp
     Vault, AWS Secrets Manager and Azure Key Vault writers), which read secrets out of response
     bodies with it too. The Vault rules this module once held as well are VaultHttp, in
-    hkdfguard-integration-hashicorpvault, which the Vault cache and key wrapper now share with the
+    hkdfguard-integration-hashicorpvault, which the Vault cache and pipeline writer share with the
     Vault client.
 
     The module exports its package only to those modules.

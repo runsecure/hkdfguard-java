@@ -60,10 +60,6 @@
     <module>hkdfguard-platform</module>
     <module>hkdfguard-native-interop</module>
     <module>hkdfguard-securefile</module>
-    <module>hkdfguard-keywrapping-awskms</module>
-    <module>hkdfguard-keywrapping-azurekeyvault</module>
-    <module>hkdfguard-keywrapping-googlekms</module>
-    <module>hkdfguard-keywrapping-hashicorpvault</module>
     <!-- Test-only helpers shared by other modules' tests; never published (see its POM). -->
     <module>hkdfguard-test-support</module>
     <module>hkdfguard-dataencryptionkey</module>
@@ -99,11 +95,9 @@
   <properties>
     <!-- The bytecode level every module targets unless it says otherwise: Java 21, the previous
          Long Term Support release, so applications still on 21 can use the cryptographic core
-         (diagnostics, abstractions, the AES-GCM provider, key rings and caches). Only
+         (diagnostics, abstractions, the managed provider, key rings and caches). Only
          hkdfguard-platform, hkdfguard-native-interop and hkdfguard-securefile (with
-         hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
-         hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, which read key
-         files through it, hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
+         hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
          read secret files through it, hkdfguard-options-certificate and
          hkdfguard-systemdcredentials, which read certificates and credentials through it, and hkdfguard-pipeline and its four store writers, which
          follow hkdfguard-cache-filepersecret's file-name rule)
@@ -120,22 +114,22 @@
     <opentelemetry.version>1.68.0</opentelemetry.version>
     <slf4j.version>2.0.20</slf4j.version>
     <junit.version>6.1.3</junit.version>
-    <!-- hkdfguard-keywrapping-awskms, hkdfguard-cache-awssecretsmanager and
+    <!-- hkdfguard-cache-awssecretsmanager and
          hkdfguard-pipeline-awssecretsmanager. One BOM version pins
          every AWS SDK module together. -->
     <awssdk.version>2.59.13</awssdk.version>
-    <!-- hkdfguard-keywrapping-azurekeyvault, hkdfguard-cache-azurekeyvault and
+    <!-- hkdfguard-cache-azurekeyvault and
          hkdfguard-pipeline-azurekeyvault. The Azure SDK BOM
          pins every com.azure library together. -->
     <azuresdk.version>1.3.10</azuresdk.version>
-    <!-- hkdfguard-keywrapping-googlekms, hkdfguard-cache-googlesecretmanager and
+    <!-- hkdfguard-cache-googlesecretmanager and
          hkdfguard-pipeline-googlesecretmanager. Google's libraries
-         BOM pins the Cloud KMS and Secret Manager clients with the gax, gRPC, Protobuf and auth
+         BOM pins the Secret Manager client with the gax, gRPC, Protobuf and auth
          versions they were released and tested with. -->
     <googlecloud.version>26.95.0</googlecloud.version>
     <!-- Newer than libraries-bom 26.91.0's 33.6.0-jre, which has GHSA-xxph-c9ww-hj94 (CVE-2026-102554:
-         deserializing some Guava collections can force a huge allocation). The Cloud KMS and Secret
-         Manager clients are the only modules that bring Guava; drop this once the BOM's own version
+         deserializing some Guava collections can force a huge allocation). The Secret Manager client
+         is the only module that brings Guava; drop this once the BOM's own version
          is 33.7.2 or later. -->
     <guava.version>33.8.0-jre</guava.version>
     <!-- Build plugins only, never a dependency of the library. The plugins pinned below bring
@@ -145,7 +139,7 @@
     <plexus-utils3.version>3.6.1</plexus-utils3.version>
     <plexus-utils4.version>4.0.3</plexus-utils4.version>
 
-    <!-- The KeyWrapping module calls the native KMS library through the FFM API, a restricted
+    <!-- The native interop module calls the native library through the FFM API, a restricted
          API: tests grant it native access explicitly rather than relying on the JDK's warning. -->
     <hkdfguard.test.argLine>--enable-native-access=ALL-UNNAMED</hkdfguard.test.argLine>
   </properties>
@@ -190,26 +184,6 @@
       <dependency>
         <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-securefile</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-awskms</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-azurekeyvault</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-googlekms</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-hashicorpvault</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

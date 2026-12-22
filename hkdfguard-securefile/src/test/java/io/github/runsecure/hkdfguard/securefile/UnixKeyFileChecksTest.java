@@ -18,7 +18,7 @@ import java.util.List;
 
 /**
  * The Linux and macOS key-file location rules, checked against simulated filesystems so they run
- * on every platform. TrustedKeyFileTest runs them against the real filesystem.
+ * on every platform. TrustedFileLocationTest runs them against the real filesystem.
  */
 class UnixKeyFileChecksTest {
     private static final long ROOT = 0;

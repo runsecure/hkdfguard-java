@@ -6,12 +6,10 @@ library decrypt with the other: the wire format, AAD rules, AES-GCM layout, span
 log event ids are identical.
 
 Requires **Java 21** or later (the previous LTS) for every module except `hkdfguard-platform`,
-`hkdfguard-native-interop`, `hkdfguard-securefile`, `hkdfguard-keywrapping-awskms`,
-`hkdfguard-keywrapping-azurekeyvault`, `hkdfguard-keywrapping-googlekms`,
-`hkdfguard-keywrapping-hashicorpvault`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`, `hkdfguard-options-certificate`, `hkdfguard-systemdcredentials` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native KMS
-calls and the key-file checks use the Java FFM API, which is final only from Java 22 - hence those
-modules' higher minimum. On Java 21, use the library with a `KeyWrapper` of your own in place of the
-native one. Building the library needs JDK 25; CI also
+`hkdfguard-native-interop`, `hkdfguard-securefile`, `hkdfguard-cache-filepersecret`, `hkdfguard-cache-jsonsecretsfile`, `hkdfguard-options-certificate`, `hkdfguard-systemdcredentials` and the five `hkdfguard-pipeline` modules, which require **Java 25** (the current LTS). Cryptography is BouncyCastle; telemetry is the OpenTelemetry API; logging is SLF4J; native
+library calls and the file checks use the Java FFM API, which is final only from Java 22 - hence those
+modules' higher minimum. On Java 21, use the managed crypto provider (`hkdfguard-cryptoprovider-managed`)
+with ephemeral keys. Building the library needs JDK 25; CI also
 runs the Java 21 modules' tests on a Java 21 runtime.
 
 ## Modules
@@ -19,17 +17,13 @@ runs the Java 21 modules' tests on a Java 21 runtime.
 | Artifact (`io.github.runsecure`)      | .NET assembly                        | Contents |
 |---------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, span/attribute/event/metric names, `HkdfGuardLog` |
-| `hkdfguard-abstractions`              | HkdfGuard.Abstractions               | `CryptoProvider`, `KeyWrapper`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose` |
+| `hkdfguard-abstractions`              | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose` |
 | `hkdfguard-cryptoprovider-aesgcm256`  | HkdfGuard.CryptoProvider.AesGcm256   | `AesGcmCryptoProviderImpl`, `AesGcmCryptoProviderFactoryImpl`, `AesGcmPipelineDataProtectorImpl` |
 | `hkdfguard-remote-common`             | -                                    | Internal: the strict JSON reader `hkdfguard-cache`, the HashiCorp Vault modules and the pipeline writers take secrets out of response bodies with. Not an API for applications |
 | `hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a port of vault-client-go generated from Vault's OpenAPI spec for the endpoints HkdfGuard needs (logins and tokens, KV, cubbyhole, transit, a few of `sys/`), holding tokens only protected by a key ring; and what the two HashiCorp Vault modules share: `VaultTokenProvider`, `StaticVaultToken`, `VaultTokenSource`, `StaticVaultTokenSource`, `VaultRequestException`, `VaultHttp` |
 | `hkdfguard-platform`                  | -                                    | Internal: the OS calls and path checks `hkdfguard-native-interop` and `hkdfguard-securefile` share - Windows security descriptors and SIDs, Linux and macOS file status, the symbolic-link-following path walk (Java 25+). Not an API for applications |
 | `hkdfguard-native-interop`            | HkdfGuard.Native.Interop             | Loads and verifies the native library and binds its C API: `NativeStatus`, `NativeProcessHardening` (Java 25+) |
-| `hkdfguard-securefile`                | HkdfGuard.SecureFile                 | `TrustedKeyFile`, `KeyFileTrust`: the native library's key-file location and content checks, in Java; `TrustedFile`: the same location checks for any other file (a secret's, a certificate), with a caller-given size limit and none of a key file's content rules (Java 25+) |
-| `hkdfguard-keywrapping-awskms`        | HkdfGuard.KeyWrapping.AwsKms         | `AwsKmsKeyWrapperImpl` over one symmetric AWS KMS key, through the AWS SDK for Java 2.x (Java 25+) |
-| `hkdfguard-keywrapping-azurekeyvault` | HkdfGuard.KeyWrapping.AzureKeyVault  | `AzureKeyVaultKeyWrapperImpl` over an RSA wrapping key and an EC P-256 signing key in Azure Key Vault, through the Azure SDK for Java (Java 25+) |
-| `hkdfguard-keywrapping-googlekms`     | HkdfGuard.KeyWrapping.GoogleKms      | `GoogleKmsKeyWrapperImpl` over one symmetric Google Cloud KMS key, through the Google Cloud client for Cloud KMS (Java 25+) |
-| `hkdfguard-keywrapping-hashicorpvault` | HkdfGuard.KeyWrapping.HashiCorpVault | `HashiCorpVaultTransitKeyWrapperImpl` over one key in a HashiCorp Vault transit secrets engine, through `java.net.http`, with a `VaultTokenSource` (Java 25+) |
+| `hkdfguard-securefile`                | HkdfGuard.SecureFile                 | `KeyFileTrust`: the native library's trusted locations, as Java sees them; `TrustedFile`: the same location checks for any file Java reads itself (a secret's, a certificate), with a caller-given size limit. Key files are read only by the native library (Java 25+) |
 | `hkdfguard-dataencryptionkey`         | HkdfGuard.DataEncryptionKey          | `KeyRingImpl`, `KeyRingBuilder`, `DataEncryptionKeyImpl`, `DefaultFormatProviderImpl` |
 | `hkdfguard-cache`                     | HkdfGuard.Cache                      | `ProtectedCacheImpl`, `ProtectedCacheCollectionImpl`; `RemoteSecretCache`, `SecretValueSink`, `SecretJsonBody`: the shared base of the secret-store caches below |
 | `hkdfguard-cache-awssecretsmanager`   | HkdfGuard.Cache.AwsSecretsManager    | `AwsSecretsManagerSecretCacheImpl` over AWS Secrets Manager, through the AWS SDK for Java 2.x |
@@ -56,17 +50,15 @@ fail whenever the checked-in code isn't what the spec generates (see
 `hkdfguard-test-support`: `NativeTestEnvironment`, the helper the
 native integration tests of several modules share (which provisioned service they use, and where key
 files may be written), and `WindowsTempDirectory`, the folder the Windows key-file tests of
-hkdfguard-securefile and the AWS KMS, Azure Key Vault, Google Cloud KMS and HashiCorp Vault transit
-wrappers write to. It is
+hkdfguard-securefile write to. It is
 test code only - a test-scope dependency of hkdfguard-dataencryptionkey, hkdfguard-cache,
-hkdfguard-cache-filepersecret, hkdfguard-cache-jsonsecretsfile, hkdfguard-securefile, hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
-hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, compiled straight into hkdfguard-native-interop's tests (which it
+hkdfguard-cache-filepersecret, hkdfguard-cache-jsonsecretsfile and hkdfguard-securefile, compiled straight into hkdfguard-native-interop's tests (which it
 depends on) - and is never published, signed or shipped in a release.
 
 Naming: interfaces drop the .NET `I` prefix (`ICryptoProvider` -> `CryptoProvider`), and the classes
-implementing them end in `Impl` (.NET's `AwsKmsKeyWrapper` is `AwsKmsKeyWrapperImpl`).
+implementing them end in `Impl` (.NET's `AzureKeyVaultSecretCache` is `AzureKeyVaultSecretCacheImpl`).
 Plain data classes and static helpers that implement no interface (`HkdfGuardOptions`,
-`KeyFileOptions`, `KeyFileTrust`, `TrustedKeyFile`, `TrustedFile`) keep their .NET names.
+`KeyFileOptions`, `KeyFileTrust`, `TrustedFile`) keep their .NET names.
 
 ## Example
 
@@ -276,8 +268,7 @@ files with `new CertificateOptionsLoader(passwords, clock, trust)`. A file somew
 with an `UncheckedIOException` holding an `AccessDeniedException` that names the folder at fault.
 The checks concern who can write a file, not who can read it: keeping an unencrypted key
 (`allowUnprotectedPrivateKey`) unreadable to other accounts is the deployment's to do. The module
-needs Java 25 and native access for `hkdfguard-securefile` and `hkdfguard-platform`, as
-[a key wrapper that reads key files](#wrapping-under-aws-kms-instead) does. A password longer than
+needs Java 25 and native access for `hkdfguard-securefile` and `hkdfguard-platform`. A password longer than
 65,536 chars (`MAX_PASSWORD_LENGTH`) is refused before a buffer is made for it.
 
 A PKCS#12 file is opened through `KeyStore` "PKCS12" (with an empty password when
@@ -392,9 +383,7 @@ path, grant each of these modules you use and `hkdfguard-platform`:
 --enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform
 ```
 
-The Google Cloud KMS wrapper's gRPC transport loads a native library too; see
-[Wrapping under Google Cloud KMS instead](#wrapping-under-google-cloud-kms-instead).
- The native library is installed separately and
+The native library is installed separately and
 loaded only from its verified location, exactly as in .NET (path ACLs, Authenticode signer/root/EKU
 and PE checks on Windows, and after loading, that the module Windows mapped is the verified file;
 ownership, code signature and dyld checks on macOS; ownership, the
@@ -522,10 +511,7 @@ could write or replace. Each refusal names the path and the native status, and i
 `InvalidKeyFileException` (-35 too short, -36 too long, -37 plaintext key, -38 malformed), or a
 plain `IOException` (-34 and anything else). `KeyWrapper.readKeyFileAsync` has no default, so
 any other key wrapper must read key files itself, and must refuse one another account could have
-written or replaced. `hkdfguard-securefile`'s `TrustedKeyFile.readAsync` does that in Java, by the
-same rules and with the same exceptions, for key wrappers with no native library to read through;
-`AwsKmsKeyWrapperImpl`, `AzureKeyVaultKeyWrapperImpl`, `GoogleKmsKeyWrapperImpl` and
-`HashiCorpVaultTransitKeyWrapperImpl` read key files with it.
+written or replaced. Only the native library reads key files.
 
 **Status codes.** The Windows, Linux and macOS native libraries share one `HKDFGUARD_ERR_*` table,
 number for number, and every failure message names the status and what it means:
@@ -613,275 +599,6 @@ application's logging sends it) saying that later threads stay open.
 The Spring Boot starter deliberately has no property for this: auto-configuration runs after
 Spring has started its own threads and loaded the application's classes, too late to be the
 "first thing at startup" it should be, so call it in `main` before `SpringApplication.run`.
-
-## Wrapping under AWS KMS instead
-
-`AwsKmsKeyWrapperImpl` (artifact `hkdfguard-keywrapping-awskms`) is a `KeyWrapper` over one
-symmetric AWS KMS key. Use it in place of `NativeHkdfKeyWrapperV1Impl` wherever a wrapper is taken.
-Every call is a KMS request, authorized by the process's IAM credentials and recorded in CloudTrail:
-
-```java
-// The application builds the client, keeps it open while anything uses the wrapper, and closes it.
-var kms = KmsAsyncClient.builder()                       // default credential and region chain
-        .httpClientBuilder(NettyNioAsyncHttpClient.builder())
-        .build();
-var wrapper = new AwsKmsKeyWrapperImpl(kms,
-        "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
-        Map.of("purpose", "my.service"));
-```
-
-- `generateAndWrapAsync` calls `GenerateDataKeyWithoutPlaintext` for an AES-256 key, so the
-  plaintext DEK never leaves KMS on that call. `wrapAsync` calls `Encrypt` and `unwrapAsync` calls `Decrypt`.
-- The key is pinned on every `Decrypt`. A symmetric ciphertext names its own key, and without the pin
-  a substituted key file wrapped under any other key the principal may use would still be revealed.
-  Prefer a key ARN to an alias: `Decrypt` resolves an alias when it is called, so re-pointing the
-  alias makes DEKs wrapped under the old key unreadable. KMS's automatic key rotation keeps the
-  ARN and needs nothing here.
-- The optional encryption context is KMS's AAD. It is bound into every wrapped DEK, required again
-  to reveal it, and can be required by the key policy (`kms:EncryptionContext:purpose`). CloudTrail
-  logs it in plaintext, so it must never hold a secret. Without one, a key file wrapped under the
-  key for any service is accepted by every service sharing it, so a wrapper made without a context
-  logs a warning: give each application its own.
-- Failures complete the future with a `CryptographicException` naming KMS's error code (for example
-  `AccessDeniedException` or `InvalidCiphertextException`) and the HTTP status, with the AWS
-  exception as its cause; argument errors throw from the call. Cancellation - a cancelled future, or
-  the SDK's `AbortedException` - is passed on unwrapped, and cancelling a returned future cancels its
-  KMS request. A failed unwrap zeroes the caller's buffer.
-- Key files are read only from where no untrusted account could have written or replaced them, by
-  the native library's rules, checked in Java by `hkdfguard-securefile`: on Windows, a local fixed
-  drive, reached through no link, junction or substituted drive, with the file and every folder
-  above it owned and modifiable only by SYSTEM, Administrators or TrustedInstaller; on Linux and
-  macOS, the file and every directory above it owned by root and writable by no one else, neither by
-  their mode bits nor through a POSIX ACL (Linux) or extended ACL (macOS), following only root-owned
-  links. A `KeyFileTrust` passed to the constructor adds the deployment's own account
-  or group. A file that looks like an unwrapped key is refused too. A KMS ciphertext is about 184
-  bytes, well inside `WrappedKeyLimits.MAX_BYTES`.
-- Plaintext the wrapper can reach is zeroed: its copy of the key sent to `Encrypt`, and the array
-  inside the `SdkBytes` `Decrypt` returns. The SDK's JSON request and response bodies, and the array
-  it decodes the response's base64 into before copying it, aren't exposed, so they can't be.
-- The principal needs `kms:Encrypt`, `kms:Decrypt` and `kms:GenerateDataKeyWithoutPlaintext` on the key.
-  A process that only reads existing key files needs only `kms:Decrypt`.
-
-**Dependencies.** The module depends on `software.amazon.awssdk:kms`, at the version the
-`software.amazon.awssdk:bom` in this build's parent POM pins, but excludes the SDK's two default HTTP
-clients (`netty-nio-client` and `apache5-client`, which the SDK otherwise adds at run time): the
-application builds the client, so it chooses the HTTP client, and no consumer gets Netty's
-dependency tree on its class path without asking for it. Add the one you build your
-`KmsAsyncClient` with - `software.amazon.awssdk:netty-nio-client` or
-`software.amazon.awssdk:aws-crt-client` - at the same SDK version, ideally by importing the same
-`software.amazon.awssdk:bom`. Without one, `KmsAsyncClient.builder().build()` fails with "Unable to
-load an HTTP implementation". There is no Spring Boot auto-configuration for it (as in .NET, whose
-dependency-injection package doesn't wire AWS either): declare the wrapper as your `KeyWrapper`
-bean, and the client as a bean Spring closes.
-
-[Wrap keys with AWS KMS](docs/how-to/use-aws-kms.md) walks through creating the key, the IAM
-permissions for each role, credentials, and creating key files.
-[Run the AWS KMS integration tests](docs/how-to/run-aws-kms-integration-tests.md) sets up a key of
-your own for `AwsKmsIntegrationTest`, which is otherwise reported as skipped.
-
-## Wrapping under Azure Key Vault instead
-
-`AzureKeyVaultKeyWrapperImpl` (artifact `hkdfguard-keywrapping-azurekeyvault`) is a `KeyWrapper` over
-two Azure Key Vault keys: an RSA key (2048 or 3072 bits) that wraps every DEK with RSA-OAEP-256, and
-a separate EC P-256 key that signs every wrapped DEK with ES256. Use it in place of
-`NativeHkdfKeyWrapperV1Impl` wherever a wrapper is taken. The private keys never leave Key Vault;
-unwrapping and signing are Key Vault requests, authorized by the process's Azure credential:
-
-```java
-var wrapper = new AzureKeyVaultKeyWrapperImpl(
-        "https://myvault.vault.azure.net/keys/myapp-wrap",
-        "https://myvault.vault.azure.net/keys/myapp-sign",
-        new DefaultAzureCredentialBuilder().build(),     // a managed identity when deployed
-        "com.example.myapp");
-```
-
-- Why two keys: RSA-OAEP wrapping needs only the public key, so on its own anyone could make a
-  wrapped DEK holding a key they chose. Unwrap verifies the signature first and refuses anything a
-  principal allowed to `sign` didn't make. Give `sign` to the pipeline that creates key files,
-  never to the application. The wrapper refuses the same key for both jobs.
-- Both keys are pinned. Each wrapped DEK records only the versions of the two keys it was made
-  with; the vault and key names always come from the constructor. Rotating either key in Key Vault
-  needs nothing here, as long as versions in use stay enabled. Give identifiers without a version.
-  An identifier with a version pins it for unwrapping too: a wrapped DEK made under any other
-  version of that key is refused before any call, so name one only when every key file in use was
-  made under it. A wrapped DEK longer than 512 bytes is refused unparsed.
-- Disabling a signing key version revokes the key files it signed. The SDK verifies locally with a
-  public key it fetched once, so every unwrap first reads that version's state from Key Vault and
-  refuses a disabled one. Expiry doesn't revoke: Key Vault still verifies under an expired key.
-- The optional context is bound into the signature and must be given again, exactly, to reveal the
-  DEK. It isn't secret. A wrapper made without one logs a warning (event 15): any application
-  sharing the keys can then use its key files.
-- Wrapping is always a Key Vault request, and that rests on the Azure SDK. The SDK encrypts in the
-  process, with a public key it fetched once, for the algorithms it implements itself (RSA1_5 and
-  RSA-OAEP). It does not implement RSA-OAEP-256, so every wrap goes to Key Vault, which wraps under
-  the key's current version and refuses a disabled one. If a later SDK release adds RSA-OAEP-256
-  locally, a wrapper already running could keep wrapping under the version it first fetched, even
-  after that version is rotated or disabled. `azure-security-keyvault-keys` 4.12.1, which this
-  build pins, has no such implementation; check again when the Azure SDK BOM moves.
-- Key Vault has no "generate data key": `generateAndWrapAsync` generates the DEK in the process,
-  wraps it and zeroes it. Plaintext the wrapper owns is zeroed - its copy of the key sent to be
-  wrapped, and its copy of the revealed key. The SDK's request and response bodies, and the array
-  inside the `UnwrapResult` (whose getter returns a copy), aren't exposed, so they can't be.
-- Wrapped DEKs are byte for byte the .NET `AzureKeyVaultKeyWrapper`'s, so a key file made by either
-  is read by the other, given the same keys and context.
-- Failures complete the future with a `CryptographicException` naming Key Vault's error code (for
-  example `Forbidden` or `KeyNotFound`) and the HTTP status, with the Azure exception as its cause;
-  argument errors throw from the call. Cancelling a returned future cancels the Key Vault request in
-  flight. A failed unwrap zeroes the caller's buffer.
-- Key files are read through `hkdfguard-securefile`, by the same rules as for AWS KMS. A wrapped DEK
-  under RSA-2048 is 359 bytes, and under RSA-3072 487, inside `WrappedKeyLimits.MAX_BYTES`.
-
-**Dependencies.** The module depends on `com.azure:azure-security-keyvault-keys`, at the version the
-`com.azure:azure-sdk-bom` in this build's parent POM pins, but excludes the HTTP client it declares
-(`azure-core-http-netty`), as the AWS module does. The wrapper builds one Key Vault client per key
-version it uses, with the HTTP client azure-core finds on the class path; `azure-identity`, which most
-applications add for the credential, brings `azure-core-http-netty` with it, or add
-`com.azure:azure-core-http-jdk-httpclient` for the JDK's own. The longest constructor takes a
-`Consumer<CryptographyClientBuilder>` for the HTTP client, retries, logging or service version.
-There is no Spring Boot auto-configuration for it: declare the wrapper as your `KeyWrapper` bean.
-
-[Wrap keys with Azure Key Vault](docs/how-to/use-azure-key-vault.md) walks through creating the keys,
-the roles for each identity, credentials, and creating key files.
-[Run the Azure Key Vault integration tests](docs/how-to/run-azure-key-vault-integration-tests.md)
-sets up a test vault for `AzureKeyVaultIntegrationTest`, which is otherwise reported as skipped.
-
-## Wrapping under Google Cloud KMS instead
-
-`GoogleKmsKeyWrapperImpl` (artifact `hkdfguard-keywrapping-googlekms`) is a `KeyWrapper` over one
-symmetric Google Cloud KMS key (purpose `ENCRYPT_DECRYPT`). Use it in place of
-`NativeHkdfKeyWrapperV1Impl` wherever a wrapper is taken. Every call is a Cloud KMS request,
-authorized by the process's Google credential through IAM and recorded in Cloud Audit Logs:
-
-```java
-// The application creates the client, keeps it open while anything uses the wrapper, and closes it.
-var kms = GoogleKmsKeyWrapperImpl.createClient();       // Application Default Credentials
-var wrapper = new GoogleKmsKeyWrapperImpl(kms,
-        "projects/my-project/locations/us-east1/keyRings/myapp/cryptoKeys/myapp-wrap",
-        "com.example.myapp");
-```
-
-- `wrapAsync` calls `Encrypt` and `unwrapAsync` calls `Decrypt`. Cloud KMS has no "generate data
-  key", so `generateAndWrapAsync` generates the DEK in the process, wraps it and zeroes it.
-- The key is pinned: `Decrypt` is always called against the configured key, and Cloud KMS refuses a
-  ciphertext made under any other. Give the key's resource name, never a key version: `Encrypt` uses
-  the primary version, and a ciphertext names the version that made it, so rotation needs nothing
-  here as long as versions in use stay enabled.
-- A fixed HkdfGuard label and the optional context are bound into every wrapped DEK as AAD, and must
-  be presented again, exactly, to reveal it. The label stops a ciphertext the same key made for
-  anything else being accepted as a DEK. Neither is secret. A wrapper made without a context logs a
-  warning, since it accepts a key file made for any service sharing the key.
-- Every request and response carries a CRC32C checksum, as Google recommends, so data corrupted in
-  transit is refused rather than stored or used.
-- Wrapped DEKs are byte for byte the .NET `GoogleKmsKeyWrapper`'s, so a key file made by either is
-  read by the other, given the same key and context. A wrapped DEK is about 113 bytes.
-- Failures complete the future with a `CryptographicException` naming the gRPC status and Google's
-  description (for example `PERMISSION_DENIED: Permission 'cloudkms.cryptoKeyVersions.useToDecrypt'
-  denied...` or `INVALID_ARGUMENT: Decryption failed.`), with the client's `ApiException` as its
-  cause; argument errors throw from the call. The client's own retries (of `UNAVAILABLE`, for
-  example) happen before the future completes. Cancelling a returned future cancels the gRPC call. A
-  failed unwrap zeroes the caller's buffer.
-- Plaintext the wrapper can reach is zeroed: its copy of the key sent to `Encrypt` (once the call,
-  retries included, has completed), and the array inside the `ByteString` `Decrypt` returns. gRPC's
-  serialized request isn't exposed, so it can't be.
-- Create the client with `GoogleKmsKeyWrapperImpl.createClient()`, or from your own settings with
-  `KeyManagementServiceClient.create(GoogleKmsKeyWrapperImpl.withReceiveBufferScrubber(settings))`.
-  Either way the client reads each response into a buffer it zeroes afterwards. A client made any
-  other way leaves the last revealed DEK in a thread-local buffer gRPC reuses and never clears. The
-  wrapper can't add this to a client it is handed.
-- Key files are read through `hkdfguard-securefile`, by the same rules as for AWS KMS.
-- Symmetric encryption needs no secret beyond permission to use the key, so anyone allowed
-  `useToEncrypt` can make a key file the application accepts. Give the application Cloud KMS
-  CryptoKey Decrypter only, and the pipeline that creates key files CryptoKey Encrypter only.
-
-**Dependencies.** The module depends on `com.google.cloud:google-cloud-kms`, at the version the
-`com.google.cloud:libraries-bom` in this build's parent POM pins; import the same BOM to keep gRPC,
-Protobuf and gax at the versions it was tested with. Unlike the AWS and Azure SDKs, the client has
-its transport built in - gRPC over a shaded copy of Netty, which puts no Netty classes on the class
-path - so there is nothing to add or exclude. That transport loads a native library of its own, so
-on Java 25 grant it native access too: `--enable-native-access=ALL-UNNAMED` on the class path covers
-it, and on the module path add `io.grpc.netty.shaded`. The Cloud KMS client and gax name no module,
-so this module has no module descriptor either: its jar names its module,
-`io.github.runsecure.hkdfguard.keywrapping.googlekms`, for an application on the module path to
-require. There is no Spring Boot auto-configuration for it: declare the wrapper as your `KeyWrapper`
-bean, and the client as a bean Spring closes.
-
-[Wrap keys with Google Cloud KMS](docs/how-to/use-google-kms.md) walks through creating the key, the
-roles for each identity, credentials, and creating key files.
-[Run the Google Cloud KMS integration tests](docs/how-to/run-google-kms-integration-tests.md) sets up
-a key of your own for `GoogleKmsIntegrationTest`, which is otherwise reported as skipped.
-
-## Wrapping under HashiCorp Vault transit instead
-
-`HashiCorpVaultTransitKeyWrapperImpl` (artifact `hkdfguard-keywrapping-hashicorpvault`) is a
-`KeyWrapper` over one key in a HashiCorp Vault transit secrets engine. Use it in place of
-`NativeHkdfKeyWrapperV1Impl` wherever a wrapper is taken. The key never leaves Vault; every call is
-a request to Vault's HTTP API, authorized by the token's policy and recorded in Vault's audit log:
-
-```java
-var token = new StaticVaultTokenSource(System.getenv("VAULT_TOKEN"));   // or your own VaultTokenSource
-var wrapper = new HashiCorpVaultTransitKeyWrapperImpl(
-        URI.create("https://vault.example.com:8200"),
-        "myapp-kek",
-        token,
-        "com.example.myapp");
-```
-
-- `wrapAsync` calls `transit/encrypt/{key}` and `unwrapAsync` calls `transit/decrypt/{key}`.
-  Without a context, `generateAndWrapAsync` calls `transit/datakey/wrapped/{key}` with
-  `{"bits":256}`, so the plaintext DEK never leaves Vault; with one (which `datakey/wrapped` would
-  ignore) it generates the DEK in the process, wraps it with `encrypt` and zeroes it.
-- The key is pinned by its path, and a ciphertext carries only its key version, so a key file
-  wrapped under another key is refused. Vault's key rotation keeps the name: key files keep revealing
-  while their version is at or above the key's `min_decryption_version`. Use a non-derived AEAD key,
-  such as the default `aes256-gcm96`. Every wrapped DEK is checked to be 28 or 40 bytes longer than
-  its key, as an AEAD key's is, so an RSA or managed key is refused: anyone holding an RSA key's
-  public half could wrap a DEK of their own choosing.
-- The optional context is bound into every wrapped DEK as Vault's `associated_data`, and must be
-  given again, exactly, to reveal it. An answer whose warnings say Vault ignored a parameter is
-  refused, and before a wrapper reveals its first DEK it asks Vault to decrypt it under a context one
-  bit off, which Vault must refuse: a Vault too old for `associated_data` (before 1.9) ignores it
-  without a word, and fails every unwrap here instead. That is one extra decrypt request per wrapper,
-  which Vault's audit log shows refused. The context isn't secret. A wrapper made without one logs
-  a warning (event 15): any application allowed to use the transit key can then use its key files.
-- A wrapped DEK is Vault's ciphertext as it returns it, `vault:v{n}:{base64}`, in ASCII, byte for
-  byte the .NET `HashiCorpVaultTransitKeyWrapper`'s, so a key file made by either is read by the
-  other, given the same key and context. It is about 89 bytes.
-- The token comes from a `VaultTokenSource`, which copies it into a `char[]` the wrapper owns and
-  zeroes; logging in and renewing are the source's job. `StaticVaultTokenSource` holds one you
-  already have.
-- The address must be https. Plain http is accepted only when the options set `allowLoopbackHttp`,
-  and then only to a loopback IP address (`127.0.0.1`, `[::1]`), never a name such as `localhost`:
-  for a local Vault Agent or dev server. The wrapper's own `HttpClient` follows no
-  redirects, and a supplied one that does is refused unless `allowRedirects` is set. A request that
-  gets no answer, loses its connection, times out, or is answered 429 or a 5xx other than 501 is
-  retried (3-10 times, 200 ms doubling, plus jitter); options set the mount, a Vault Enterprise
-  namespace, the per-attempt timeout, and TLS (`VaultTlsOptions`: a private CA or a client
-  certificate, as PEM or a password-protected key store whose password the key ring encrypts).
-- Failures complete the future with a `CryptographicException` naming Vault's status and errors
-  (for example `Vault answered 403 Forbidden: permission denied`), with a `VaultRequestException`
-  (or, when Vault couldn't be reached, the `IOException`) as its cause; argument errors throw from
-  the call. Each call runs on a virtual thread of its own; cancelling the returned future abandons
-  the request. A failed unwrap zeroes the caller's buffer.
-- No DEK ever becomes a `String`: the `encrypt` request body is sent from an array the wrapper
-  owns, through a body publisher that doesn't copy it, Vault's answer is read straight off the
-  response stream into another and parsed by hand, and every one is zeroed. The token's header
-  value is the one copy that can't be: `java.net.http` takes a header only as a `String`. Below
-  `java.net.http`'s API, its own buffers (TLS, HTTP/2 framing, socket reads and writes) can't be
-  reached either.
-- Key files are read through `hkdfguard-securefile`, by the same rules as for AWS KMS.
-
-**Dependencies.** None beyond the JDK and HkdfGuard's own modules: HashiCorp publishes no Java SDK,
-and the community driver decodes every answer into `String`s, so the wrapper calls Vault's HTTP API
-through `java.net.http`, as the Vault cache does. The module has a descriptor,
-`io.github.runsecure.hkdfguard.keywrapping.hashicorpvault`. Close the wrapper to release its
-connections. There is no Spring Boot auto-configuration for it: declare the wrapper as your
-`KeyWrapper` bean.
-
-[Wrap keys with HashiCorp Vault transit](docs/how-to/use-hashicorp-vault-transit.md) walks through
-creating the key, the policy for each role, the token, and creating key files.
-[Run the HashiCorp Vault transit integration tests](docs/how-to/run-hashicorp-vault-transit-integration-tests.md)
-sets up a dev server for `HashiCorpVaultTransitIntegrationTest`, which is otherwise reported as
-skipped.
 
 ## Calling Vault's API
 

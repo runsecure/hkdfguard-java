@@ -9,14 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-import io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException;
-import io.github.runsecure.hkdfguard.abstractions.WrappedKeyLimits;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFiles;
 import io.github.runsecure.hkdfguard.testsupport.WindowsTempDirectory;
-import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
@@ -24,24 +20,26 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
-import java.util.Base64;
-import java.util.HexFormat;
-import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 
-class TrustedKeyFileTest {
+/**
+ * TrustedFile's location checks against real files and folders: the symbolic-link, ownership and
+ * permission rules every trusted read applies (WindowsKeyFileChecks, UnixKeyFileChecks). These ran
+ * through TrustedKeyFile until it was removed (hkdfguard-dotnet docs/specs/native-integration-v1.md
+ * §4, D13: only the native library reads a key file); they hold TrustedFile, which reads secrets
+ * files and certificates, to the same rules.
+ */
+class TrustedFileLocationTest {
+    private static final int LIMIT = 4096;
+
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private static byte[] random(int length) {
@@ -50,17 +48,9 @@ class TrustedKeyFileTest {
         return bytes;
     }
 
-    // About the size of a KMS ciphertext blob for a 32-byte DEK.
+    // Any small file's contents: TrustedFile has no rules about them.
     private static byte[] wrapped() {
         return random(184);
-    }
-
-    private static byte[] readContents(byte[] contents) throws IOException {
-        return TrustedKeyFile.readContents(new ByteArrayInputStream(contents), "v1.key");
-    }
-
-    private static boolean looksLikePlaintextKey(byte[] contents) {
-        return TrustedKeyFile.looksLikePlaintextKey(contents, contents.length);
     }
 
     /** The failure a completed future holds; fails the test if it succeeded. */
@@ -83,169 +73,6 @@ class TrustedKeyFileTest {
         }
     }
 
-    // --- Contents ----------------------------------------------------------------------------
-
-    @Test
-    void readContents_AWrappedKey_IsReturnedExactly() throws IOException {
-        var wrapped = wrapped();
-
-        assertArrayEquals(wrapped, readContents(wrapped));
-    }
-
-    @Test
-    void readContents_ExactlyTheLimit_IsAccepted() throws IOException {
-        var wrapped = random(WrappedKeyLimits.MAX_BYTES);
-
-        assertArrayEquals(wrapped, readContents(wrapped));
-    }
-
-    @Test
-    void readContents_Empty_IsRefused() {
-        var ex = assertThrows(InvalidKeyFileException.class, () -> readContents(new byte[0]));
-        assertTrue(ex.getMessage().contains("empty"));
-    }
-
-    @Test
-    void readContents_OverTheLimit_IsRefused_ReadingOnlyOneBytePast() {
-        var stream = new CountingInputStream(new byte[WrappedKeyLimits.MAX_BYTES * 4]);
-
-        assertThrows(InvalidKeyFileException.class, () -> TrustedKeyFile.readContents(stream, "v1.key"));
-        assertEquals(WrappedKeyLimits.MAX_BYTES + 1, stream.position);
-    }
-
-    @Test
-    void readContents_APlaintextKey_IsRefused_AsExposed() {
-        var ex = assertThrows(InvalidKeyFileException.class, () -> readContents(random(32)));
-        assertTrue(ex.getMessage().contains("exposed"));
-    }
-
-    static Stream<String> plaintextKeysAsText() {
-        // Fixed, so the standard and URL-safe encodings always differ: FB EF BE encodes as "++++",
-        // FF FF FF as "////". A random key would sometimes encode with neither, merging two rows.
-        var key = new byte[32];
-        for (var i = 0; i < key.length; i++)
-            key[i] = (byte) switch (i % 6) {
-                case 0 -> 0xFB;
-                case 1 -> 0xEF;
-                case 2 -> 0xBE;
-                default -> 0xFF;
-            };
-        var hex = HexFormat.of().withUpperCase().formatHex(key);
-        var base64 = Base64.getEncoder().encodeToString(key);
-        var urlSafe = base64.replace('+', '-').replace('/', '_');
-        return Stream.of(
-                hex,
-                hex.toLowerCase(Locale.ROOT) + "\n",
-                base64,
-                base64.replaceAll("=+$", ""),
-                urlSafe,
-                urlSafe.replaceAll("=+$", "") + "\r\n",
-                "  \t" + base64 + " \n");
-    }
-
-    @ParameterizedTest
-    @MethodSource("plaintextKeysAsText")
-    void looksLikePlaintextKey_AKeyWrittenAsText_IsDetected(String text) {
-        assertTrue(looksLikePlaintextKey(text.getBytes(StandardCharsets.US_ASCII)));
-    }
-
-    @Test
-    void looksLikePlaintextKey_RawKey_IsDetected() {
-        assertTrue(looksLikePlaintextKey(random(32)));
-    }
-
-    private static byte[] concat(byte[] first, byte... second) {
-        var both = java.util.Arrays.copyOf(first, first.length + second.length);
-        System.arraycopy(second, 0, both, first.length, second.length);
-        return both;
-    }
-
-    @Test
-    void looksLikePlaintextKey_RawKeyAndALineEnding_IsDetected() {
-        assertTrue(looksLikePlaintextKey(concat(random(32), (byte) '\n')));
-        assertTrue(looksLikePlaintextKey(concat(random(32), (byte) '\r', (byte) '\n')));
-    }
-
-    @ParameterizedTest
-    @ValueSource(bytes = {0x0A, 0x20, 0x0D, 0x09})
-    void looksLikePlaintextKey_RawKeyEndingInWhitespaceAndALineEnding_IsDetected(byte last) {
-        // Decided by length and the line ending alone: trimming would mis-measure this key.
-        var key = random(32);
-        key[31] = last;
-
-        assertTrue(looksLikePlaintextKey(concat(key, (byte) '\n')));
-        assertTrue(looksLikePlaintextKey(concat(key, (byte) '\r', (byte) '\n')));
-    }
-
-    static Stream<byte[]> rawKeysWithSomethingElseAfter() {
-        return Stream.of(
-                concat(random(32), (byte) '\r'),                  // 33 bytes, but not LF
-                concat(random(32), (byte) '\n', (byte) '\n'),     // 34 bytes, but not CRLF
-                concat(random(32), (byte) '\n', (byte) '\r'),     // 34 bytes, LF CR
-                concat(random(32), (byte) ' ', (byte) '\n'),      // 34 bytes, not CRLF
-                // 31 bytes and LF (or 30 and CRLF) is 32 bytes, refused as a raw key already.
-                concat(random(30), (byte) '\n'),                  // 30 bytes and LF
-                concat(random(29), (byte) '\r', (byte) '\n'),     // 29 bytes and CRLF
-                concat(random(32), (byte) 'x', (byte) '\n'));     // 33 bytes and LF
-    }
-
-    @ParameterizedTest
-    @MethodSource("rawKeysWithSomethingElseAfter")
-    void looksLikePlaintextKey_RawBytesWithoutExactlyOneLineEnding_IsNotDetected(byte[] contents) throws IOException {
-        assertFalse(looksLikePlaintextKey(contents));
-        // Falls through to the rest of the checks, which this size passes.
-        assertArrayEquals(contents, readContents(contents));
-    }
-
-    @Test
-    void readContents_APlaintextKeyAndALineEnding_IsRefused_AsExposed() {
-        var lf = assertThrows(InvalidKeyFileException.class, () -> readContents(concat(random(32), (byte) '\n')));
-        assertTrue(lf.getMessage().contains("exposed"));
-        var crlf = assertThrows(InvalidKeyFileException.class, () -> readContents(concat(random(32), (byte) '\r', (byte) '\n')));
-        assertTrue(crlf.getMessage().contains("exposed"));
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",   // one hex digit short
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaazz",  // not hex
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",                        // too short for base64
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",                     // too long for base64
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+-",                       // mixes the two alphabets
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!",                       // not base64
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",                     // 45 characters
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",                      // 44, but padded for 31 bytes
-    })
-    void looksLikePlaintextKey_OtherText_IsNotDetected(String text) {
-        assertFalse(looksLikePlaintextKey(text.getBytes(StandardCharsets.US_ASCII)));
-    }
-
-    @Test
-    void looksLikePlaintextKey_TheTestInputsAreTheLengthsTheyClaim() {
-        // The rows above are spelt out; this keeps them honest.
-        assertEquals(63, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".length());
-        assertEquals(42, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".length());
-        assertEquals(45, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".length());
-        assertEquals(44, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".length());
-    }
-
-    @Test
-    void looksLikePlaintextKey_AWrappedKey_IsNotDetected() {
-        assertFalse(looksLikePlaintextKey(wrapped()));
-        assertFalse(looksLikePlaintextKey(random(TrustedKeyFile.PLAINTEXT_TEXT_SCAN_LIMIT)));
-    }
-
-    @Test
-    void readAsync_EmptyPath_IsAnArgumentError() {
-        assertThrows(IllegalArgumentException.class, () -> TrustedKeyFile.readAsync(Path.of(""), KeyFileTrust.ADMINISTRATORS_ONLY));
-    }
-
-    @Test
-    void readAsync_NullArguments_AreRefused() {
-        assertThrows(NullPointerException.class, () -> TrustedKeyFile.readAsync(null, KeyFileTrust.ADMINISTRATORS_ONLY));
-        assertThrows(NullPointerException.class, () -> TrustedKeyFile.readAsync(Path.of("v1.key"), null));
-    }
-
     @Test
     void keyFileTrust_CopiesItsLists_AndRefusesIdsOutOfRange() {
         var sids = new java.util.ArrayList<>(java.util.List.of("S-1-5-21-1-2-3-1005"));
@@ -266,7 +93,7 @@ class TrustedKeyFileTest {
         try (var dir = new WindowsTempDirectory()) {
             var path = dir.write("v1.key", wrapped());
 
-            var ex = failure(AccessDeniedException.class, TrustedKeyFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY));
+            var ex = failure(AccessDeniedException.class, TrustedFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
             assertTrue(ex.getMessage().contains("not trusted"));
         }
     }
@@ -278,7 +105,7 @@ class TrustedKeyFileTest {
             var wrapped = wrapped();
             var path = dir.write("v1.key", wrapped);
 
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(path, trustCurrentWindowsUser())));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(path, trustCurrentWindowsUser(), LIMIT)));
         }
     }
 
@@ -293,7 +120,7 @@ class TrustedKeyFileTest {
             Assumptions.assumeTrue(workingDirectory.getRoot().equals(path.getRoot()), "The temp folder is on another drive than the working directory.");
             var relative = workingDirectory.relativize(path);
             assertFalse(relative.isAbsolute());
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(relative, trustCurrentWindowsUser())));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(relative, trustCurrentWindowsUser(), LIMIT)));
         }
     }
 
@@ -305,7 +132,7 @@ class TrustedKeyFileTest {
             // Users: Write.
             icacls(path.toString(), "/grant", "*S-1-5-32-545:(W)");
 
-            var ex = failure(AccessDeniedException.class, TrustedKeyFile.readAsync(path, trustCurrentWindowsUser()));
+            var ex = failure(AccessDeniedException.class, TrustedFile.readAsync(path, trustCurrentWindowsUser(), LIMIT));
             assertTrue(ex.getMessage().contains("grants"));
         }
     }
@@ -319,8 +146,8 @@ class TrustedKeyFileTest {
             var shortPath = Path.of(WindowsTempDirectory.shortPath(path.toString()));
 
             // The full path expands 8.3 names, so the folders checked are the real ones.
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(shortPath, trustCurrentWindowsUser())));
-            failure(AccessDeniedException.class, TrustedKeyFile.readAsync(shortPath, KeyFileTrust.ADMINISTRATORS_ONLY));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(shortPath, trustCurrentWindowsUser(), LIMIT)));
+            failure(AccessDeniedException.class, TrustedFile.readAsync(shortPath, KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
         }
     }
 
@@ -328,7 +155,7 @@ class TrustedKeyFileTest {
     @EnabledOnOs(value = OS.WINDOWS, disabledReason = "Windows only.")
     void readAsync_Windows_AMissingFile_IsNotFound() throws IOException {
         try (var dir = new WindowsTempDirectory()) {
-            failure(NoSuchFileException.class, TrustedKeyFile.readAsync(dir.path().resolve("missing.key"), trustCurrentWindowsUser()));
+            failure(NoSuchFileException.class, TrustedFile.readAsync(dir.path().resolve("missing.key"), trustCurrentWindowsUser(), LIMIT));
         }
     }
 
@@ -338,7 +165,7 @@ class TrustedKeyFileTest {
         try (var dir = new WindowsTempDirectory()) {
             var path = dir.write("v1.key", wrapped());
             try (var writer = new FileOutputStream(path.toFile(), true)) {
-                var ex = failure(IOException.class, TrustedKeyFile.readAsync(path, trustCurrentWindowsUser()));
+                var ex = failure(IOException.class, TrustedFile.readAsync(path, trustCurrentWindowsUser(), LIMIT));
                 assertFalse(ex instanceof AccessDeniedException || ex instanceof NoSuchFileException);
                 assertNotNull(writer);
             }
@@ -349,7 +176,7 @@ class TrustedKeyFileTest {
     @EnabledOnOs(value = OS.WINDOWS, disabledReason = "Windows only.")
     void readAsync_Windows_AUncPath_IsRefusedWithoutBeingOpened() {
         var ex = failure(AccessDeniedException.class,
-                TrustedKeyFile.readAsync(Path.of("\\\\hkdfguard-no-such-server.invalid\\share\\v1.key"), KeyFileTrust.ADMINISTRATORS_ONLY));
+                TrustedFile.readAsync(Path.of("\\\\hkdfguard-no-such-server.invalid\\share\\v1.key"), KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
         assertTrue(ex.getMessage().contains("UNC"));
     }
 
@@ -359,7 +186,7 @@ class TrustedKeyFileTest {
         try (var dir = new WindowsTempDirectory()) {
             var path = dir.write("v1.key", wrapped());
 
-            failure(IllegalArgumentException.class, TrustedKeyFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY.withWindowsPrincipals("S-1-1-0")));
+            failure(IllegalArgumentException.class, TrustedFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY.withWindowsPrincipals("S-1-1-0"), LIMIT));
         }
     }
 
@@ -382,7 +209,7 @@ class TrustedKeyFileTest {
         try {
             var path = Files.write(dir.resolve("v1.key"), wrapped());
 
-            failure(AccessDeniedException.class, TrustedKeyFile.readAsync(path, unixTrustCurrentUser()));
+            failure(AccessDeniedException.class, TrustedFile.readAsync(path, unixTrustCurrentUser(), LIMIT));
         } finally {
             deleteRecursively(dir);
         }
@@ -397,7 +224,7 @@ class TrustedKeyFileTest {
         try {
             var path = Files.write(dir.resolve("v1.key"), wrapped());
 
-            failure(AccessDeniedException.class, TrustedKeyFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY));
+            failure(AccessDeniedException.class, TrustedFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
         } finally {
             deleteRecursively(dir);
         }
@@ -406,21 +233,7 @@ class TrustedKeyFileTest {
     @Test
     @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
     void readAsync_Unix_AMissingFile_IsNotFound() {
-        failure(NoSuchFileException.class, TrustedKeyFile.readAsync(Path.of("/hkdfguard-missing-" + UUID.randomUUID() + ".key"), KeyFileTrust.ADMINISTRATORS_ONLY));
-    }
-
-    @Test
-    @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
-    void readAsync_Unix_ARootOwnedSystemFile_PassesTheLocationChecks() throws Exception {
-        // /etc/hosts: root-owned all the way up, and not a key - so it's refused for its contents
-        // (or size), never for where it lives.
-        try {
-            await(TrustedKeyFile.readAsync(Path.of("/etc/hosts"), KeyFileTrust.ADMINISTRATORS_ONLY));
-        } catch (AccessDeniedException e) {
-            fail("/etc/hosts was refused for its location: " + e.getMessage());
-        } catch (InvalidKeyFileException expected) {
-            // Its contents.
-        }
+        failure(NoSuchFileException.class, TrustedFile.readAsync(Path.of("/hkdfguard-missing-" + UUID.randomUUID() + ".key"), KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
     }
 
     @Test
@@ -439,12 +252,12 @@ class TrustedKeyFileTest {
             Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
             var link = Files.createSymbolicLink(dir.resolve("current.key"), Path.of("v1.key"));
 
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(path, trust)));
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(link, trust)));
-            assertArrayEquals(wrapped, await(TrustedKeyFile.readAsync(dir.resolve("../" + dir.getFileName() + "/./v1.key"), trust)));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(path, trust, LIMIT)));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(link, trust, LIMIT)));
+            assertArrayEquals(wrapped, await(TrustedFile.readAsync(dir.resolve("../" + dir.getFileName() + "/./v1.key"), trust, LIMIT)));
             if (trust.unixUserIds().getFirst() != 0) {
                 // The same file and link, owned by a user only the first trust names.
-                failure(AccessDeniedException.class, TrustedKeyFile.readAsync(link, KeyFileTrust.ADMINISTRATORS_ONLY));
+                failure(AccessDeniedException.class, TrustedFile.readAsync(link, KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
             }
         } finally {
             deleteRecursively(dir);
@@ -487,32 +300,6 @@ class TrustedKeyFileTest {
         }
     }
 
-    /** Counts what is read from it, as .NET's MemoryStream.Position would. */
-    private static final class CountingInputStream extends InputStream {
-        private final byte[] data;
-        int position;
-
-        CountingInputStream(byte[] data) {
-            this.data = data;
-        }
-
-        @Override
-        public int read() {
-            return position < data.length ? data[position++] & 0xFF : -1;
-        }
-
-        @Override
-        public int read(byte[] buffer, int offset, int length) {
-            if (position >= data.length)
-                return -1;
-            var count = Math.min(length, data.length - position);
-            System.arraycopy(data, position, buffer, offset, count);
-            position += count;
-            return count;
-        }
-    }
-
-    /** Trusts the account running the tests, which owns, and may modify, its own temp folder. */
     private static KeyFileTrust trustCurrentWindowsUser() {
         return KeyFileTrust.ADMINISTRATORS_ONLY.withWindowsPrincipals(WindowsTempDirectory.currentUserSid());
     }

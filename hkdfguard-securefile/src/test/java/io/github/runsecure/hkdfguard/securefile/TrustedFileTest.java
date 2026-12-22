@@ -117,8 +117,8 @@ class TrustedFileTest {
 
     @Test
     void readContents_AppliesNoKeyFileRules() throws IOException {
-        // TrustedKeyFile refuses exactly 32 bytes as a probable plaintext key; TrustedFile leaves
-        // the contents to its caller.
+        // 32 random bytes would look like a plaintext key to the native library's key file checks;
+        // TrustedFile leaves the contents to its caller.
         var contents = random(32);
 
         assertArrayEquals(contents, readContents(new ByteArrayInputStream(contents)));
