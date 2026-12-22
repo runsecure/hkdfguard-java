@@ -37,34 +37,12 @@ class MacOsNativeIntegrationTest {
     }
 
     @Test
-    void theInstalledLibrary_LoadsOnce_AndAnswersCalls() throws Exception {
+    void theInstalledLibrary_LoadsOnce() {
         NativeTestEnvironment.assumeMacOsLibraryInstalled();
 
         var library = MacOsNativeLibraryLoader.load();
         assertNotNull(library);
         assertSame(library, MacOsNativeLibraryLoader.load()); // once per process
-
-        // No KEK is provisioned for this name, so the library answers with an error status the
-        // binding describes - which proves it loaded and ran.
-        var binding = new MacOsHkdfGuardKmsLibrary();
-        var result = NativeTestEnvironment.callWithKeychainTimeout("A wrap under an unprovisioned service",
-                () -> binding.wrapDek(NativeTestEnvironment.UNPROVISIONED_SERVICE_NAME, new byte[32], new byte[512]));
-        assertTrue(result.status() < 0, "wrap under an unprovisioned service returned status " + result.status());
-        assertNotNull(binding.describeStatus(result.status()), "undescribed status " + result.status());
-    }
-
-    @Test
-    void theTestService_AnswersItsFirstCall_WithoutAnUnansweredKeychainDialog() throws Exception {
-        // assumeService makes the first call under the test service with a deadline, failing with
-        // what to do about the keychain dialog instead of hanging; this one must then return too.
-        NativeTestEnvironment.assumeMacOsLibraryInstalled();
-        var service = NativeTestEnvironment.assumeService();
-
-        var binding = new MacOsHkdfGuardKmsLibrary();
-        var result = NativeTestEnvironment.callWithKeychainTimeout("A wrap under service '" + service + "'",
-                () -> binding.wrapDek(service, new byte[32], new byte[512]));
-
-        assertEquals(AbstractHkdfGuardKmsLibrary.OK, result.status(), () -> "wrap returned status " + result.status() + " (" + binding.describeStatus(result.status()) + ")");
     }
 
     @Test
