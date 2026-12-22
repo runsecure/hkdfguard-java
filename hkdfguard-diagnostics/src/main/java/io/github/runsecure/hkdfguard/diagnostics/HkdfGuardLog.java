@@ -42,6 +42,11 @@ public final class HkdfGuardLog {
     /** Java's own: .NET's timers can't die with an exception the way a Java scheduled task does. */
     public static final int BACKGROUND_TASK_TERMINATED = 11;
     public static final int EPHEMERAL_KEY_ROTATION_STARTED = 14;
+    public static final int NATIVE_KEY_ACCESS_SUSPENDED = 15;
+    public static final int NATIVE_KEY_ACCESS_RESUMED = 16;
+    public static final int NATIVE_ENCRYPTION_LIMIT_REACHED = 17;
+    public static final int NATIVE_KEY_ROTATION_REQUIRED = 18;
+    public static final int NATIVE_PAYLOAD_EXPIRED = 19;
 
     private HkdfGuardLog() {
     }
@@ -167,5 +172,71 @@ public final class HkdfGuardLog {
                 .addKeyValue(EVENT_ID_KEY, BACKGROUND_TASK_TERMINATED)
                 .setCause(loggable(exception))
                 .log("The {} stopped unexpectedly and will not run again until the process restarts. {}", taskName, consequence);
+    }
+
+    /**
+     * Error, marked {@link #CRITICAL}: the native library suspended access to a key - it could not
+     * refresh it and its policy fails closed. Every call fails until a refresh succeeds.
+     */
+    public static void nativeKeyAccessSuspended(Logger logger, String key) {
+        if (logger == null)
+            return;
+
+        logger.atError()
+                .addMarker(CRITICAL)
+                .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ACCESS_SUSPENDED)
+                .log("Key access suspended for {}: the native library could not refresh it and its policy fails closed. Calls fail until a "
+                        + "refresh succeeds; see the native audit log.", key);
+    }
+
+    /** Info: a call under a key the native library had suspended succeeded again. */
+    public static void nativeKeyAccessResumed(Logger logger, String key) {
+        if (logger == null)
+            return;
+
+        logger.atInfo()
+                .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ACCESS_RESUMED)
+                .log("Key access resumed for {}.", key);
+    }
+
+    /** Error: a native key reached its encryption budget - it no longer encrypts, and still decrypts. */
+    public static void nativeEncryptionLimitReached(Logger logger, String key) {
+        if (logger == null)
+            return;
+
+        logger.atError()
+                .addKeyValue(EVENT_ID_KEY, NATIVE_ENCRYPTION_LIMIT_REACHED)
+                .log("{} has reached its encryption limit: it no longer encrypts; values under it still decrypt.", key);
+    }
+
+    /**
+     * Error, marked {@link #CRITICAL}: a native key reached the policy's [payloads]
+     * encrypt_max_age_seconds - it no longer encrypts, and still decrypts. {@code remedy} says what
+     * to do: deploy a new key file, or (for a native ephemeral key) that the ring rotates.
+     */
+    public static void nativeKeyRotationRequired(Logger logger, String key, String remedy) {
+        if (logger == null)
+            return;
+
+        logger.atError()
+                .addMarker(CRITICAL)
+                .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ROTATION_REQUIRED)
+                .log("{} has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. {}",
+                        key, remedy);
+    }
+
+    /**
+     * Error, marked {@link #CRITICAL}: a native key is past the policy's [payloads] max_age_seconds,
+     * or dated in the future - it neither encrypts nor decrypts.
+     */
+    public static void nativePayloadExpired(Logger logger, String key) {
+        if (logger == null)
+            return;
+
+        logger.atError()
+                .addMarker(CRITICAL)
+                .addKeyValue(EVENT_ID_KEY, NATIVE_PAYLOAD_EXPIRED)
+                .log("{} has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts.",
+                        key);
     }
 }

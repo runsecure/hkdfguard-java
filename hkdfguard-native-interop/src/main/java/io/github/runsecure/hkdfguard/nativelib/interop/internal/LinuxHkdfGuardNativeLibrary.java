@@ -28,6 +28,16 @@ public final class LinuxHkdfGuardNativeLibrary extends BoundNativeLibrary {
     }
 
     @Override
+    protected String loadedPath() {
+        return LinuxNativeLibraryLoader.loadedPath();
+    }
+
+    @Override
+    protected String loadedVersion() {
+        return null;
+    }
+
+    @Override
     protected NativeFunctions bind() {
         var library = LinuxNativeLibraryLoader.load();
         return NativeFunctions.bind(name -> LinuxNativeLibraryLoader.export(library, name));

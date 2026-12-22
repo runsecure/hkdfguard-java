@@ -159,8 +159,30 @@ cause.
   `NOT_SUPPORTED`), `HkdfGuardNative` (public static API, §5.3),
   `NativeCryptoProviderFactory` with the process-wide algorithm map (§7.2), the
   session-opening probe (§6.2), native ephemeral keys (§8.5), and the logging of
-  §12 through `System.Logger`, as the rest of the Java port logs.
+  §12 through SLF4J, as `HkdfGuardLog` events 15–19, as the rest of the Java port logs.
 - Minimum library version 0.9.4 on macOS and Windows (§5.2).
+- **Java shapes.** A call's "status and written" is
+  `record NativeCallResult(NativeStatus status, int written)`; `releaseWrappedKey`
+  returns the `NativeStatus` alone. `NativeCapability` is an enum, and
+  `getCapabilities()` a `Set` of it. `HkdfGuardNative.describe` falls back to
+  `NativeStatus.description()` on a platform with no library. The loaders still
+  probe for `hkdfguard_wrap_dek`, as the .NET loaders do.
+- **Opening runs on a virtual thread.** `openKeyFileAsync` and
+  `createNativeEphemeralAsync` throw for bad arguments and complete the future
+  exceptionally for everything else, including a missing library. Cancelling
+  before the probe starts prevents it; a provider opened for a future cancelled
+  meanwhile is closed.
+- **Closed means closed.** A call that starts after `close` returns throws, even
+  while another call keeps the reference count above zero. (.NET's `TryEnter`
+  checks only the count, so there a call can still enter after `Dispose` while
+  another is in flight.)
+- **Tests.** `hkdfguard-native`'s tests run on the class path: `NativeTestEnvironment`
+  sits in the interop module's internal package, to reach its package-private
+  loaders, and on the module path that package belongs to the interop module
+  alone. Key files go in `NativeKeyFileDirectories` (test-support):
+  `~/.hkdfguard/java-tests` on macOS, `/var/lib/hkdfguard/keys/<user>-tests` on
+  Linux, `%SystemDrive%\HkdfGuardKeys\<user>-tests` on Windows (the default root
+  only: the Windows `KeyRootPaths` policy value isn't read).
 
 ## 8. Steps 3–5
 

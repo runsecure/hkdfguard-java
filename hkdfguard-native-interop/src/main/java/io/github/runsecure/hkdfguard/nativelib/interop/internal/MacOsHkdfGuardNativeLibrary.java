@@ -36,6 +36,16 @@ public final class MacOsHkdfGuardNativeLibrary extends BoundNativeLibrary {
     }
 
     @Override
+    protected String loadedPath() {
+        return MacOsNativeLibraryLoader.loadedPath();
+    }
+
+    @Override
+    protected String loadedVersion() {
+        return MacOsNativeLibraryLoader.loadedVersion();
+    }
+
+    @Override
     protected NativeFunctions bind() {
         var handle = MacOsNativeLibraryLoader.load();
         return NativeFunctions.bind(name -> MacOsNativeLibraryLoader.export(handle, name));

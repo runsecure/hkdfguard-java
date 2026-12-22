@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib.interop;
 
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.AbstractHkdfGuardNativeLibrary;
+import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeApi;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeResult;
 import java.util.function.IntFunction;
 
@@ -25,6 +26,21 @@ final class FakeHkdfGuardNativeLibrary extends AbstractHkdfGuardNativeLibrary {
     @Override
     public String describeStatus(int status) {
         return describe == null ? super.describeStatus(status) : describe.apply(status);
+    }
+
+    @Override
+    public NativeApi api() {
+        throw new UnsupportedOperationException("FakeHkdfGuardNativeLibrary scripts only generateAndWrapDek and hardenProcess.");
+    }
+
+    @Override
+    public String libraryPath() {
+        return "/fake/libhkdfguard";
+    }
+
+    @Override
+    public String libraryVersion() {
+        return null;
     }
 
     @Override

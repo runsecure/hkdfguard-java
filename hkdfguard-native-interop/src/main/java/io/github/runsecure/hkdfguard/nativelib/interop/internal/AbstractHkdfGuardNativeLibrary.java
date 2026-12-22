@@ -49,6 +49,24 @@ public abstract class AbstractHkdfGuardNativeLibrary {
     }
 
     /**
+     * This platform's library's functions, loading and verifying it on the first call. A failed
+     * load isn't cached, so a fixed installation is picked up on the next call.
+     *
+     * @throws NativeLibraryNotFoundException the library is not installed
+     * @throws SecurityException              the installed library failed verification
+     */
+    public abstract NativeApi api();
+
+    /** The verified path the library was loaded from, loading it first if it hasn't been. */
+    public abstract String libraryPath();
+
+    /**
+     * The library's version, major.minor.patch, loading it first if it hasn't been; null where the
+     * platform's library carries none the loader reads (Linux).
+     */
+    public abstract String libraryVersion();
+
+    /**
      * Generates a fresh, random DEK inside the library and wraps it under the persistent KEK
      * identified by {@code service}. The DEK never crosses this boundary; the payload is not secret.
      *

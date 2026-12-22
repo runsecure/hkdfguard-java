@@ -258,29 +258,29 @@ class MacOsNativeLibraryLoaderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0x0000_0902, 0x0000_0903, 0x0001_0000}) // the minimum (0.9.2), 0.9.3, 1.0.0
+    @ValueSource(ints = {0x0000_0904, 0x0000_0905, 0x0001_0000}) // the minimum (0.9.4), 0.9.5, 1.0.0
     void verifyVersion_AcceptsTheMinimumAndNewer(int version) {
         assertEquals(version, MacOsNativeLibraryLoader.readLibraryVersion(dylib(version)));
         assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyVersion("/x.dylib", dylib(version)));
     }
 
     @ParameterizedTest
-    @CsvSource({"0x0901,0.9.1", "0x0900,0.9.0", "0x0800,0.8.0", "0x08FF,0.8.255", "0x0000,0.0.0"})
+    @CsvSource({"0x0903,0.9.3", "0x0902,0.9.2", "0x0901,0.9.1", "0x0900,0.9.0", "0x0800,0.8.0", "0x08FF,0.8.255", "0x0000,0.0.0"})
     void verifyVersion_RefusesAnOlderRelease_NamingBothVersions(String hex, String shown) {
         var version = Integer.decode(hex);
         var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.verifyVersion("/x.dylib", dylib(version)));
 
         assertTrue(ex.getMessage().contains("version " + shown), ex.getMessage());
-        assertTrue(ex.getMessage().contains("(0.9.2)"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("(0.9.4)"), ex.getMessage());
     }
 
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> unreadableLibraries() {
-        var good = dylib(0x0902);
+        var good = dylib(0x0904);
         return java.util.stream.Stream.of(
                 org.junit.jupiter.params.provider.Arguments.of("empty", new byte[0]),
                 org.junit.jupiter.params.provider.Arguments.of("truncated header", java.util.Arrays.copyOf(good, 20)),
                 org.junit.jupiter.params.provider.Arguments.of("wrong magic", patch(good, 0, 0x464C457F)),
-                org.junit.jupiter.params.provider.Arguments.of("x86_64 only", dylib(0x0902, X86_64)),
+                org.junit.jupiter.params.provider.Arguments.of("x86_64 only", dylib(0x0904, X86_64)),
                 org.junit.jupiter.params.provider.Arguments.of("no LC_ID_DYLIB", machO(ARM64, new Command(0x19, 72, null), new Command(0x32, 32, null))),
                 org.junit.jupiter.params.provider.Arguments.of("LC_ID_DYLIB too short", machO(ARM64, new Command(0xD, 16, null))),
                 org.junit.jupiter.params.provider.Arguments.of("cmdsize zero", patch(good, 36, 0)),
@@ -299,13 +299,13 @@ class MacOsNativeLibraryLoaderTest {
     }
 
     static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> universalFiles() {
-        var current = dylib(0x0902);
+        var current = dylib(0x0904);
         return java.util.stream.Stream.of(
                 org.junit.jupiter.params.provider.Arguments.of("one current arm64 slice", fat(new int[] {ARM64}, current)),
                 org.junit.jupiter.params.provider.Arguments.of("x86_64 and a current arm64 slice", fat(new int[] {X86_64, ARM64}, dylib(0x0800, X86_64), current)),
                 // The case the refusal is for: the first arm64 entry is current, and dyld may map the second.
                 org.junit.jupiter.params.provider.Arguments.of("a current arm64 slice before an old one", fat(new int[] {ARM64, ARM64}, current, dylib(0x0800))),
-                org.junit.jupiter.params.provider.Arguments.of("no arm64 slice", fat(new int[] {X86_64}, dylib(0x0902, X86_64))),
+                org.junit.jupiter.params.provider.Arguments.of("no arm64 slice", fat(new int[] {X86_64}, dylib(0x0904, X86_64))),
                 org.junit.jupiter.params.provider.Arguments.of("FAT_MAGIC_64", patch(fat(new int[] {ARM64}, current), 0, 0xCAFEBABF, java.nio.ByteOrder.BIG_ENDIAN)),
                 org.junit.jupiter.params.provider.Arguments.of("only the magic", new byte[] {(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE}));
     }
@@ -321,7 +321,7 @@ class MacOsNativeLibraryLoaderTest {
 
     @Test
     void aThinLibrary_IsNotUniversal() {
-        assertFalse(MacOsNativeLibraryLoader.isUniversal(dylib(0x0902)));
+        assertFalse(MacOsNativeLibraryLoader.isUniversal(dylib(0x0904)));
         assertFalse(MacOsNativeLibraryLoader.isUniversal(new byte[0]));
     }
 

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>io.github.runsecure</groupId>
+    <artifactId>hkdfguard-parent</artifactId>
+    <version>0.9.2</version>
+  </parent>
+
+  <artifactId>hkdfguard-native</artifactId>
+  <name>HkdfGuard Native</name>
+  <description>
+    The CryptoProviderFactory for a host with the native HkdfGuard library installed: key files and
+    native ephemeral keys open in the library's protected memory, which does every encryption and
+    decryption under them; managed ephemeral keys come from hkdfguard-cryptoprovider-managed.
+  </description>
+
+  <!--
+    Applications must grant hkdfguard-native-interop and hkdfguard-platform native access with the
+    JVM's enable-native-access option (see hkdfguard-native-interop's POM). This module makes no
+    native call itself: every one goes through hkdfguard-native-interop's HkdfGuardNative.
+  -->
+
+  <properties>
+    <!-- Java 25, as hkdfguard-native-interop, whose API it uses. -->
+    <maven.compiler.release>25</maven.compiler.release>
+    <!-- The tests run on the class path (see the surefire configuration below). -->
+    <hkdfguard.test.argLine>--enable-native-access=ALL-UNNAMED</hkdfguard.test.argLine>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-abstractions</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-native-interop</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-diagnostics</artifactId>
+    </dependency>
+
+    <!-- The native integration tests: the provisioned test service, and folders for key files. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-test-support</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- The ring over key files, end to end (spec §14.4). -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-dataencryptionkey</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <!-- A protected cache over native ephemeral keys, end to end. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-cache</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <!-- The tests run on the class path: NativeTestEnvironment (hkdfguard-test-support) is in
+           hkdfguard-native-interop's internal package, to reach its package-private loaders, and on
+           the module path that package belongs to the interop module alone, so the helper would
+           not load. On the class path every module's classes share one unnamed module. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <useModulePath>false</useModulePath>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

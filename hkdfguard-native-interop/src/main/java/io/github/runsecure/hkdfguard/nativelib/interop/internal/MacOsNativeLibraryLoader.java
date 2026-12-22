@@ -89,9 +89,12 @@ final class MacOsNativeLibraryLoader {
 
     /**
      * The oldest library release this package loads, as Mach-O packs a version: major &lt;&lt; 16 |
-     * minor &lt;&lt; 8 | patch (0.9.2). Raise it when a release fixes a security issue in an older one.
+     * minor &lt;&lt; 8 | patch (0.9.4): the first release with native encrypt and decrypt, wrapped-key
+     * sessions and the current wrapped-payload format (hkdfguard-dotnet
+     * docs/specs/native-integration-v1.md §5.2). Raise it when a release fixes a security issue in an
+     * older one.
      */
-    static final int MINIMUM_LIBRARY_VERSION = 0x0000_0902;
+    static final int MINIMUM_LIBRARY_VERSION = 0x0000_0904;
 
     /** How much of the file is read to find its version: the header and load commands. */
     static final int VERSION_READ_LIMIT = 64 * 1024;
@@ -113,6 +116,8 @@ final class MacOsNativeLibraryLoader {
     private static final int ENOTDIR = 20;
 
     private static MemorySegment handle;
+    private static String loadedPath;
+    private static String loadedVersion;
 
     private MacOsNativeLibraryLoader() {
     }
@@ -147,7 +152,8 @@ final class MacOsNativeLibraryLoader {
         var before = identify(choice.path(), MacOsNative::identity);
         verifyLocation(choice.path(), MacOsNative::status, trustedOwners);
         verifySignature(choice.path(), MacOsNative::checkCodeSignature);
-        verifyVersion(choice.path(), readHead(choice.path()));
+        var head = readHead(choice.path());
+        verifyVersion(choice.path(), head);
         refuseShadowing(System::getenv, candidate -> Files.exists(Path.of(candidate), java.nio.file.LinkOption.NOFOLLOW_LINKS),
                 MacOsNativeLibraryLoader::statusOrNull, trustedOwners);
 
@@ -168,7 +174,19 @@ final class MacOsNativeLibraryLoader {
         }
 
         handle = loaded;
+        loadedPath = choice.path();
+        loadedVersion = formatVersion(readLibraryVersion(head));
         return handle;
+    }
+
+    /** The verified path {@link #load()} loaded, or null before it has. */
+    static synchronized String loadedPath() {
+        return loadedPath;
+    }
+
+    /** The loaded library's version, major.minor.patch, or null before it has loaded. */
+    static synchronized String loadedVersion() {
+        return loadedVersion;
     }
 
     /** How many directories above the file are the install's own: v1 and the HkdfGuard directory. */

@@ -64,6 +64,8 @@
     <module>hkdfguard-test-support</module>
     <module>hkdfguard-dataencryptionkey</module>
     <module>hkdfguard-cache</module>
+    <!-- Java 25: the CryptoProviderFactory over the native library, through hkdfguard-native-interop. -->
+    <module>hkdfguard-native</module>
     <module>hkdfguard-cache-awssecretsmanager</module>
     <module>hkdfguard-cache-azurekeyvault</module>
     <module>hkdfguard-cache-googlesecretmanager</module>
@@ -96,7 +98,7 @@
     <!-- The bytecode level every module targets unless it says otherwise: Java 21, the previous
          Long Term Support release, so applications still on 21 can use the cryptographic core
          (diagnostics, abstractions, the managed provider, key rings and caches). Only
-         hkdfguard-platform, hkdfguard-native-interop and hkdfguard-securefile (with
+         hkdfguard-platform, hkdfguard-native-interop, hkdfguard-native and hkdfguard-securefile (with
          hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
          read secret files through it, hkdfguard-options-certificate and
          hkdfguard-systemdcredentials, which read certificates and credentials through it, and hkdfguard-pipeline and its four store writers, which
@@ -179,6 +181,11 @@
       <dependency>
         <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-native-interop</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.runsecure</groupId>
+        <artifactId>hkdfguard-native</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

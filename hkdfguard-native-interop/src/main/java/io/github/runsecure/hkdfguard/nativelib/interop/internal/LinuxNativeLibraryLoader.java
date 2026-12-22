@@ -111,6 +111,7 @@ final class LinuxNativeLibraryLoader {
     private static final int ENOTDIR = 20;
 
     private static SymbolLookup library;
+    private static String loadedPath;
 
     private LinuxNativeLibraryLoader() {
     }
@@ -158,7 +159,16 @@ final class LinuxNativeLibraryLoader {
         }
 
         library = loaded;
+        loadedPath = path;
         return library;
+    }
+
+    /**
+     * The verified path {@link #load()} loaded, or null before it has. Linux libraries carry no
+     * version the loader can read: the export probe (capabilities) is the version check there.
+     */
+    static synchronized String loadedPath() {
+        return loadedPath;
     }
 
     /**

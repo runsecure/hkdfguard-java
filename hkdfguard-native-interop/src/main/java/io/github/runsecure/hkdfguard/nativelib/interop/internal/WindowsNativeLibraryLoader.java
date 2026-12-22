@@ -98,6 +98,8 @@ final class WindowsNativeLibraryLoader {
     static final int IMAGE_FILE_MACHINE_ARM64 = 0xAA64;
 
     private static MemorySegment handle;
+    private static String loadedPath;
+    private static String loadedVersion;
 
     private WindowsNativeLibraryLoader() {
     }
@@ -115,9 +117,24 @@ final class WindowsNativeLibraryLoader {
      * @throws SecurityException              the installed file or its location failed verification
      */
     static synchronized MemorySegment load() {
-        if (handle == null)
-            handle = load(installedPath(), EXPECTED_PUBLISHER);
+        if (handle == null) {
+            var path = installedPath();
+            handle = load(path, EXPECTED_PUBLISHER);
+            loadedPath = path;
+            var version = Win32.fileVersion(path);
+            loadedVersion = version == null ? null : formatVersion(version);
+        }
         return handle;
+    }
+
+    /** The verified path {@link #load()} loaded, or null before it has. */
+    static synchronized String loadedPath() {
+        return loadedPath;
+    }
+
+    /** The loaded library's version, major.minor.patch, or null before it has loaded. */
+    static synchronized String loadedVersion() {
+        return loadedVersion;
     }
 
     static MemorySegment load(String path, String expectedPublisher) {
@@ -147,10 +164,12 @@ final class WindowsNativeLibraryLoader {
     }
 
     /**
-     * The oldest Windows native library release this package loads, {major, minor, patch}: 0.9.2.
-     * (0.9.0 was the first to carry a version resource.) Raise it when a release fixes a security issue.
+     * The oldest Windows native library release this package loads, {major, minor, patch}: 0.9.4,
+     * the first with native encrypt and decrypt, wrapped-key sessions and the current wrapped-payload
+     * format (hkdfguard-dotnet docs/specs/native-integration-v1.md §5.2). Raise it when a release
+     * fixes a security issue.
      */
-    static final int[] MINIMUM_LIBRARY_VERSION = {0, 9, 2};
+    static final int[] MINIMUM_LIBRARY_VERSION = {0, 9, 4};
 
     /**
      * Refuses a library whose file version - {major, minor, patch} from its signed version

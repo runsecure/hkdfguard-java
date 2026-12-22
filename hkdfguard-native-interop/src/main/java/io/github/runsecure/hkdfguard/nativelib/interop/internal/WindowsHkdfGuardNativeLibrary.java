@@ -36,6 +36,16 @@ public final class WindowsHkdfGuardNativeLibrary extends BoundNativeLibrary {
     }
 
     @Override
+    protected String loadedPath() {
+        return WindowsNativeLibraryLoader.loadedPath();
+    }
+
+    @Override
+    protected String loadedVersion() {
+        return WindowsNativeLibraryLoader.loadedVersion();
+    }
+
+    @Override
     protected NativeFunctions bind() {
         var handle = WindowsNativeLibraryLoader.load();
         return NativeFunctions.bind(name -> WindowsNativeLibraryLoader.export(handle, name));

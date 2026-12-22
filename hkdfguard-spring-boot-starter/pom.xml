@@ -40,9 +40,16 @@
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
     </dependency>
-    <!-- Not hkdfguard-native: it needs Java 25, and this starter targets Java 21 like the rest of
-         the core. Its NativeCryptoProviderFactory is created by name when the application adds
-         it; without it the managed factory is used, which can't open key files. -->
+    <!-- Not hkdfguard-native at compile scope: it needs Java 25, and this starter targets Java 21
+         like the rest of the core. Its NativeCryptoProviderFactory is created by name when the
+         application adds it; without it the managed factory is used, which can't open key files.
+         The tests have it, so the lookup is tested against the real class and its constructor
+         (which loads no native library). -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-native</artifactId>
+      <scope>test</scope>
+    </dependency>
 
     <dependency>
       <groupId>org.springframework.boot</groupId>

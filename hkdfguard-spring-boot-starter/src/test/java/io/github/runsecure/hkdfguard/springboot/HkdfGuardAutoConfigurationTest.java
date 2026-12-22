@@ -335,7 +335,7 @@ class HkdfGuardAutoConfigurationTest {
 
     @Test
     void createsTheNativeFactoryByNameWhenItsClassIsAvailable() {
-        // The test sources hold a stand-in at the native factory's name; the real one is in hkdfguard-native.
+        // hkdfguard-native is a test dependency: the real factory, whose constructor loads no library.
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(ConfigurationPropertiesAutoConfiguration.class, HkdfGuardAutoConfiguration.class))
                 .withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
