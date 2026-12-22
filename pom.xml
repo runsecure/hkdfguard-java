@@ -111,13 +111,13 @@
     <project.build.outputTimestamp>2026-10-12T05:38:12Z</project.build.outputTimestamp>
 
     <bouncycastle.version>1.87</bouncycastle.version>
-    <opentelemetry.version>1.68.0</opentelemetry.version>
+    <opentelemetry.version>1.69.0</opentelemetry.version>
     <slf4j.version>2.0.20</slf4j.version>
     <junit.version>6.1.3</junit.version>
     <!-- hkdfguard-cache-awssecretsmanager and
          hkdfguard-pipeline-awssecretsmanager. One BOM version pins
          every AWS SDK module together. -->
-    <awssdk.version>2.59.13</awssdk.version>
+    <awssdk.version>2.60.1</awssdk.version>
     <!-- hkdfguard-cache-azurekeyvault and
          hkdfguard-pipeline-azurekeyvault. The Azure SDK BOM
          pins every com.azure library together. -->
@@ -126,7 +126,7 @@
          hkdfguard-pipeline-googlesecretmanager. Google's libraries
          BOM pins the Secret Manager client with the gax, gRPC, Protobuf and auth
          versions they were released and tested with. -->
-    <googlecloud.version>26.95.0</googlecloud.version>
+    <googlecloud.version>26.97.0</googlecloud.version>
     <!-- Newer than libraries-bom 26.91.0's 33.6.0-jre, which has GHSA-xxph-c9ww-hj94 (CVE-2026-102554:
          deserializing some Guava collections can force a huge allocation). The Secret Manager client
          is the only module that brings Guava; drop this once the BOM's own version
@@ -408,7 +408,7 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-surefire-plugin</artifactId>
-          <version>3.6.1</version>
+          <version>3.7.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
