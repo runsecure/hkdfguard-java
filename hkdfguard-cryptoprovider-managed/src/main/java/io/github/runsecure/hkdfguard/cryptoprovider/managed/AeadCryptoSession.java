@@ -22,7 +22,6 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
-import javax.security.auth.DestroyFailedException;
 import org.slf4j.Logger;
 
 /**
@@ -46,10 +45,11 @@ import org.slf4j.Logger;
  * <p>
  * Key hygiene, best effort. This provider holds only managed keys: in-memory ephemeral keys and the
  * pipeline's DEK. A host's key-file DEKs and native ephemeral keys live in the native library's
- * protected memory and never reach this class. Here the session's key array is zeroed on close, and
- * the key spec destroyed where the JDK supports it, but the {@link SecretKeySpec} and each cipher
- * keep copies (the spec's clone, the expanded key) that the JCE gives no way to wipe; they stay in
- * the heap until the garbage collector reuses that memory. The JVM can't pin an array either, so a
+ * protected memory and never reach this class. Here the session's key array is zeroed on close, but
+ * the {@link SecretKeySpec} and each cipher keep copies (the spec's clone, the expanded key) that the
+ * JCE gives no way to wipe: no JDK this library supports (21 and 25) implements
+ * {@code SecretKeySpec.destroy()}, so it isn't called. They stay in the heap until the garbage
+ * collector reuses that memory; where that copy matters, use a native ephemeral key. The JVM can't pin an array either, so a
  * compacting collector may leave a moved copy of the key behind.
  * <p>
  * Every encrypt is counted against the key's {@link EncryptionBudget} after its arguments are
@@ -390,11 +390,11 @@ final class AeadCryptoSession implements AutoCloseable {
             closed = true;
             drainIdle();
             ArrayUtility.zeroMemory(key);
-            try {
-                keySpec.destroy();
-            } catch (DestroyFailedException notSupported) {
-                // Older JDKs can't destroy a SecretKeySpec; its copy is left to the garbage collector.
-            }
+            // keySpec isn't destroyed. No supported JDK implements SecretKeySpec.destroy() - it
+            // throws DestroyFailedException - and one that did might zero the key in place, while an
+            // operation that took its cipher before close() still uses it: that operation would
+            // then encrypt under an all-zero key. close() doesn't wait for operations in flight, so
+            // the spec is left whole and to the garbage collector.
         }
     }
 

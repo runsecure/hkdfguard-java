@@ -246,6 +246,11 @@ public final class HkdfGuardOptions {
                 failures.add("Key file version " + highestKeyFile.getAsInt() + " is above every ephemeral version, so the first scheduled rotation "
                         + "would replace it as the current version and new values would be encrypted under a key that does not survive a restart. "
                         + "Register the ephemeral key at a version above every key file, or set disableEphemeralKeyRotation.");
+            // Each rotation adds the next version up: from the highest there is none, so every
+            // rotation would fail and the startup key would stay current (security review I-8).
+            if (highestEphemeral.isPresent() && highestEphemeral.getAsInt() == Integer.MAX_VALUE)
+                failures.add("Ephemeral version " + Integer.MAX_VALUE + " leaves no version for a rotation to add. Register the ephemeral key "
+                        + "at a lower version, or set disableEphemeralKeyRotation.");
         }
 
         return failures;
@@ -499,6 +504,6 @@ public final class HkdfGuardOptions {
 
     // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
     private static String quoted(Object value) {
-        return LogText.quote(String.valueOf(value));
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }

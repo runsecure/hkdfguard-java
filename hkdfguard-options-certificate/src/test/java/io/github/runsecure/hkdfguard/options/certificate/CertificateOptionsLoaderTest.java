@@ -511,6 +511,31 @@ class CertificateOptionsLoaderTest {
         }
     }
 
+    /** Security review I-4: a password gone by the time it is read is missing, not empty. */
+    @Test
+    void aPasswordRemovedBetweenItsLengthAndItsValue_IsMissing_NotEmpty() throws Exception {
+        var key = TestCertificates.ec();
+        var path = write("tls.pfx", pkcs12(key, TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)), PASSWORD.toCharArray()));
+        passwords.removedBeforeDecrypt = true;
+
+        var missing = assertThrows(NoSuchElementException.class, () -> loader().load(pfx(path)));
+        assertEquals("The password source holds no secret named 'tls-password'.", missing.getMessage());
+        passwords.with("tls-password", PASSWORD);
+        assertInstanceOf(NoSuchElementException.class, failure(loader().loadAsync(pfx(path))));
+    }
+
+    /** Security review I-3: a plain key beside the encrypted one isn't left unnoticed. */
+    @Test
+    void aPemKeyFileHoldingMoreThanOneKey_IsRefused() throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = write("tls.crt", TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300))));
+        var both = write("both.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2048)
+                + TestCertificates.pem("PRIVATE KEY", key.getPrivate().getEncoded()));
+
+        var ex = assertThrows(CryptographicException.class, () -> loader().load(pem(certificate, both, "tls-password", false)));
+        assertTrue(ex.getMessage().contains("holds more than one PEM private key block"), ex.getMessage());
+    }
+
     @Test
     void aPemKey_OfTheWrongKind_IsRefused_SayingWhy() throws Exception {
         var key = TestCertificates.ec();

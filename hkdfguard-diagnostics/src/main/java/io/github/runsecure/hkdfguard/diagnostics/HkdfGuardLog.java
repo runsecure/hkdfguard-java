@@ -49,6 +49,8 @@ public final class HkdfGuardLog {
     public static final int NATIVE_PAYLOAD_EXPIRED = 19;
     /** Java's own: who may turn sensitive logging on is any code in the process, so each change is logged. */
     public static final int SENSITIVE_LOGGING_CHANGED = 20;
+    /** Java's own: a certificate's private key was read from a file without a password. */
+    public static final int UNPROTECTED_PRIVATE_KEY_LOADED = 21;
 
     private HkdfGuardLog() {
     }
@@ -172,6 +174,21 @@ public final class HkdfGuardLog {
                 .addKeyValue(EVENT_ID_KEY, SENSITIVE_LOGGING_CHANGED)
                 .log(enabled ? "Sensitive logging was turned on for {}: exceptions are now logged and recorded with their messages."
                         : "Sensitive logging was turned off for {}.", component);
+    }
+
+    /**
+     * Warning: a certificate's private key was loaded from {@code keyPath} in the clear, as
+     * File.AllowUnprotectedPrivateKey allows - a development setting, logged at every load so it
+     * can't reach production unnoticed.
+     */
+    public static void unprotectedPrivateKeyLoaded(Logger logger, String keyPath) {
+        if (logger == null)
+            return;
+
+        logger.atWarn()
+                .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
+                .log("The private key in '{}' was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.",
+                        LogText.quote(keyPath));
     }
 
     /**

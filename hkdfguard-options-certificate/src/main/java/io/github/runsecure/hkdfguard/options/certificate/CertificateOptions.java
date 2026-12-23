@@ -279,6 +279,6 @@ public final class CertificateOptions {
 
     // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
     private static String quoted(Object value) {
-        return LogText.quote(String.valueOf(value));
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }

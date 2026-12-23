@@ -181,8 +181,9 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   paths and what a remote service answered. `setSensitiveLoggingEnabled(true)` on any
   `HkdfGuardTelemetry` component logs exceptions whole. Exceptions thrown to your code are
   unchanged. Names, paths, configuration values, certificate subjects and server text quoted in
-  messages go through `LogText.quote`: cut to a fixed length (128 characters for a name or path;
-  Vault's error list, which `errors()` keeps whole, up to 2,048), with control, formatting,
+  messages go through `LogText.quote`: cut to a fixed length (128 characters for a name; 1,024 for a
+  file path, certificate subject or configuration value; Vault's error list, which `errors()`
+  keeps whole, up to 2,048), with control, formatting,
   line-separator and invisible characters (non-ASCII spaces, combining marks, Hangul fillers)
   replaced by `?`, and `'`, `"` and `` ` `` escaped with a backslash so quoted text can't close its
   quotes. `VaultResponse.toString()` omits `data`, Vault's warnings, and its `auth` and
@@ -193,15 +194,18 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   Java means "zeroed on close". Key files' and native ephemeral keys' DEKs never reach the JVM, so
   this concerns plaintexts, decrypted secrets, and the DEKs of managed ephemeral keys and the
   pipeline. The JCE keeps its own copy of a managed key, in its `SecretKeySpec` and cipher state:
-  closing a key destroys the spec where the JDK allows and drops the ciphers, but the JDK's copies
-  stay in the heap until the collector reuses that memory. Buffers passed to the native library
+  closing a key zeroes the library's own array and drops the ciphers, but no supported JDK (21 or
+  25) can destroy a `SecretKeySpec`, so the JDK's copies stay in the heap until the collector
+  reuses that memory. Where that matters, use native ephemeral keys, whose DEKs never reach the JVM. Buffers passed to the native library
   are off-heap and zeroed before release. Process hardening, which blocks core dumps, debugger
   attachment and the JVM's attach and JDWP channels, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
   with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. The ids
-  are .NET's, plus two of Java's own: event 11, `BackgroundTaskTerminated`, and event 20,
+  are .NET's, plus three of Java's own: event 11, `BackgroundTaskTerminated`; event 20,
   `SensitiveLoggingChanged` - a warning whenever sensitive logging is turned on, information when
-  it is turned off, since any code in the process can call `setSensitiveLoggingEnabled`. Events 15-19 come
+  it is turned off, since any code in the process can call `setSensitiveLoggingEnabled`; and event
+  21, `UnprotectedPrivateKeyLoaded`, a warning each time a certificate's private key is read from
+  a file without a password (`File.AllowUnprotectedPrivateKey`, for development only). Events 15-19 come
   from native keys: `NativeKeyAccessSuspended` (critical) and `NativeKeyAccessResumed` as the
   library suspends and resumes a key, `NativeEncryptionLimitReached`, `NativeKeyRotationRequired`
   (critical, a native key past the policy's `encrypt_max_age_seconds`) and `NativePayloadExpired`
@@ -1400,6 +1404,13 @@ Each says what can happen, when, and what to do about it.
   open for writing, or opens it with no sharing at all, makes every trusted read fail until it lets
   go. Doing that needs only read access, so keep read access to secret files to administrators, the
   deploying account and the service account.
+- **Linux and macOS: a trusted file can be read while it's being written.** Unix has no read-only
+  sharing like Windows', so nothing stops a trusted writer rewriting a file while it's read. A
+  trusted read checks that only root and `KeyFileTrust` can write the file and every folder above
+  it, then opens it once - never through a symbolic link - and refuses it unless the open
+  descriptor is the very file (device, inode, owner, group, permissions) that was checked. The
+  contents go through a native buffer zeroed after each read. Replace secret and certificate files
+  by renaming a new file into place, as the pipeline writer does, rather than rewriting them.
 - **Linux: NFSv4 ACLs aren't read.** POSIX ACLs are checked (see [Native access](#native-access)),
   but an NFSv4 ACL (`system.nfs4_acl`) granting write to an untrusted account isn't. Don't keep
   secret or certificate files on NFS.

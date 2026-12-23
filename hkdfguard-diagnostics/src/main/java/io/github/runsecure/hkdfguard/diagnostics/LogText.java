@@ -11,6 +11,12 @@ public final class LogText {
     /** The most characters {@link #quote(String)} keeps. */
     public static final int MAX_QUOTED_LENGTH = 128;
 
+    /**
+     * The most characters to keep of a file path, a certificate subject or a configuration value:
+     * longer than a name, so a deep path's file name, its most telling part, isn't cut off.
+     */
+    public static final int MAX_QUOTED_PATH_LENGTH = 1024;
+
     private LogText() {
     }
 

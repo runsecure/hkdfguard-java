@@ -1,8 +1,8 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
-import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +15,7 @@ import java.security.Signature;
 import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -84,6 +85,10 @@ final class PemKeys {
      * @throws CryptographicException it holds no such key, the password is wrong, or the key isn't one the JDK reads
      */
     static PrivateKey read(byte[] pem, char[] password, String path) {
+        // One key, so the one read is the only one there: an encrypted key read while a plain key
+        // sits beside it would leave that plain key unnoticed (security review I-3).
+        if (privateKeyBlocks(pem) > 1)
+            throw new CryptographicException("'" + quoted(path) + "' holds more than one PEM private key block; it must hold exactly one.");
         var label = password == null ? PLAIN : ENCRYPTED;
         var der = block(pem, label);
         if (der == null) {
@@ -140,6 +145,26 @@ final class PemKeys {
         } catch (GeneralSecurityException e) {
             return false;
         }
+    }
+
+    private static final byte[] BEGIN = "-----BEGIN ".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] DASHES = "-----".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PRIVATE_KEY = "PRIVATE KEY".getBytes(StandardCharsets.US_ASCII);
+
+    // How many PEM blocks in pem are a private key of any kind - PRIVATE KEY, ENCRYPTED PRIVATE KEY,
+    // RSA PRIVATE KEY, EC PRIVATE KEY... - by their BEGIN lines' labels, without decoding any.
+    private static int privateKeyBlocks(byte[] pem) {
+        var count = 0;
+        for (var at = indexOf(pem, BEGIN, 0); at >= 0; at = indexOf(pem, BEGIN, at + BEGIN.length)) {
+            var labelStart = at + BEGIN.length;
+            var labelEnd = indexOf(pem, DASHES, labelStart);
+            if (labelEnd < 0)
+                break;
+            if (labelEnd - labelStart >= PRIVATE_KEY.length
+                    && Arrays.equals(pem, labelEnd - PRIVATE_KEY.length, labelEnd, PRIVATE_KEY, 0, PRIVATE_KEY.length))
+                count++;
+        }
+        return count;
     }
 
     // The DER of the first PEM block with label, or null if there is none. Searched as bytes, so the
@@ -279,6 +304,6 @@ final class PemKeys {
 
     // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
     private static String quoted(Object value) {
-        return LogText.quote(String.valueOf(value));
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }

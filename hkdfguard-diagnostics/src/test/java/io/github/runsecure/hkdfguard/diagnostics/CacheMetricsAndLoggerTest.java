@@ -188,6 +188,17 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.INFO, single(off).level());
     }
 
+    /** Security review I-5: a plaintext key is a warning at every load. */
+    @Test
+    void unprotectedPrivateKeyLoaded_IsAWarning_QuotingThePath() {
+        var logger = new RecordingLogger();
+        HkdfGuardLog.unprotectedPrivateKeyLoaded(logger, "/etc/tls/key.pem\nforged");
+        var entry = single(logger);
+        assertEquals(Level.WARN, entry.level());
+        assertEquals(HkdfGuardLog.UNPROTECTED_PRIVATE_KEY_LOADED, entry.eventId());
+        assertTrue(entry.message().contains("'/etc/tls/key.pem?forged'"), entry.message());
+    }
+
     @Test
     void logMessages_WithANullLogger_DoNothing() {
         assertDoesNotThrow(() -> HkdfGuardLog.ephemeralKeyRotationStarted(null, 1, "spent"));

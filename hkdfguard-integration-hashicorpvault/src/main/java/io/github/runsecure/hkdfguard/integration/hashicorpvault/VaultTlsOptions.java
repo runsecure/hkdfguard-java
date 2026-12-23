@@ -353,7 +353,7 @@ public final class VaultTlsOptions {
                     roots.add(certificate);
             }
             if (roots.isEmpty())
-                throw new IllegalArgumentException("The trust store '" + LogText.quote(String.valueOf(trustStoreFile)) + "' holds no trusted certificate.");
+                throw new IllegalArgumentException("The trust store '" + LogText.quote(String.valueOf(trustStoreFile), LogText.MAX_QUOTED_PATH_LENGTH) + "' holds no trusted certificate.");
             return roots;
         });
     }
@@ -419,14 +419,14 @@ public final class VaultTlsOptions {
                     if (!store.entryInstanceOf(name, KeyStore.PrivateKeyEntry.class))
                         continue;
                     if (alias != null)
-                        throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile))
+                        throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile), LogText.MAX_QUOTED_PATH_LENGTH)
                                 + "' holds more than one private key: name the one to present with clientKeyStoreAlias.");
                     alias = name;
                 }
                 if (alias == null)
-                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds no private key.");
+                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile), LogText.MAX_QUOTED_PATH_LENGTH) + "' holds no private key.");
             } else if (!store.entryInstanceOf(alias, KeyStore.PrivateKeyEntry.class)) {
-                throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds no private key named '" + LogText.quote(alias) + "'.");
+                throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile), LogText.MAX_QUOTED_PATH_LENGTH) + "' holds no private key named '" + LogText.quote(alias) + "'.");
             }
 
             // The store's password unlocks the key too, as PKCS#12 requires.
@@ -434,7 +434,7 @@ public final class VaultTlsOptions {
             var chain = new ArrayList<X509Certificate>();
             for (var certificate : store.getCertificateChain(alias)) {
                 if (!(certificate instanceof X509Certificate x509))
-                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds a certificate that isn't X.509.");
+                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile), LogText.MAX_QUOTED_PATH_LENGTH) + "' holds a certificate that isn't X.509.");
                 chain.add(x509);
             }
             return new ClientKey(chain, key);
@@ -450,7 +450,7 @@ public final class VaultTlsOptions {
     // zeroed once it returns.
     private <T> T withKeyStore(Path file, String protectedPassword, String what, KeyStoreUse<T> use) throws GeneralSecurityException {
         if (protectedPassword == null || protectedPassword.isEmpty())
-            throw new IllegalArgumentException("The " + what + " '" + LogText.quote(String.valueOf(file)) + "' needs its password, protected: VaultTlsOptions.protectPassword.");
+            throw new IllegalArgumentException("The " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "' needs its password, protected: VaultTlsOptions.protectPassword.");
         if (passwordProtector == null)
             throw new IllegalArgumentException("The " + what + "'s password needs the protector that protected it: set passwordProtector.");
 
@@ -461,7 +461,7 @@ public final class VaultTlsOptions {
                 store = KeyStore.getInstance(file.toFile(), password);
             } catch (IOException e) {
                 // A wrong password is reported as an IOException too.
-                throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file)) + "': " + e.getMessage(), e);
+                throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': " + e.getMessage(), e);
             }
             return use.apply(store, password);
         } finally {
@@ -629,7 +629,7 @@ public final class VaultTlsOptions {
         try {
             return Files.readAllBytes(file);
         } catch (IOException e) {
-            throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file)) + "': " + e.getMessage(), e);
+            throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': " + e.getMessage(), e);
         }
     }
 

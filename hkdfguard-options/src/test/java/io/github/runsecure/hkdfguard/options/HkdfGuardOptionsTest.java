@@ -329,6 +329,17 @@ class HkdfGuardOptionsTest {
             assertEquals(List.of(), options.validate());
         }
 
+        /** Security review I-8: no version is left above the highest for a rotation to add. */
+        @Test
+        void theHighestEphemeralVersion_WithRotationOn_Fails_AndWithItOff_Succeeds() {
+            var options = validOptions();
+            options.setEphemeralKeys(List.of(Integer.MAX_VALUE));
+            assertTrue(anyFailure(options, "Ephemeral version " + Integer.MAX_VALUE + " leaves no version for a rotation to add"));
+
+            options.setDisableEphemeralKeyRotation(true);
+            assertEquals(List.of(), options.validate());
+        }
+
         @Test
         void aNullKeyFileOrEphemeralKeyEntryFails() {
             // A binder can leave a gap in a list; applying it would otherwise fail deep in the builder.

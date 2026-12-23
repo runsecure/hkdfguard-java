@@ -4,7 +4,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-import javax.security.auth.DestroyFailedException;
 
 /**
  * The keys each AEAD uses, from a DEK (native §3.2). AES-256-GCM uses the DEK itself;
@@ -59,12 +58,8 @@ final class AeadKeys {
             mac.doFinal(destination, 0);
         } catch (GeneralSecurityException e) {
             throw new UnsupportedOperationException("HmacSHA256 is not available in this Java runtime.", e);
-        } finally {
-            try {
-                keySpec.destroy();
-            } catch (DestroyFailedException notSupported) {
-                // Older JDKs can't destroy a SecretKeySpec; its copy is left to the garbage collector.
-            }
         }
+        // keySpec's copy of the DEK can't be wiped: no supported JDK implements
+        // SecretKeySpec.destroy(). It is left to the garbage collector.
     }
 }

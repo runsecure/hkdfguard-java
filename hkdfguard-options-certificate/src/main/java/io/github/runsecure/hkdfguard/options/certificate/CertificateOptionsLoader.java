@@ -1,9 +1,10 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
-import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import io.github.runsecure.hkdfguard.securefile.TrustedFile;
 import java.io.ByteArrayInputStream;
@@ -30,6 +31,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.security.auth.x500.X500Principal;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Opens the certificate a validated {@link CertificateOptions} describes, as a
@@ -78,6 +81,8 @@ public final class CertificateOptionsLoader {
     interface StoreOpener {
         KeyStore open(String type) throws GeneralSecurityException, IOException;
     }
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(CertificateOptionsLoader.class);
 
     private final ProtectedReadOnlyCache passwords;
     private final Clock clock;
@@ -194,7 +199,7 @@ public final class CertificateOptionsLoader {
         var password = new char[passwordBufferLength(passwordName, maxLength.getAsInt())];
         try {
             var length = source.decrypt(passwordName, password);
-            return openWithPassword(options, password, length);
+            return openWithPassword(options, passwordName, password, length);
         } finally {
             ArrayUtility.zeroMemory(password);
         }
@@ -289,7 +294,7 @@ public final class CertificateOptionsLoader {
                         if (decryptFailure != null)
                             failure = unwrap(decryptFailure);
                         else if (!result.isDone())
-                            loaded = openWithPassword(options, password, length);
+                            loaded = openWithPassword(options, passwordName, password, length);
                     } catch (RuntimeException e) {
                         failure = e;
                     } finally {
@@ -340,10 +345,14 @@ public final class CertificateOptionsLoader {
         return failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
     }
 
-    // Opens with the first length chars of password, copied into an exactly sized array zeroed afterwards.
-    private LoadedCertificate openWithPassword(CertificateOptions options, char[] password, int length) {
+    // Opens with the first length chars of password, copied into an exactly sized array zeroed
+    // afterwards. None at all - the secret was removed between its length being read and its value -
+    // is a missing password, never an empty one to open the file with (security review I-4).
+    private LoadedCertificate openWithPassword(CertificateOptions options, String passwordName, char[] password, int length) {
         if (length < 0 || length > password.length)
             throw new IllegalStateException("The password source wrote " + length + " chars into a " + password.length + "-char buffer.");
+        if (length == 0)
+            throw missingPassword(passwordName);
         var exact = Arrays.copyOf(password, length);
         try {
             return open(options, exact);
@@ -438,6 +447,8 @@ public final class CertificateOptionsLoader {
             var key = PemKeys.read(pem, file.getPasswordSecretName() == null ? null : password, file.getKeyPath());
             if (!PemKeys.matches(key, certificates.get(0).getPublicKey()))
                 throw new CryptographicException("The private key in '" + quoted(file.getKeyPath()) + "' isn't the key of the certificate in '" + quoted(file.getPath()) + "'.");
+            if (file.getPasswordSecretName() == null)
+                HkdfGuardLog.unprotectedPrivateKeyLoaded(LOGGER, file.getKeyPath());
             return new LoadedCertificate(certificates.get(0), certificates, key);
         } finally {
             ArrayUtility.zeroMemory(pem);
@@ -544,6 +555,6 @@ public final class CertificateOptionsLoader {
 
     // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
     private static String quoted(Object value) {
-        return LogText.quote(String.valueOf(value));
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }

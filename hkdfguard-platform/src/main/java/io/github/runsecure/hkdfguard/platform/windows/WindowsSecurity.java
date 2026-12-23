@@ -159,7 +159,11 @@ public final class WindowsSecurity {
     }
 
     /**
-     * The owner and DACL of a file or folder, by path, read without following a link.
+     * The owner and DACL of a file or folder, by path. GetNamedSecurityInfoW opens the path as
+     * CreateFile does, so a symbolic link or junction at its last component is followed and its
+     * target's are read: a caller that must not follow one checks for a reparse point
+     * ({@link #fileAttributes}) itself, as every current caller does, and refuses the path if
+     * there is one.
      *
      * @throws AccessDeniedException this account may not read them
      * @throws IOException           they could not be read

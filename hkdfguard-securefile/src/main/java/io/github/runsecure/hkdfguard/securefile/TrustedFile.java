@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.securefile;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.platform.unix.UnixFileStatus;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFiles;
 import io.github.runsecure.hkdfguard.platform.windows.WindowsAccessRules;
 import io.github.runsecure.hkdfguard.platform.windows.WindowsSecurity;
@@ -8,9 +9,10 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -54,8 +56,8 @@ public final class TrustedFile {
      *         {@link java.nio.file.NoSuchFileException} (the file, or a folder in its path, doesn't
      *         exist), a {@link java.nio.file.AccessDeniedException} (this account may not read it,
      *         or its location isn't trusted), a {@link FileTooLargeException} (it is longer than
-     *         maxBytes), another {@link IOException} (it can't be read, or another process has it
-     *         open for writing), an {@link IllegalArgumentException} ({@code trust} names a
+     *         maxBytes), another {@link IOException} (it can't be read, or on Windows another process
+     *         has it open for writing), an {@link IllegalArgumentException} ({@code trust} names a
      *         principal that can't be trusted), or an {@link UnsupportedOperationException} (not
      *         Windows, Linux or an Apple silicon Mac)
      * @throws NullPointerException     path or trust is null
@@ -113,7 +115,7 @@ public final class TrustedFile {
      *         followed; on Windows its full path
      * @throws java.nio.file.NoSuchFileException   the file, or a folder in its path, doesn't exist
      * @throws java.nio.file.AccessDeniedException this account may not read it, or its location isn't trusted
-     * @throws IOException                         another process has it open for writing, or it can't be opened
+     * @throws IOException                         on Windows another process has it open for writing, or it can't be opened
      * @throws NullPointerException                path or trust is null
      * @throws IllegalArgumentException            path is empty, or trust names a principal that can't be trusted
      * @throws UnsupportedOperationException       not Windows, Linux or an Apple silicon Mac
@@ -127,13 +129,18 @@ public final class TrustedFile {
     }
 
     /**
-     * Opens {@code path} for reading once the platform's checks have passed, refusing it if another
-     * process has it open for writing; while it's open, no one can open it for writing. Dispatches
-     * to one platform's wiring; each is exercised by the real-file tests on its own platform.
+     * Opens {@code path} for reading once the platform's checks have passed. On Windows it is refused
+     * if another process has it open for writing, and while it's open no one can open it for writing.
+     * Linux and macOS have no such exclusion: there the checks establish that only administrators and
+     * {@code trust} can write the file or any folder above it, and the file is opened once, never
+     * through a symbolic link, and refused unless its descriptor names the very file - device, inode,
+     * owner, group, permissions - the checks approved. A trusted writer rewriting it in place can
+     * still be read mid-write. Dispatches to one platform's wiring; each is exercised by the
+     * real-file tests on its own platform.
      *
      * @throws java.nio.file.NoSuchFileException   the file, or a folder in its path, doesn't exist
      * @throws java.nio.file.AccessDeniedException this account may not read it, or its location isn't trusted
-     * @throws IOException                         another process has it open for writing, or it can't be opened
+     * @throws IOException                         on Windows another process has it open for writing, or it can't be opened
      * @throws IllegalArgumentException            trust names a principal that can't be trusted
      * @throws UnsupportedOperationException       not Windows, Linux or an Apple silicon Mac
      */
@@ -266,10 +273,41 @@ public final class TrustedFile {
             var workingDirectory = System.getProperty("user.dir");
             absolute = workingDirectory.endsWith("/") ? workingDirectory + text : workingDirectory + "/" + text;
         }
-        var resolved = UnixKeyFileChecks.resolveTrusted(absolute, trust, UnixFiles::statusOrNull, UnixFiles::readLink);
+        // What the walk saw at each path, so the file opened can be matched to the one it approved.
+        var seen = new HashMap<String, UnixFileStatus>();
+        var resolved = UnixKeyFileChecks.resolveTrusted(absolute, trust, component -> {
+            var status = UnixFiles.statusOrNull(component);
+            if (status != null)
+                seen.put(component, status);
+            return status;
+        }, UnixFiles::readLink);
+        var approved = seen.get(resolved);
+        if (approved == null)
+            throw new IOException("'" + text + "' resolved to '" + resolved + "', which the checks did not examine.");
 
-        var stream = Files.newInputStream(Path.of(resolved));
-        return new OpenedFile(text, resolved, stream, stream);
+        // Opened once, by the path the walk resolved - never through a link, encoded as the walk
+        // encoded it - and then shown, by its descriptor, to be the very file the walk approved.
+        var file = UnixFiles.open(resolved);
+        try {
+            if (!file.status().isSameFileAs(approved))
+                throw new AccessDeniedException(text, null, "'" + text + "' changed between its checks and its opening: the file opened at '"
+                        + resolved + "' is not the one that was checked.");
+            return new OpenedFile(text, resolved, file, new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    var one = new byte[1];
+                    return read(one, 0, 1) <= 0 ? -1 : one[0] & 0xFF;
+                }
+
+                @Override
+                public int read(byte[] buffer, int offset, int length) throws IOException {
+                    return file.read(buffer, offset, length);
+                }
+            });
+        } catch (IOException | RuntimeException e) {
+            file.close();
+            throw e;
+        }
     }
 
     /**
