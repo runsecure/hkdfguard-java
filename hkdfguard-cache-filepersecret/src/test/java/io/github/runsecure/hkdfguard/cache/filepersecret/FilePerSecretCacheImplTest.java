@@ -376,6 +376,26 @@ class FilePerSecretCacheImplTest {
         assertThrows(CryptographicException.class, () -> cache.decrypt("db_password", new char[16]));
     }
 
+    /**
+     * Security review L-11: on a filesystem that ignores case, every spelling of a name is one cache
+     * entry, so the file is read once - not once per spelling, which an attacker choosing names
+     * could multiply by 2^letters.
+     */
+    @Test
+    void onAFilesystemIgnoringCase_EverySpellingSharesOneEntry_AndTheFileIsReadOnce() throws IOException {
+        var ring = newRing();
+        write(ring, "db-password", "secret");
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.exists(folder().resolve("DB-PASSWORD")), "The test folder's filesystem matches names exactly.");
+        var cache = createCache(ring);
+        assertEquals("secret", decryptString(cache, "db-password"));
+
+        // Changed on disk: a spelling that read the file again would see the new value.
+        write(ring, "db-password", "changed");
+
+        for (var spelling : new String[] {"DB-PASSWORD", "Db-Password", "dB-pAsSwOrD"})
+            assertEquals("secret", decryptString(cache, spelling), spelling);
+    }
+
     @Test
     void aFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime() throws IOException {
         var ring = newRing();

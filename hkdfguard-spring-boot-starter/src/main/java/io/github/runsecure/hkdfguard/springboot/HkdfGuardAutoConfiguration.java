@@ -20,15 +20,14 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.Environment;
-import org.springframework.util.StringUtils;
 
 /**
  * Builds the application's key ring from {@code hkdfguard.*} properties - the Spring Boot
@@ -94,7 +93,7 @@ public class HkdfGuardAutoConfiguration {
     @Bean
     @Lazy(false)
     public ServiceNameCheck hkdfGuardServiceNameCheck(Environment environment, ListableBeanFactory beans) {
-        if (StringUtils.hasText(environment.getProperty(PREFIX + ".service-name")))
+        if (ServiceNameSet.isSet(environment))
             return new ServiceNameCheck();
         // The application's own ring: its properties, if any, are the application's to use.
         if (beans.getBeanNamesForType(KeyRing.class, false, false).length > 0)
@@ -166,7 +165,8 @@ public class HkdfGuardAutoConfiguration {
     /**
      * Validates the options and builds the ring from them. Building opens every key file through
      * the native library, so a key file or KEK that is missing or refused fails startup rather than
-     * the first decrypt.
+     * the first decrypt - even under {@code spring.main.lazy-initialization}, since the ring is
+     * never lazy. Built whenever {@code hkdfguard.service-name} has text, "false" included.
      *
      * @param options         the bound options
      * @param factory         the crypto provider factory, native when hkdfguard-native is available
@@ -179,8 +179,9 @@ public class HkdfGuardAutoConfiguration {
      *                               managed factory, which can't open them; or building failed
      */
     @Bean(destroyMethod = "close")
+    @Lazy(false)
     @ConditionalOnMissingBean(KeyRing.class)
-    @ConditionalOnProperty(prefix = PREFIX, name = "service-name")
+    @Conditional(ServiceNameSet.class)
     public KeyRingImpl hkdfGuardKeyRing(HkdfGuardOptions options, CryptoProviderFactory factory,
                                         ObjectProvider<EncryptedFormatProvider> formatProvider) {
         options.requireValid();

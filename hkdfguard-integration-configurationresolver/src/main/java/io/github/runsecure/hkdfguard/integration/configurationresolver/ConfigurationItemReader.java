@@ -22,6 +22,7 @@ public interface ConfigurationItemReader {
      * @param encoding the encoding of the stream; a byte order mark in the stream takes precedence
      * @return the trimmed keys, in the order they appear
      * @throws java.io.UncheckedIOException the stream could not be read
+     * @throws IllegalArgumentException     the stream is longer than the implementation reads
      */
     List<String> readKeys(InputStream stream, Charset encoding);
 

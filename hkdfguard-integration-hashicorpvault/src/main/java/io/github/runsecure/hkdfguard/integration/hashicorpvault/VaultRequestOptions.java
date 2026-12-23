@@ -22,6 +22,7 @@ public final class VaultRequestOptions {
     private final List<VaultRequestCallback> requestCallbacks;
     private final List<VaultResponseCallback> responseCallbacks;
     private final String mountPath;
+    private final boolean allowReservedMountSegments;
     private final List<Map.Entry<String, String>> queryParameters;
     private final ReplicationForwardingMode replicationForwardingMode;
 
@@ -34,6 +35,7 @@ public final class VaultRequestOptions {
         requestCallbacks = List.copyOf(builder.requestCallbacks);
         responseCallbacks = List.copyOf(builder.responseCallbacks);
         mountPath = builder.mountPath;
+        allowReservedMountSegments = builder.allowReservedMountSegments;
         queryParameters = List.copyOf(builder.queryParameters);
         replicationForwardingMode = builder.replicationForwardingMode;
     }
@@ -51,6 +53,7 @@ public final class VaultRequestOptions {
                 .responseWrappingTtl(responseWrappingTtl)
                 .customHeaders(customHeaders)
                 .mountPath(mountPath)
+                .allowReservedMountSegments(allowReservedMountSegments)
                 .replicationForwardingMode(replicationForwardingMode);
         builder.mfaCredentials.addAll(mfaCredentials);
         builder.requestCallbacks.addAll(requestCallbacks);
@@ -108,6 +111,16 @@ public final class VaultRequestOptions {
         return mountPath;
     }
 
+    /**
+     * Whether a secrets engine's {@link #mountPath()} may hold sys, auth or identity as a segment
+     * after the first, as in "team/sys": for an engine really mounted there. Off by default, since
+     * under Vault Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first
+     * segment is refused regardless. See {@link VaultHttp#checkSecretsMountPath}.
+     */
+    public boolean allowReservedMountSegments() {
+        return allowReservedMountSegments;
+    }
+
     /** Query parameters to add to the request; meant for the generic read, readRaw, list and delete. */
     public List<Map.Entry<String, String>> queryParameters() {
         return queryParameters;
@@ -128,6 +141,7 @@ public final class VaultRequestOptions {
         private final List<VaultRequestCallback> requestCallbacks = new ArrayList<>();
         private final List<VaultResponseCallback> responseCallbacks = new ArrayList<>();
         private String mountPath;
+        private boolean allowReservedMountSegments;
         private final List<Map.Entry<String, String>> queryParameters = new ArrayList<>();
         private ReplicationForwardingMode replicationForwardingMode = ReplicationForwardingMode.NONE;
 
@@ -182,6 +196,12 @@ public final class VaultRequestOptions {
         /** See {@link VaultRequestOptions#mountPath()}. */
         public Builder mountPath(String mountPath) {
             this.mountPath = mountPath;
+            return this;
+        }
+
+        /** See {@link VaultRequestOptions#allowReservedMountSegments()}. */
+        public Builder allowReservedMountSegments(boolean allowReservedMountSegments) {
+            this.allowReservedMountSegments = allowReservedMountSegments;
             return this;
         }
 

@@ -13,12 +13,14 @@ import java.util.Objects;
  */
 public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions {
     private final String mountPath;
+    private final boolean allowReservedMountSegments;
     private final VaultKvVersion kvVersion;
     private final String defaultKey;
 
     private HashiCorpVaultPipelineOptions(Builder builder) {
         super(builder);
         mountPath = builder.mountPath;
+        allowReservedMountSegments = builder.allowReservedMountSegments;
         kvVersion = builder.kvVersion;
         defaultKey = builder.defaultKey;
     }
@@ -32,6 +34,7 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
     public Builder toBuilder() {
         return copyConnectionTo(new Builder())
                 .mountPath(mountPath)
+                .allowReservedMountSegments(allowReservedMountSegments)
                 .kvVersion(kvVersion)
                 .defaultKey(defaultKey);
     }
@@ -39,6 +42,16 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
     /** Where the KV secrets engine is mounted, e.g. "secret" (the default) or "kv/team-a". */
     public String mountPath() {
         return mountPath;
+    }
+
+    /**
+     * Whether {@link #mountPath()} may hold sys, auth or identity as a segment after the first, as
+     * in "team/sys": for an engine really mounted there. Off by default, since under Vault
+     * Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first segment is
+     * refused regardless (see VaultHttp.checkSecretsMountPath).
+     */
+    public boolean allowReservedMountSegments() {
+        return allowReservedMountSegments;
     }
 
     /** The engine's version. Default {@link VaultKvVersion#V2}. */
@@ -57,6 +70,7 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
     /** Builds a {@link HashiCorpVaultPipelineOptions}; every value starts at its default. */
     public static final class Builder extends VaultConnectionOptions.Builder<Builder> {
         private String mountPath = "secret";
+        private boolean allowReservedMountSegments;
         private VaultKvVersion kvVersion = VaultKvVersion.V2;
         private String defaultKey = "value";
 
@@ -71,6 +85,12 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
         /** See {@link HashiCorpVaultPipelineOptions#mountPath()}. */
         public Builder mountPath(String mountPath) {
             this.mountPath = mountPath;
+            return this;
+        }
+
+        /** See {@link HashiCorpVaultPipelineOptions#allowReservedMountSegments()}. */
+        public Builder allowReservedMountSegments(boolean allowReservedMountSegments) {
+            this.allowReservedMountSegments = allowReservedMountSegments;
             return this;
         }
 

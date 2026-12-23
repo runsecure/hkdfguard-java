@@ -475,8 +475,10 @@ hkdfguard:
   ephemeral-key-storage: Managed    # or Native: the DEK stays in the native library
 ```
 
-- **The ring** is built at startup only when `hkdfguard.service-name` is set, and closed with the
-  context. Invalid settings, or a misspelt property under `hkdfguard`, fail startup with every
+- **The ring** is built at startup only when `hkdfguard.service-name` is set (to any value, `false`
+  included), and closed with the context. It is never lazy, so under
+  `spring.main.lazy-initialization` too a bad setting or a key file that won't open fails startup,
+  not the first request. Invalid settings, or a misspelt property under `hkdfguard`, fail startup with every
   problem listed. So does any other `hkdfguard.*` property set without `hkdfguard.service-name`
   (unless you declare your own `KeyRing` bean): configured key files that are never loaded would
   otherwise go unnoticed. Inject it as `KeyRing` (or `KeyRingImpl` for `createProtector`).
@@ -841,7 +843,7 @@ memory your application uses, prefer `HashiCorpVaultSecretCacheImpl`, which neve
 `String`; `VaultClient` returns data as ordinary `String`s and `JsonValue`s, like any API client.
 
 The cache and the pipeline writer don't make their requests through `VaultClient` - each reads
-its secret straight into an array of its own - but follow the same rules, through the same code: `VaultHttp` (the address, path and token checks, the deadline over a whole response, retries
+its secret straight into an array of its own - but follow the same rules, through the same code: `VaultHttp` (the address, path, mount path and token checks, the deadline over a whole response, retries
 and their backoff, Vault's error responses), the token types and `VaultRequestException`, all in
 this module.
 

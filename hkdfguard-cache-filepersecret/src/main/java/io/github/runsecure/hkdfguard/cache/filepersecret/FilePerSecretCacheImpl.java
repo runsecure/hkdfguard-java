@@ -27,6 +27,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.NoSuchElementException;
@@ -108,8 +109,11 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     private final Logger logger;
 
     // Each loaded secret's value as its file held it: encrypted, bound to its name. Keyed by the
-    // exact spelling looked up, since each spelling may be its own file (Linux); spellings that
-    // differ only in ASCII case share a binding, so each is authenticated against the same AAD.
+    // file's own name as the directory holds it (see fileName): exactly the spelling looked up on
+    // Linux, where each spelling may be its own file, but one entry for every spelling of a file on
+    // a filesystem that ignores case - so looking a name up in each of its 2^n spellings can't grow
+    // the cache, or read and decrypt the file, once per spelling. Spellings that differ only in
+    // ASCII case share a binding, so each is authenticated against the same AAD.
     private final ConcurrentHashMap<String, KeyTrackingValue> values = new ConcurrentHashMap<>();
 
     /**
@@ -272,6 +276,17 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         if (!isValidName(name))
             return null;
 
+        // Another spelling of a file already loaded, on a filesystem that ignores case. A file
+        // that isn't there is looked for below, as before, and reported missing there.
+        var key = fileName(name);
+        if (key != null) {
+            cached = values.get(key);
+            if (cached != null)
+                return cached;
+        } else {
+            key = name;
+        }
+
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
             if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
                 HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.POPULATE, Attributes.of(NAME, name));
@@ -288,7 +303,7 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
                 var value = formatProvider.parse(encrypted);
                 authenticate(name, value);
                 recordOperation("success");
-                var stored = values.putIfAbsent(name, value);
+                var stored = values.putIfAbsent(key, value);
                 return stored != null ? stored : value;
             } catch (RuntimeException e) {
                 op.recordException(e);
@@ -307,6 +322,21 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
             decryptValue(name, value, plaintext);
         } finally {
             ArrayUtility.zeroMemory(plaintext);
+        }
+    }
+
+    // The name of the file name opens, as the directory holds it: name itself where the filesystem
+    // matches names exactly, the file's own spelling where it ignores case. Null if there is no
+    // such file (or folder), which read then reports. Only names are resolved here; the file is read, and trusted or not,
+    // by read. If the name can't be resolved for another reason, name itself is the key, as before.
+    private String fileName(String name) {
+        try {
+            var real = folderPath.resolve(name).toRealPath(LinkOption.NOFOLLOW_LINKS).getFileName();
+            return real == null ? name : real.toString();
+        } catch (NoSuchFileException e) {
+            return null;
+        } catch (IOException | SecurityException e) {
+            return name;
         }
     }
 

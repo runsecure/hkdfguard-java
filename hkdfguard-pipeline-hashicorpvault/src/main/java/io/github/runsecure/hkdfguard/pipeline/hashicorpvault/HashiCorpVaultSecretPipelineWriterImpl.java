@@ -134,7 +134,7 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         options = orDefaults(options);
         var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
-        VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
+        VaultHttp.checkSettings(options.mountPath(), options.allowReservedMountSegments(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         var supplied = options.httpClient();
         VaultHttp.checkRedirects(supplied, options.allowRedirects());
 

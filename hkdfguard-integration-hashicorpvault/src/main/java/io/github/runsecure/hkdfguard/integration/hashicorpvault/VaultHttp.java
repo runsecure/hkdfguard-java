@@ -297,8 +297,22 @@ public final class VaultHttp {
      *                                  delay isn't zero to {@link #MAX_RETRY_DELAY}
      */
     public static void checkSettings(String mountPath, String namespace, Duration timeout, int retryCount, Duration retryDelay) {
+        checkSettings(mountPath, false, namespace, timeout, retryCount, retryDelay);
+    }
+
+    /**
+     * {@link #checkSettings(String, String, Duration, int, Duration)}, with the mount path also
+     * checked by {@link #checkSecretsMountPath}.
+     *
+     * @param allowReservedNestedMountSegments see {@link #checkSecretsMountPath}
+     * @throws IllegalArgumentException as checkSettings, or the mount path holds sys, auth or
+     *                                  identity as a segment it may not
+     */
+    public static void checkSettings(String mountPath, boolean allowReservedNestedMountSegments, String namespace, Duration timeout,
+            int retryCount, Duration retryDelay) {
         if (!isValidPath(mountPath))
             throw new IllegalArgumentException("The mount path '" + mountPath + "' isn't a Vault path.");
+        checkSecretsMountPath(mountPath, allowReservedNestedMountSegments);
         if (namespace != null && !isValidPath(namespace))
             throw new IllegalArgumentException("The namespace '" + namespace + "' isn't a Vault path.");
         if (timeout.isNegative() || timeout.isZero())
@@ -307,6 +321,41 @@ public final class VaultHttp {
             throw new IllegalArgumentException("The retry count must be " + MIN_RETRY_COUNT + "-" + MAX_RETRY_COUNT + "; it is " + retryCount + ".");
         if (retryDelay.isNegative() || retryDelay.compareTo(MAX_RETRY_DELAY) > 0)
             throw new IllegalArgumentException("The retry delay must be zero to " + MAX_RETRY_DELAY + "; it is " + retryDelay + ".");
+    }
+
+    // What Vault itself serves directly under /v1/, and under each namespace's path: never where a
+    // secrets engine is mounted.
+    private static final java.util.Set<String> RESERVED_MOUNT_SEGMENTS = java.util.Set.of("sys", "auth", "identity");
+
+    /**
+     * Refuses a secrets engine's mount path that holds sys, auth or identity as one of its
+     * '/'-separated segments (compared ignoring ASCII case). Those are Vault's own APIs - at the top
+     * level, and under every namespace, since Vault Enterprise and HCP Vault take a namespace as a
+     * path prefix: a KV read with the mount path "admin/sys" calls namespace admin's sys API. A
+     * mount path often comes from configuration; this keeps what it can reach to secrets engines.
+     * It doesn't stop one engine's method being sent to another engine (a KV read against a
+     * database mount): mount paths are still trusted configuration.
+     *
+     * @param mountPath                        the mount path; leading and trailing '/' are ignored
+     * @param allowReservedNestedMountSegments allow sys, auth and identity after the first segment,
+     *                                         for a secrets engine that really is mounted at such a
+     *                                         path (e.g. "team/sys") and not in a namespace of that
+     *                                         name; the first segment is refused regardless
+     * @throws IllegalArgumentException the mount path holds one of them where it may not
+     */
+    public static void checkSecretsMountPath(String mountPath, boolean allowReservedNestedMountSegments) {
+        Objects.requireNonNull(mountPath, "mountPath");
+        var first = true;
+        for (var segment : mountPath.split("/")) {
+            if (segment.isEmpty())
+                continue;
+            if (RESERVED_MOUNT_SEGMENTS.contains(segment.toLowerCase(java.util.Locale.ROOT))
+                    && segment.chars().allMatch(c -> c < 0x80) && (first || !allowReservedNestedMountSegments))
+                throw new IllegalArgumentException("The mount path " + VaultResponseException.quote(mountPath, 256) + " has the segment '"
+                        + segment + "', which is Vault's own API" + (first ? "" : " under a namespace") + " and never where a secrets engine "
+                        + "is mounted" + (first ? "." : "; allow reserved nested mount segments if an engine really is mounted there."));
+            first = false;
+        }
     }
 
     /** Whether http follows redirects itself, which would send the token wherever they point. */

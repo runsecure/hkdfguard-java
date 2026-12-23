@@ -270,6 +270,12 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
                 () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).defaultKey("").build()));
         assertThrows(IllegalArgumentException.class,
                 () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("../sys").build()));
+        // Security review L-2: the writer gets the client's reserved-mount guard, in every segment.
+        assertThrows(IllegalArgumentException.class,
+                () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("admin/auth/token").build()));
+        assertThrows(IllegalArgumentException.class, () -> create(protector, List.of("item"),
+                HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("identity/kv").allowReservedMountSegments(true).build()));
+        assertTrue(HashiCorpVaultPipelineOptions.builder().allowReservedMountSegments(true).build().toBuilder().build().allowReservedMountSegments());
         assertThrows(IllegalArgumentException.class,
                 () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).timeout(Duration.ZERO).build()));
         assertThrows(NullPointerException.class, () -> HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).kvVersion(null));

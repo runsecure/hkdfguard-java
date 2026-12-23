@@ -222,10 +222,19 @@ Four things the generated methods do for you, each of which the .NET client does
   keeps your array, not a copy, and writes it straight into the request body, which is zeroed once
   sent - so the secret never becomes a `String` here. Zero your array after the call. Each such
   member also has a `String` setter, for a secret that is a `String` already.
-- **A secrets engine's mount path can't be `sys`, `auth` or `identity`**, or under one of them.
-  Those are Vault's own APIs, and a KV read with the mount path `sys` would read Vault's
-  configuration. The call throws `IllegalArgumentException`. An auth method's mount path goes
-  under `/v1/auth/` and is not restricted.
+- **No segment of a secrets engine's mount path can be `sys`, `auth` or `identity`.** Those are
+  Vault's own APIs, and a KV read with the mount path `sys` would read Vault's configuration. On
+  Vault Enterprise and HCP Vault a namespace is a path prefix, so `admin/sys` is namespace
+  `admin`'s `sys` API, and is refused too. The call throws `IllegalArgumentException`. If an engine
+  really is mounted at such a path, such as `team/sys`, set
+  `VaultRequestOptions.builder().allowReservedMountSegments(true)` on that request; the first
+  segment is refused regardless. The secret cache and pipeline writer apply the same check to
+  their `mountPath`, with the same `allowReservedMountSegments` option. An auth method's mount path
+  goes under `/v1/auth/` and is not restricted.
+- **Mount paths are still trusted configuration.** The check keeps a mount path from reaching
+  Vault's own APIs, not from sending one engine's method to another engine: a KV read against a
+  `database` mount is a request the token's policy decides on. Don't take a mount path from
+  untrusted input.
 - **An empty path parameter is refused** with `IllegalArgumentException`: an empty key name would
   turn reading a key into listing every key. The one exception is the folder a list method lists,
   where `""` is the engine's root.

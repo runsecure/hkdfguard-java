@@ -171,7 +171,8 @@ class ResolvingProtectedCacheCollectionTest {
         var asked = new HashSet<String>();
         var secrets = new ResolvingProtectedCacheCollection(ring).add(store).allowReferences((template, key) -> {
             asked.add(template + " -> " + key);
-            return key.startsWith(template.substring(0, template.indexOf('.') + 1));
+            var dot = template.indexOf('.');
+            return dot > 0 && key.startsWith(template.substring(0, dot + 1));
         });
 
         assertEquals("Host=db.internal;Password=s3cret", chars(secrets, "orders.connection-string"));
@@ -184,12 +185,28 @@ class ResolvingProtectedCacheCollectionTest {
         assertEquals(0, store.lengthLookupCount("billing.token"));
         var refusedAsync = assertInstanceOf(ConfigurationKeyException.class, failure(() -> secrets.decryptAsync("orders.report", new char[64])));
         assertEquals(ConfigurationKeyError.NOT_ALLOWED, refusedAsync.getError());
-        assertEquals(Set.of("orders.connection-string -> orders.host", "orders.connection-string -> orders.password",
-                "orders.report -> billing.token"), asked);
+        // Both names reach the policy in ASCII upper case.
+        assertEquals(Set.of("ORDERS.CONNECTION-STRING -> ORDERS.HOST", "ORDERS.CONNECTION-STRING -> ORDERS.PASSWORD",
+                "ORDERS.REPORT -> BILLING.TOKEN"), asked);
 
         // A value that isn't a template is nobody's reference: the policy isn't asked.
         assertEquals("b1lling", chars(secrets, "billing.token"));
         assertThrows(NullPointerException.class, () -> secrets.allowReferences(null));
+    }
+
+    /** Security review L-7: a deny-list policy can't be passed by spelling the name in another case. */
+    @Test
+    void allowReferences_SeesNamesInAsciiUpperCase_SoRespellingCantPassADenyList() {
+        var store = new PlainSource()
+                .with("app.config", "token=${ROOT-token}")
+                .with("root-token", "r00t");
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(store)
+                .allowReferences((template, key) -> !key.equals("ROOT-TOKEN"));
+
+        var refused = assertThrows(ConfigurationKeyException.class, () -> chars(secrets, "app.config"));
+        assertEquals(ConfigurationKeyError.NOT_ALLOWED, refused.getError());
+        assertEquals(0, store.decryptCount("root-token"));
+        assertEquals("CAF\u00e9-K", ResolvingProtectedCacheCollection.asciiUpperCase("caf\u00e9-k"));
     }
 
     @Test

@@ -576,6 +576,23 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
         assertEquals(List.of("api-key"), filesInFolder());
     }
 
+    /**
+     * Security review L-19: the temporary name is the same length whatever the final name, so a name
+     * as long as the cache accepts - and the common file systems allow - can be written either way.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aNameOfTheLongestLengthTheCacheAccepts_CanBeWritten(boolean replace) throws IOException {
+        Files.createDirectories(folder);
+        var name = "a".repeat(io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl.MAX_NAME_LENGTH);
+        var path = folder.resolve(name);
+
+        SecretPipelineWriterBase.replaceFile(path, channel -> channel.write(java.nio.ByteBuffer.wrap("mine".getBytes(StandardCharsets.UTF_8))), replace);
+
+        assertEquals("mine", Files.readString(path));
+        assertEquals(List.of(name), filesInFolder());
+    }
+
     @Test
     void aRenameWithoutReplacing_LeavesOneLinkToTheFile() throws IOException {
         writeItem(writer -> {

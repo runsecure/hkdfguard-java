@@ -678,6 +678,23 @@ class VaultClientTest {
         }
     }
 
+    /** Security review L-4: a client on a supplied HttpClient refuses requests once closed, and leaves that HttpClient open. */
+    @Test
+    void close_OnASuppliedHttpClient_RefusesLaterRequests_AndLeavesTheHttpClientOpen() {
+        try (var supplied = java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
+                var t = TestClient.create(o -> o.httpClient(supplied))) {
+            await(t.client().readAsync("a"));
+            var copy = t.client().copy();
+
+            t.client().close();
+
+            assertFailsWith(IllegalStateException.class, t.client().readAsync("b"));
+            assertFailsWith(IllegalStateException.class, copy.readAsync("b"));
+            assertFalse(supplied.isTerminated());
+            assertEquals(1, t.vault().requests().size());
+        }
+    }
+
     @Test
     void copy_CopiesSettings_WhichThenChangeIndependently_AndSharesConnections() {
         try (var t = TestClient.create(o -> o.requestTimeout(Duration.ofSeconds(30)))) {

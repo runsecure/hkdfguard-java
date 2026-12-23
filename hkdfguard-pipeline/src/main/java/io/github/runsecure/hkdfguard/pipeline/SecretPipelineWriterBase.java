@@ -16,6 +16,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -106,6 +107,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     // Names the file each write goes to before it is renamed into place: unguessable, so no one can
     // make a write fail by creating that name first.
     private static final SecureRandom TEMPORARY_NAMES = new SecureRandom();
+    private static final String TEMPORARY_NAME_PREFIX = ".hkdfguard-";
+    private static final int TEMPORARY_NAME_BYTES = 16;
 
     private final PipelineDataProtector protector;
 
@@ -325,10 +328,12 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * inherited permissions.
      */
     static void replaceFile(Path path, FileContent content, boolean replace) throws IOException {
-        var suffix = new byte[8];
+        var suffix = new byte[TEMPORARY_NAME_BYTES];
         TEMPORARY_NAMES.nextBytes(suffix);
-        // A leading '.' is never a secret's file name, so FilePerSecretCacheImpl never reads it.
-        var temporary = path.resolveSibling("." + path.getFileName() + "." + HexFormat.of().formatHex(suffix) + ".tmp");
+        // A leading '.' is never a secret's file name, so FilePerSecretCacheImpl never reads it. The
+        // same length whatever the final name, so a name the cache accepts - up to 255 characters,
+        // the limit of the common file systems - never makes the temporary name too long.
+        var temporary = path.resolveSibling(TEMPORARY_NAME_PREFIX + HexFormat.of().formatHex(suffix) + ".tmp");
         try {
             var posix = Files.getFileStore(path.getParent()).supportsFileAttributeView(PosixFileAttributeView.class);
             // Asked for as 0644, which the umask can only narrow: never writable by group or others,
@@ -362,12 +367,24 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     }
 
     // Puts temporary in place at path only if nothing is there: link(2) (CreateHardLink on Windows)
-    // fails with FileAlreadyExistsException if anything is, so no check-then-act race.
+    // fails with FileAlreadyExistsException if anything is, so no check-then-act race. A file system
+    // without hard links (FAT, exFAT, some network shares) doesn't throw UnsupportedOperationException
+    // from the default providers but a FileSystemException (EPERM, ERROR_INVALID_FUNCTION and the
+    // like), so any failure other than FileAlreadyExistsException falls back to a move, which checks
+    // and then renames. A failure the move shares - permissions, a missing folder - fails it too,
+    // with the link's failure attached.
     private static void placeWithoutReplacing(Path temporary, Path path) throws IOException {
         try {
             Files.createLink(path, temporary);
-        } catch (UnsupportedOperationException noLinks) {
-            Files.move(temporary, path);
+        } catch (FileAlreadyExistsException e) {
+            throw e;
+        } catch (UnsupportedOperationException | FileSystemException noLink) {
+            try {
+                Files.move(temporary, path);
+            } catch (IOException e) {
+                e.addSuppressed(noLink);
+                throw e;
+            }
             return;
         }
         Files.delete(temporary);

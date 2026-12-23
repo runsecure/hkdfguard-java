@@ -146,15 +146,24 @@ are answered exactly as stored, whatever they contain. Use it for:
 `allowReferences` takes a predicate over the template's name and each key it names. It is asked
 before any value is looked up. A template that names a key it refuses throws
 `ConfigurationKeyException` with `ConfigurationKeyError.NOT_ALLOWED`. This example keeps each
-template to the names under its own prefix:
+template to the names under its own prefix, and refuses everything for a template whose name has
+no prefix:
 
 ```java
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
         .add(local)
         .addValuesOnly(vault)
-        .allowReferences((template, key) ->
-                key.startsWith(template.substring(0, template.indexOf('.') + 1)));
+        .allowReferences((template, key) -> {
+            var dot = template.indexOf('.');
+            return dot > 0 && key.startsWith(template.substring(0, dot + 1));
+        });
 ```
+
+**The policy sees both names in ASCII upper case** (`a`-`z` become `A`-`Z`; nothing else
+changes), because sources match names ignoring ASCII case: given names as spelled, a policy that
+refuses `root-token` would let `${ROOT-TOKEN}` through. Write the names you compare in upper case.
+Prefer an allow-list, as above, to a deny-list: an allow-list fails closed on a name you didn't
+think of.
 
 The policy covers value providers as well as sources. Set it before the first lookup: a value that
 is already resolved stays cached until you call `invalidate` or `clear`.

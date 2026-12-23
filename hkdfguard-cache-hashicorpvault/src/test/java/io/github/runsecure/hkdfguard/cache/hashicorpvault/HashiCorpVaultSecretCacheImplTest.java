@@ -1011,6 +1011,11 @@ class HashiCorpVaultSecretCacheImplTest {
         assertThrows(NullPointerException.class, () -> new HashiCorpVaultSecretCacheImpl(address, token, protector, null, null, null));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().mountPath("")));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().mountPath("../sys")));
+        // Security review L-2: the cache gets the client's reserved-mount guard, in every segment.
+        assertThrows(IllegalArgumentException.class, () -> newCache(options().kvVersion(VaultKvVersion.V1).mountPath("auth/token")));
+        assertThrows(IllegalArgumentException.class, () -> newCache(options().mountPath("admin/sys")));
+        assertThrows(IllegalArgumentException.class, () -> newCache(options().mountPath("sys/kv").allowReservedMountSegments(true)));
+        assertTrue(options().allowReservedMountSegments(true).build().toBuilder().build().allowReservedMountSegments());
         assertThrows(IllegalArgumentException.class, () -> newCache(options().mountPath(null)));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey("")));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey("a b")));

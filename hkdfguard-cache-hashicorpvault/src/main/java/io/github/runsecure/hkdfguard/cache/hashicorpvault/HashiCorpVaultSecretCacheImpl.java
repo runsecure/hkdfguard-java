@@ -152,7 +152,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
             options = HashiCorpVaultSecretCacheOptions.builder().build();
         var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
-        VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
+        VaultHttp.checkSettings(options.mountPath(), options.allowReservedMountSegments(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         if (!isValidKey(options.defaultKey()))
             throw new IllegalArgumentException("The default key '" + options.defaultKey() + "' isn't a key: 1-" + MAX_KEY_LENGTH
                     + " printable ASCII characters other than space, '!' and '#'.");

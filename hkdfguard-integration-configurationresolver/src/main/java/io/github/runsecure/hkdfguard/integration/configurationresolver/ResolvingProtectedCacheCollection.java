@@ -181,8 +181,13 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
      * and each key its items name, before any value is looked up, and a template naming a key it
      * refuses throws {@link ConfigurationKeyException} with
      * {@link ConfigurationKeyError#NOT_ALLOWED} on lookup - from sources and value providers alike.
-     * Without one, a template may name anything. For example, to keep each template to the secrets
-     * under its own prefix: {@code (template, key) -> key.startsWith(prefixOf(template))}. It
+     * Without one, a template may name anything. Both names are given in ASCII upper case ('a'-'z'
+     * become 'A'-'Z', nothing else changes), since sources match names ignoring ASCII case: a policy
+     * given names as spelled could be passed by respelling one. So compare with upper-case names. An
+     * allow-list is still the safer policy: it fails closed on anything it didn't foresee. For
+     * example, to keep each template to the secrets under its own prefix:
+     * {@code (template, key) -> key.startsWith(prefixOf(template))}, where prefixOf refuses a
+     * template whose name has no prefix. It
      * replaces any policy set before; set it before the first lookup, since a value already resolved
      * stays cached until {@link #invalidate} or {@link #clear}. It may be called from any thread,
      * and must not block.
@@ -447,9 +452,12 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             CompletableFuture<Long> bounds;
             try {
                 // Before anything is asked for a key: a refused one is never looked up.
+                // Both names in ASCII upper case: sources match names ignoring ASCII case, so a
+                // policy given them as spelled could be passed by respelling a name it refuses.
                 var policy = referencePolicy;
+                var templateName = asciiUpperCase(name);
                 for (var key : template.reader().keys()) {
-                    if (!policy.test(name, key))
+                    if (!policy.test(templateName, asciiUpperCase(key)))
                         throw new ConfigurationKeyException(key, ConfigurationKeyError.NOT_ALLOWED);
                 }
                 bounds = sumBounds(template.reader().keys().iterator(), async, template.length());
@@ -650,5 +658,20 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             removeEntry(name, entry);
             return true;
         }
+    }
+
+    /** text with 'a'-'z' made 'A'-'Z' and nothing else changed: how sources compare names. */
+    static String asciiUpperCase(String text) {
+        for (var i = 0; i < text.length(); i++) {
+            var c = text.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                var chars = text.toCharArray();
+                for (var j = i; j < chars.length; j++)
+                    if (chars[j] >= 'a' && chars[j] <= 'z')
+                        chars[j] = (char) (chars[j] - ('a' - 'A'));
+                return new String(chars);
+            }
+        }
+        return text;
     }
 }

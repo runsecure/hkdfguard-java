@@ -62,7 +62,7 @@ class HkdfGuardHealthIndicatorTest {
     }
 
     /** A ring whose current key a test can replace, as a rotation would. */
-    private static final class SwitchableRing implements KeyRing {
+    private static class SwitchableRing implements KeyRing {
         volatile VersionedKey current;
 
         SwitchableRing(int version, DataEncryptionKey key) {
@@ -139,7 +139,10 @@ class HkdfGuardHealthIndicatorTest {
         var health = indicator.health();
 
         assertThat(health.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(String.valueOf(health.getDetails().get("error"))).contains("The key has failed closed.");
+        // Security review L-5: the exception's types, never its message.
+        assertThat(String.valueOf(health.getDetails().get("error")))
+                .contains(IllegalStateException.class.getName())
+                .doesNotContain("The key has failed closed.");
         assertThat(key.encryptions).hasValue(1);
     }
 
@@ -153,7 +156,56 @@ class HkdfGuardHealthIndicatorTest {
         var health = indicator.health();
 
         assertThat(health.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(String.valueOf(health.getDetails().get("error"))).contains("past its age");
+        assertThat(String.valueOf(health.getDetails().get("error")))
+                .contains(EncryptionLimitReachedException.class.getName())
+                .doesNotContain("past its age");
+    }
+
+    /** Security review L-5: a ring that can't give its current key is DOWN, with no message from it. */
+    @Test
+    void aRingThatThrows_IsDown_WithoutTheExceptionsMessage() {
+        var failing = new SwitchableRing(3, key) {
+            @Override
+            public VersionedKey getCurrent() {
+                throw new IllegalStateException("/var/lib/hkdfguard/keys/com.example.orders.key could not be opened");
+            }
+        };
+        var health = new HkdfGuardHealthIndicator(failing, clock::get).health();
+
+        assertThat(health.getStatus()).isEqualTo(Status.DOWN);
+        assertThat(health.getDetails().toString()).doesNotContain("com.example.orders").doesNotContain("/var/lib");
+    }
+
+    /** I-7: a ring that hands out a new object for the same key on each call still encrypts once per interval. */
+    @Test
+    void aNewKeyObjectOfTheSameVersion_DoesNotMakeEveryPollEncrypt() {
+        for (int i = 0; i < 100; i++) {
+            // A new object each time, for the same key.
+            ring.current = new VersionedKey(3, new DataEncryptionKey() {
+                @Override
+                public AeadAlgorithm getAlgorithm() {
+                    return key.getAlgorithm();
+                }
+
+                @Override
+                public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
+                    return key.encrypt(plaintext, aad, value);
+                }
+
+                @Override
+                public int getValueBufferLength(int plaintextLength) {
+                    return key.getValueBufferLength(plaintextLength);
+                }
+
+                @Override
+                public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
+                    return key.decrypt(ciphertext, aad, result);
+                }
+            });
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
+        }
+
+        assertThat(key.encryptions).hasValue(1);
     }
 
     @Test

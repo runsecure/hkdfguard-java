@@ -163,6 +163,32 @@ class HkdfGuardAutoConfigurationTest {
                         .hasMessageContaining("hkdfguard.service-name is not set"));
     }
 
+    /** Security review L-13: "false" is a service name like any other, so it builds a ring. */
+    @Test
+    void theServiceNameFalse_BuildsARing() {
+        runner.withPropertyValues("hkdfguard.service-name=false", "hkdfguard.ephemeral-keys[0]=1")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(KeyRing.class);
+                    assertThat(context.getBean(KeyRing.class).getCurrentVersion()).isEqualTo(1);
+                });
+    }
+
+    /** I-6: under lazy initialization, invalid options still fail startup, not the first injection. */
+    @Test
+    void theRingIsBuiltAtStartup_EvenUnderLazyInitialization() {
+        runner.withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.ephemeral-keys[0]=1", "hkdfguard.ephemeral-key-rotation-hours=0")
+                .withInitializer(context -> context.addBeanFactoryPostProcessor(
+                        new org.springframework.boot.LazyInitializationBeanFactoryPostProcessor()))
+                .run(context -> assertThat(context).hasFailed());
+        configured.withInitializer(context -> context.addBeanFactoryPostProcessor(
+                        new org.springframework.boot.LazyInitializationBeanFactoryPostProcessor()))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBeanFactory().containsSingleton("hkdfGuardKeyRing")).isTrue();
+                });
+    }
+
     @Test
     void propertiesWithoutAServiceNameAreTheApplicationsToUseWhenItDeclaresItsOwnRing() {
         runner.withBean(KeyRing.class, () -> new SingleKeyRing(new CorruptKey()))
@@ -368,7 +394,7 @@ class HkdfGuardAutoConfigurationTest {
 
         assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         assertThat(health.getDetails()).containsEntry("currentVersion", 7);
-        assertThat(String.valueOf(health.getDetails().get("error"))).contains("The key has failed closed.");
+        assertThat(String.valueOf(health.getDetails().get("error"))).doesNotContain("The key has failed closed.");
     }
 
     @Test

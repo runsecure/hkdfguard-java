@@ -143,7 +143,7 @@ class GeneratedApiTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"sys", "/sys/", "sys/policies", "auth", "auth/token", "identity"})
+    @ValueSource(strings = {"sys", "/sys/", "sys/policies", "auth", "auth/token", "identity", "admin/sys", "admin/auth/token", "a/b/identity", "team/SYS"})
     void aSecretsEngineMethod_RefusesAMountPathUnderVaultsOwnApis(String mountPath) {
         try (var t = TestClient.create()) {
             var options = VaultRequestOptions.builder().mountPath(mountPath).build();
@@ -157,17 +157,33 @@ class GeneratedApiTest {
         }
     }
 
+    /** Security review L-2: with namespaces as path prefixes, "admin/sys" is namespace admin's sys API. */
+    @Test
+    void aReservedNestedSegment_IsAllowedOnlyWhenTheRequestSaysSo_AndNeverFirst() {
+        try (var t = TestClient.create()) {
+            t.vault().respond = r -> new FakeVault.Answer(200, "{\"data\":{}}");
+            var nested = VaultRequestOptions.builder().mountPath("team/sys").allowReservedMountSegments(true).build();
+            var first = VaultRequestOptions.builder().mountPath("sys/team").allowReservedMountSegments(true).build();
+
+            await(t.client().secrets().kvV1ReadAsync("x", nested));
+            assertThrows(IllegalArgumentException.class, () -> t.client().secrets().kvV1ReadAsync("x", first));
+            assertTrue(nested.toBuilder().build().allowReservedMountSegments());
+
+            assertEquals(List.of("/v1/team%2Fsys/x"), t.vault().requests().stream().map(FakeVault.Received::pathAndQuery).toList());
+        }
+    }
+
     @Test
     void aMountPathThatOnlyStartsLikeAReservedOne_AndAnAuthMethodsMount_AreAllowed() {
         try (var t = TestClient.create()) {
             t.vault().respond = r -> new FakeVault.Answer(200, "{\"data\":{}}");
 
             await(t.client().secrets().kvV1ReadAsync("x", VaultRequestOptions.builder().mountPath("system").build()));
-            await(t.client().secrets().kvV1ReadAsync("x", VaultRequestOptions.builder().mountPath("team/sys").build()));
+            await(t.client().secrets().kvV1ReadAsync("x", VaultRequestOptions.builder().mountPath("team/system").build()));
             // An auth method's mount path goes under /v1/auth/, so it can't reach anything else.
             await(t.client().auth().appRoleLoginAsync(new AppRoleLoginRequest(), VaultRequestOptions.builder().mountPath("sys").build()));
 
-            assertEquals(List.of("/v1/system/x", "/v1/team%2Fsys/x", "/v1/auth/sys/login"),
+            assertEquals(List.of("/v1/system/x", "/v1/team%2Fsystem/x", "/v1/auth/sys/login"),
                     t.vault().requests().stream().map(FakeVault.Received::pathAndQuery).toList());
         }
     }

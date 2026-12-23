@@ -106,6 +106,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     private final Logger logger;
     private final HttpClient http;
     private final boolean ownsHttp;
+    private final boolean isCopy;
     private final AtomicBoolean closed;
     private final String baseAddress;
     private final VaultRetryOptions.RetryPolicy checkRetry;
@@ -170,6 +171,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         this.options = options;
         this.logger = logger != null ? logger : LoggerFactory.getLogger(VaultClient.class);
         this.ownsHttp = supplied == null;
+        this.isCopy = false;
         this.closed = new AtomicBoolean();
         var retry = options.retry();
         this.checkRetry = retry.checkRetry() != null ? retry.checkRetry() : VaultRetryOptions::defaultRetryPolicy;
@@ -185,6 +187,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         logger = original.logger;
         http = original.http;
         ownsHttp = false;
+        isCopy = true;
         closed = original.closed;
         baseAddress = original.baseAddress;
         checkRetry = original.checkRetry;
@@ -208,17 +211,31 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     }
 
     /**
-     * Releases the client's connections by closing its own HttpClient, which waits for requests in
-     * flight; a supplied HttpClient is left open. A copy's close does nothing. A request started
-     * afterwards fails with IllegalStateException.
+     * Closes the client: a request started afterwards, through it or any of its copies, fails with
+     * IllegalStateException. Its own HttpClient is shut down, waiting up to
+     * {@link #CLOSE_TIMEOUT} for requests in flight and then cancelling them; an HttpClient the
+     * options supplied is left open, since its owner closes it. A copy's close does nothing: the
+     * client it was copied from owns the connections.
      */
     @Override
     public void close() {
-        if (!ownsHttp)
+        if (isCopy)
             return;
         closed.set(true);
-        http.close();
+        if (!ownsHttp)
+            return;
+        http.shutdown();
+        try {
+            if (!http.awaitTermination(CLOSE_TIMEOUT))
+                http.shutdownNow();
+        } catch (InterruptedException e) {
+            http.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
+
+    /** How long {@link #close} waits for requests in flight before cancelling them. */
+    public static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
 
     /**
      * token, protected by the client's token protector: for {@link #setToken(VaultTokenProvider)} or
@@ -541,25 +558,19 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         return start == end ? defaultMountPath : mountPath.substring(start, end);
     }
 
-    // What Vault itself serves directly under /v1/: never where a secrets engine is mounted.
-    private static final java.util.Set<String> RESERVED_MOUNTS = java.util.Set.of("sys", "auth", "identity");
-
     /**
      * {@link #mountPathOr} for a secrets engine, whose requests go to /v1/{mount path}/...: refused
-     * if the mount path is, or is under, sys, auth or identity. Those are Vault's own APIs, and a
-     * mount path there would turn a method for one engine's secrets into a way to call any of them -
-     * a KV read with the mount path "sys" reads Vault's configuration. A mount path often comes from
-     * configuration; this keeps what it can reach to secrets engines.
+     * if any segment of the mount path is sys, auth or identity (see
+     * {@link VaultHttp#checkSecretsMountPath}), unless the request's options allow such a segment
+     * after the first ({@link VaultRequestOptions#allowReservedMountSegments()}). A mount path
+     * there would turn a method for one engine's secrets into a way to call Vault's own APIs - a KV
+     * read with the mount path "sys", or "admin/sys" in namespace admin, reads Vault's configuration.
      *
-     * @throws IllegalArgumentException the mount path is, or is under, sys, auth or identity
+     * @throws IllegalArgumentException the mount path holds sys, auth or identity where it may not
      */
     static String secretsMountPathOr(VaultRequestOptions options, String defaultMountPath) {
         var mountPath = mountPathOr(options, defaultMountPath);
-        var end = mountPath.indexOf('/');
-        var first = end < 0 ? mountPath : mountPath.substring(0, end);
-        if (RESERVED_MOUNTS.contains(first))
-            throw new IllegalArgumentException("The mount path " + VaultResponseException.quote(mountPath, 256)
-                    + " is under '" + first + "', which is Vault's own API and never where a secrets engine is mounted.");
+        VaultHttp.checkSecretsMountPath(mountPath, options != null && options.allowReservedMountSegments());
         return mountPath;
     }
 

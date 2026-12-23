@@ -1,15 +1,19 @@
 package io.github.runsecure.hkdfguard.springboot;
 
-import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.health.contributor.AbstractHealthIndicator;
 import org.springframework.boot.health.contributor.Health;
 
@@ -29,6 +33,13 @@ import org.springframework.boot.health.contributor.Health;
  * closed after too many failed refreshes - its KEK was revoked or became unreachable - and has
  * zeroed the key. The {@code currentVersion} detail names the key checked; no key material, probe
  * or ciphertext is ever reported.
+ *
+ * <p>A check that throws is caught here rather than left to Spring, which would log the whole
+ * exception at WARN on every poll and could put its message (a key file's path, a service name)
+ * in the health response. The response's {@code error} detail names only the exception's types,
+ * and the failure is logged through {@link HkdfGuardLog#operationFailed} - with its message only
+ * while sensitive logging is on - at most once per {@link #PROBE_REENCRYPT_INTERVAL}, so polling a
+ * failed key can't flood the log.
  */
 public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
     /** The longest a probe is reused before the current key encrypts a fresh one. */
@@ -38,32 +49,41 @@ public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
     private static final byte[] AAD = "HkdfGuard.Health".getBytes(StandardCharsets.US_ASCII);
     private static final int PROBE_LENGTH = 16;
 
-    /** A probe the key encrypted: random, not secret, and only ever decrypted by the same key. */
-    private record Probe(DataEncryptionKey key, byte[] plaintext, byte[] ciphertext, long encryptedAt) {
+    /**
+     * A probe the current key encrypted: random, not secret, and only ever decrypted by the key of
+     * the same version. Kept by version, not by the key object, so a ring that hands out a new
+     * object for the same key on each call doesn't make every poll encrypt.
+     */
+    private record Probe(int version, byte[] plaintext, byte[] ciphertext, long encryptedAt) {
         // By the arrays' contents, not their identity.
         @Override
         public boolean equals(Object other) {
-            return other instanceof Probe that && key == that.key && encryptedAt == that.encryptedAt
+            return other instanceof Probe that && version == that.version && encryptedAt == that.encryptedAt
                     && Arrays.equals(plaintext, that.plaintext) && Arrays.equals(ciphertext, that.ciphertext);
         }
 
         @Override
         public int hashCode() {
-            return 31 * (31 * (31 * System.identityHashCode(key) + Arrays.hashCode(plaintext)) + Arrays.hashCode(ciphertext))
-                    + Long.hashCode(encryptedAt);
+            return 31 * (31 * (31 * version + Arrays.hashCode(plaintext)) + Arrays.hashCode(ciphertext)) + Long.hashCode(encryptedAt);
         }
 
         // Lengths only: nothing a probe holds belongs in a log.
         @Override
         public String toString() {
-            return "Probe[plaintext=" + plaintext.length + " bytes, ciphertext=" + ciphertext.length + " bytes, encryptedAt=" + encryptedAt + "]";
+            return "Probe[version=" + version + ", plaintext=" + plaintext.length + " bytes, ciphertext=" + ciphertext.length
+                    + " bytes, encryptedAt=" + encryptedAt + "]";
         }
     }
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(HkdfGuardHealthIndicator.class);
 
     private final KeyRing keyRing;
     private final LongSupplier nanoTime;
     private final SecureRandom random = new SecureRandom();
     private final AtomicReference<Probe> last = new AtomicReference<>();
+    // When a failure was last logged, on nanoTime's clock; NEVER until the first.
+    private static final long NEVER = Long.MIN_VALUE;
+    private final AtomicLong lastFailureLogged = new AtomicLong(NEVER);
 
     /** @param keyRing the ring whose current key to check */
     public HkdfGuardHealthIndicator(KeyRing keyRing) {
@@ -79,18 +99,28 @@ public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
 
     @Override
     protected void doHealthCheck(Health.Builder builder) {
+        var now = nanoTime.getAsLong();
+        try {
+            check(builder, now);
+        } catch (RuntimeException e) {
+            // Types only, never the message: the response may go to anyone who can poll it.
+            builder.down().withDetail("error", "The current key could not be checked: " + RedactedException.describe(e));
+            logFailure(e, now);
+        }
+    }
+
+    private void check(Health.Builder builder, long now) {
         var current = keyRing.getCurrent();
         builder.withDetail("currentVersion", current.version());
 
         var key = current.key();
-        var now = nanoTime.getAsLong();
         var probe = last.get();
         // A rotation makes another key current: it gets a probe of its own at once.
-        if (probe == null || probe.key() != key || now - probe.encryptedAt() >= PROBE_REENCRYPT_INTERVAL.toNanos()) {
+        if (probe == null || probe.version() != current.version() || now - probe.encryptedAt() >= PROBE_REENCRYPT_INTERVAL.toNanos()) {
             var plaintext = new byte[PROBE_LENGTH];
             random.nextBytes(plaintext);
             // Encrypting zeroes the plaintext it is given, so it gets a copy and the probe survives to compare.
-            probe = new Probe(key, plaintext, key.encrypt(plaintext.clone(), AAD), now);
+            probe = new Probe(current.version(), plaintext, key.encrypt(plaintext.clone(), AAD), now);
             last.set(probe);
         }
 
@@ -101,5 +131,15 @@ public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
             builder.up();
         else
             builder.down().withDetail("error", "The current key did not decrypt what it encrypted.");
+    }
+
+    // At most once per interval, however often the endpoint is polled.
+    private void logFailure(RuntimeException e, long now) {
+        var previous = lastFailureLogged.get();
+        if (previous != NEVER && now - previous < PROBE_REENCRYPT_INTERVAL.toNanos())
+            return;
+        // One of any concurrent polls logs it.
+        if (lastFailureLogged.compareAndSet(previous, now))
+            HkdfGuardLog.operationFailed(LOGGER, "The HkdfGuard health check", e);
     }
 }
