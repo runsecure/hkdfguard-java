@@ -53,6 +53,9 @@
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-test-support</artifactId>
+      <!-- Versioned here, not in the parent's dependencyManagement: the parent POM is published,
+           and this module never is. -->
+      <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
     <!-- The ring over key files, end to end (spec §14.4). -->

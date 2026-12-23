@@ -4,29 +4,53 @@
 # None of these is part of the library or of what an application runs: they are what Maven plugins
 # load while building. Each line is
 #
-#     plugin-artifactId  group:artifact  version      # why it is allowed
+#     plugin-artifactId  group:artifact  version  advisory-id[,advisory-id...]   # why it is allowed
 #
-# and any of the three may be "*". A line that no longer matches an advisory fails the scan, so
-# this file never outlives its reasons: when a plugin release brings a fixed version, delete the
-# line. Before adding one, prefer a newer plugin, or a fixed version set on the plugin's class path
-# (see maven-gpg-plugin and the plexus-utils overrides in the POM).
+# Plugin, package and version may be "*"; the advisories may be "*" alone, which allows every
+# advisory, present and future - only for a plugin that never runs in any build. Otherwise each
+# advisory is named, so a new one on an allowed version fails the scan until it has been read and
+# added here. A malicious-package record (MAL-...) is refused whatever this file says.
+#
+# A line, or an advisory it names, that no longer matches fails the scan, so this file never
+# outlives its reasons: when a plugin release brings a fixed version, delete the line. Before adding
+# one, prefer a newer plugin, or a fixed version set on the plugin's class path (see the
+# plexus-utils overrides in the POM).
 
 # Never runs: no build, test or release here has a site phase. Pinned only because the enforcer's
 # requirePluginVersions asks for a version of every lifecycle plugin.
-maven-site-plugin     *  *
+maven-site-plugin     *  *  *
 
 # Runs only by hand, to update the Maven wrapper.
-maven-wrapper-plugin  *  *
+maven-wrapper-plugin  *  *  *
 
 # Latest release (0.12.0). The POM sets skipUpload, so it only gathers the built files into a
-# bundle: its HTTP client and JSON parser never talk to anything. The release workflow uploads the
-# bundle itself.
-central-publishing-maven-plugin  *  *
+# bundle: its HTTP client and JSON parser never talk to anything, and parse nothing but this
+# build's own files. It is loaded as an extension in the release build, which no longer has the
+# signing key (the workflow signs the bundle afterwards, with gpg alone) - but each advisory is
+# still named, so a new one is read before it is allowed.
+central-publishing-maven-plugin  com.fasterxml.jackson.core:jackson-core            2.16.1     GHSA-72hv-8253-57qq,GHSA-7hhh-6rmp-j9qf,GHSA-r7wm-3cxj-wff9
+central-publishing-maven-plugin  com.fasterxml.jackson.core:jackson-databind        2.16.1     GHSA-3pjw-73gf-8qr5,GHSA-5gvw-p9qm-jgwh,GHSA-5jmj-h7xm-6q6v,GHSA-cxp5-3px4-pw24,GHSA-gx83-3vf8-gh7j,GHSA-hgj6-7826-r7m5,GHSA-j3rv-43j4-c7qm,GHSA-q4xh-88c3-wmh7,GHSA-rmj7-2vxq-3g9f,GHSA-vvgp-rfg2-7rr6,GHSA-wjgm-6hv5-3cvf,GHSA-wv8q-qhhj-9h54
+central-publishing-maven-plugin  com.google.guava:guava                             32.1.0-jre GHSA-xxph-c9ww-hj94
+central-publishing-maven-plugin  org.apache.httpcomponents.client5:httpclient5      5.3.1      GHSA-hjcp-jmpx-g3qm
+central-publishing-maven-plugin  org.apache.httpcomponents.core5:httpcore5          5.2.4      GHSA-hf6x-8p5f-cgmf
+central-publishing-maven-plugin  org.apache.httpcomponents.core5:httpcore5-h2       5.2.4      GHSA-v3jc-474w-2wm6
+central-publishing-maven-plugin  org.codehaus.plexus:plexus-utils                   3.5.1      GHSA-6fmv-xxpf-w3cw
 
 # Latest releases of both plugins. The advisories are about reading untrusted input - compressed
 # data (aircompressor) and bean property names (commons-beanutils) - and these plugins only write
 # this build's own sources and javadoc into jars. Fixed versions are major releases their archiver
 # was not built against.
-maven-source-plugin   io.airlift:aircompressor            0.27
-maven-javadoc-plugin  io.airlift:aircompressor            0.27
-maven-javadoc-plugin  commons-beanutils:commons-beanutils 1.9.4
+maven-source-plugin   io.airlift:aircompressor            0.27   GHSA-vx9q-rhv9-3jvg
+maven-javadoc-plugin  io.airlift:aircompressor            0.27   GHSA-vx9q-rhv9-3jvg
+maven-javadoc-plugin  commons-beanutils:commons-beanutils 1.9.4  GHSA-wxr5-93ph-8wr9
+
+# Not part of any build: only the dependency scan's build-plugins job runs it (resolve-plugins, to
+# list what every plugin loads), with no secrets. commons-beanutils's advisory is about bean
+# property names from untrusted input, which it never reads.
+maven-dependency-plugin  commons-beanutils:commons-beanutils  1.9.4  GHSA-wxr5-93ph-8wr9
+
+# Latest release (2.9.3), run in the release build to write each module's SBOM; its Jackson is
+# overridden in the POM. The advisory is XML external entity injection when validating an XML BOM:
+# this build writes JSON from its own POMs and never parses a BOM from anywhere else. The fixed
+# release (11.0.1) is two major versions past the one the plugin was built against.
+cyclonedx-maven-plugin  org.cyclonedx:cyclonedx-core-java  9.0.5  GHSA-6fhj-vr9j-g45r

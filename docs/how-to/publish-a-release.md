@@ -25,6 +25,9 @@ step below that guards the release exists to keep a mistake from becoming one.
   Sigstore with the workflow's own short-lived identity. Verify one with
   `gh attestation verify <file> --repo runsecure/hkdfguard-java`. The attestation is made before
   the upload to Central, so a version on Central always has one.
+- **SBOM.** The release profile writes a CycloneDX SBOM of each published module's compile and
+  runtime dependencies (`cyclonedx-maven-plugin`), attached as `<artifactId>-<version>-cyclonedx.json`.
+  It is in the bundle, so it is signed and published with the jar.
 - **Pinned actions.** Every third-party action is pinned to a commit SHA.
 
 Maven Central has no trusted publishing (publishing with the workflow's OIDC identity and no stored

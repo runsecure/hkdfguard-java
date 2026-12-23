@@ -46,6 +46,14 @@ dependency-reduced-pom.xml
 *.pgp
 *.key
 secring.*
+# Certificates and key stores: PKCS#12, Java key stores and PEM files hold private keys as often as
+# not. The tests make their own at run time, in temporary folders.
+*.p12
+*.pfx
+*.jks
+*.jceks
+*.keystore
+*.pem
 /settings.xml
 .env
 

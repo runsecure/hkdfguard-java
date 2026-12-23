@@ -276,12 +276,6 @@
         <artifactId>hkdfguard-spring-boot-starter</artifactId>
         <version>${project.version}</version>
       </dependency>
-      <!-- Tests only (test scope wherever it is used); never published. -->
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-test-support</artifactId>
-        <version>${project.version}</version>
-      </dependency>
 
       <dependency>
         <groupId>org.bouncycastle</groupId>
@@ -454,6 +448,41 @@
           <artifactId>central-publishing-maven-plugin</artifactId>
           <version>0.12.0</version>
         </plugin>
+        <!-- The release profile's SBOM: a CycloneDX bill of materials published beside each jar. It
+             runs in the release build, so its class path takes a Jackson without the advisories its
+             own 2.17 has (scripts/scan-build-plugins.py); one minor line, so one version for all. -->
+        <plugin>
+          <groupId>org.cyclonedx</groupId>
+          <artifactId>cyclonedx-maven-plugin</artifactId>
+          <version>2.9.3</version>
+          <dependencies>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-core</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-databind</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-annotations</artifactId>
+              <version>2.23</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.dataformat</groupId>
+              <artifactId>jackson-dataformat-xml</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.dataformat</groupId>
+              <artifactId>jackson-dataformat-yaml</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+          </dependencies>
+        </plugin>
         <!-- hkdfguard-native-interop compiles hkdfguard-test-support's sources into its tests. -->
         <plugin>
           <groupId>org.codehaus.mojo</groupId>
@@ -610,6 +639,30 @@
                 <excludeArtifact>hkdfguard-test-support</excludeArtifact>
                 <excludeArtifact>hkdfguard-integration-hashicorpvault-generator</excludeArtifact>
               </excludeArtifacts>
+            </configuration>
+          </plugin>
+          <!-- A CycloneDX SBOM for each module, of what it runs with (compile and runtime scope),
+               attached as <artifactId>-<version>-cyclonedx.json so it is in the bundle, signed and
+               published with the jar. Made from the POMs alone: nothing is downloaded or run. -->
+          <plugin>
+            <groupId>org.cyclonedx</groupId>
+            <artifactId>cyclonedx-maven-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>sbom</id>
+                <phase>package</phase>
+                <goals>
+                  <goal>makeBom</goal>
+                </goals>
+              </execution>
+            </executions>
+            <configuration>
+              <outputFormat>json</outputFormat>
+              <outputName>${project.artifactId}-${project.version}-cyclonedx</outputName>
+              <includeTestScope>false</includeTestScope>
+              <includeProvidedScope>false</includeProvidedScope>
+              <includeSystemScope>false</includeSystemScope>
+              <skipNotDeployed>true</skipNotDeployed>
             </configuration>
           </plugin>
         </plugins>

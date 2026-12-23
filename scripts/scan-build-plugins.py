@@ -9,9 +9,11 @@ Reads, on standard input or from the file named as the first argument, the log o
     ./mvnw -B -ntp -Pdist,release dependency:resolve-plugins
 
 and asks OSV (api.osv.dev) about every library in it. It exits 1 if a library has an advisory that
-.github/build-plugin-advisories-allowed.txt doesn't allow, or if a line of that file no longer
-matches anything (so the file never outlives its reasons). Nothing but package names and versions
-is sent. Needs only Python 3's standard library.
+.github/build-plugin-advisories-allowed.txt doesn't allow, or if a line of that file, or an advisory
+it names, no longer matches anything (so the file never outlives its reasons). Each line names the
+advisories it allows, so a new advisory on an allowed version fails the scan until someone reads it.
+A malicious-package record (an ID starting MAL-) is refused whatever the file says. Nothing but
+package names and versions is sent. Needs only Python 3's standard library.
 """
 
 import json
@@ -25,6 +27,8 @@ ALLOWED = pathlib.Path(__file__).resolve().parent.parent / ".github" / "build-pl
 # "[INFO]    group:artifact:jar:version" is a plugin; indented further, a library on its class path.
 ENTRY = re.compile(r"^\[INFO\] ( +)([\w.-]+):([\w.-]+):jar:(?:[\w.-]+:)?([\w.+-]+)\s*$")
 BATCH = 500
+# OSV's malicious-package records: never allowed.
+MALICIOUS = "MAL-"
 
 
 def read_plugins(lines):
@@ -44,15 +48,22 @@ def read_plugins(lines):
 
 
 def read_allowed(path):
-    """[(line number, plugin, package, version)]; '*' matches anything."""
+    """[(line number, plugin, package, version, advisories)]; '*' matches anything, and advisories
+    is a set of IDs or {'*'}."""
     allowed = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         fields = line.split("#", 1)[0].split()
         if not fields:
             continue
-        if len(fields) != 3:
-            sys.exit(f"error: {path.name}:{number}: expected 'plugin package version', each of which may be '*'.")
-        allowed.append((number, *fields))
+        if len(fields) != 4:
+            sys.exit(f"error: {path.name}:{number}: expected 'plugin package version advisories', each of which may be '*', "
+                     "the advisories separated by commas.")
+        ids = set(fields[3].split(","))
+        if "" in ids or ("*" in ids and len(ids) > 1):
+            sys.exit(f"error: {path.name}:{number}: the advisories are IDs separated by commas, or '*' alone.")
+        if any(i.startswith(MALICIOUS) for i in ids):
+            sys.exit(f"error: {path.name}:{number}: a malicious-package record ({MALICIOUS}...) can't be allowed.")
+        allowed.append((number, *fields[:3], ids))
     return allowed
 
 
@@ -83,30 +94,42 @@ def main():
         sys.exit("error: no plugins in the input; is this the log of dependency:resolve-plugins?")
 
     allowed = read_allowed(ALLOWED)
-    used = set()
+    used = set()  # (line number, advisory ID or '*')
 
-    def is_allowed(plugin, package, version):
+    def is_allowed(plugin, package, version, advisory):
+        if advisory.startswith(MALICIOUS):
+            return False
         hit = False
-        for number, a_plugin, a_package, a_version in allowed:
+        for number, a_plugin, a_package, a_version, a_ids in allowed:
             if a_plugin in ("*", plugin) and a_package in ("*", package) and a_version in ("*", version):
-                used.add(number)
-                hit = True
+                if "*" in a_ids:
+                    used.add((number, "*"))
+                    hit = True
+                elif advisory in a_ids:
+                    used.add((number, advisory))
+                    hit = True
         return hit
 
     refused = 0
     flagged = advisories(sorted(found))
     for (package, version), ids in sorted(flagged.items()):
         plugins = sorted(found[(package, version)])
-        blocked = [plugin for plugin in plugins if not is_allowed(plugin, package, version)]
+        blocked = sorted({(plugin, advisory) for plugin in plugins for advisory in ids if not is_allowed(plugin, package, version, advisory)})
         if blocked:
             refused += 1
-            print(f"::error::{package} {version}, on the class path of {', '.join(blocked)}, has {', '.join(ids)}")
+            for plugin, advisory in blocked:
+                why = " (a malicious-package record: never allowed)" if advisory.startswith(MALICIOUS) else ""
+                print(f"::error::{package} {version}, on the class path of {plugin}, has {advisory}{why}")
         else:
             print(f"allowed: {package} {version} ({', '.join(plugins)}): {', '.join(ids)}")
 
-    stale = [entry for entry in allowed if entry[0] not in used]
-    for number, plugin, package, version in stale:
-        print(f"::error::{ALLOWED.name}:{number} ('{plugin} {package} {version}') no longer matches any advisory; remove it.")
+    stale = 0
+    for number, plugin, package, version, ids in allowed:
+        for advisory in sorted(ids):
+            if (number, advisory) not in used:
+                stale += 1
+                print(f"::error::{ALLOWED.name}:{number} ('{plugin} {package} {version}') allows {advisory}, which no longer matches; "
+                      "remove it.")
 
     print(f"{len(found)} libraries on build plugins' class paths checked; {len(flagged)} have advisories, {refused} not allowed.")
     sys.exit(1 if refused or stale else 0)

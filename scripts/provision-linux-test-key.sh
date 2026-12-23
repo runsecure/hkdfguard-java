@@ -158,6 +158,36 @@ retire() {
     note "${svc}: its key wouldn't load to be retired, so its key file and authValue file were deleted"
 }
 
+# --- Preflight ---------------------------------------------------------------------------------
+
+if command -v dpkg-query >/dev/null; then
+    version="$(dpkg-query -W -f='${Version}' libhkdfguard1 2>/dev/null || true)"
+    [[ -n ${version} ]] || die "the libhkdfguard1 package is not installed"
+    dpkg --compare-versions "${version}" ge "${MINIMUM_VERSION}" \
+        || die "libhkdfguard1 ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
+    # The tool runs as root below - to retire KEKs too, with --remove - and the library reads the
+    # policy written here, so make sure both are the files the packages installed, before either. dpkg --verify prints nothing when every checksum matches.
+    changed="$(dpkg --verify hkdfguard libhkdfguard1 2>&1 || true)"
+    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
+elif command -v rpm >/dev/null; then
+    # The library package is hkdfguard-libs on Fedora and RHEL, libhkdfguard1 on SUSE.
+    lib_package=""
+    for candidate in hkdfguard-libs libhkdfguard1; do
+        if rpm -q --quiet "${candidate}"; then lib_package="${candidate}"; break; fi
+    done
+    [[ -n ${lib_package} ]] || die "neither hkdfguard-libs nor libhkdfguard1 is installed"
+    rpm -q --quiet hkdfguard || die "the hkdfguard package is not installed"
+    version="$(rpm -q --qf '%{VERSION}' "${lib_package}")"
+    [[ "$(printf '%s\n%s\n' "${MINIMUM_VERSION}" "${version}" | sort -V | head -n 1)" == "${MINIMUM_VERSION}" ]] \
+        || die "${lib_package} ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
+    # rpm -V prints a line for each file that differs from what the package installed; the policy
+    # and other configuration files (%config) are expected to change, so they are left out.
+    changed="$(rpm -V --noconfig hkdfguard "${lib_package}" 2>&1 || true)"
+    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
+else
+    die "neither dpkg nor rpm is here, so the installed hkdfguard packages can't be checked"
+fi
+
 if [[ ${mode} == remove ]]; then
     for svc in "${SERVICES[@]}"; do retire "${svc}"; done
     # Holds nothing but the tests' own key files, which are useless once the KEKs are gone.
@@ -180,36 +210,6 @@ fi
 TEST_USER="${SUDO_USER-}"
 [[ -n ${TEST_USER} && ${TEST_USER} != root ]] || die "run this through sudo from the (non-root) account that runs the tests"
 [[ -n ${GROUP} ]] || GROUP="$(id -gn -- "${TEST_USER}")"
-
-# --- Preflight ---------------------------------------------------------------------------------
-
-if command -v dpkg-query >/dev/null; then
-    version="$(dpkg-query -W -f='${Version}' libhkdfguard1 2>/dev/null || true)"
-    [[ -n ${version} ]] || die "the libhkdfguard1 package is not installed"
-    dpkg --compare-versions "${version}" ge "${MINIMUM_VERSION}" \
-        || die "libhkdfguard1 ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
-    # The tool runs below and the library reads the policy written here, so make sure both are the
-    # files the packages installed. dpkg --verify prints nothing when every checksum matches.
-    changed="$(dpkg --verify hkdfguard libhkdfguard1 2>&1 || true)"
-    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
-elif command -v rpm >/dev/null; then
-    # The library package is hkdfguard-libs on Fedora and RHEL, libhkdfguard1 on SUSE.
-    lib_package=""
-    for candidate in hkdfguard-libs libhkdfguard1; do
-        if rpm -q --quiet "${candidate}"; then lib_package="${candidate}"; break; fi
-    done
-    [[ -n ${lib_package} ]] || die "neither hkdfguard-libs nor libhkdfguard1 is installed"
-    rpm -q --quiet hkdfguard || die "the hkdfguard package is not installed"
-    version="$(rpm -q --qf '%{VERSION}' "${lib_package}")"
-    [[ "$(printf '%s\n%s\n' "${MINIMUM_VERSION}" "${version}" | sort -V | head -n 1)" == "${MINIMUM_VERSION}" ]] \
-        || die "${lib_package} ${version} is installed; this script needs ${MINIMUM_VERSION} or later"
-    # rpm -V prints a line for each file that differs from what the package installed; the policy
-    # and other configuration files (%config) are expected to change, so they are left out.
-    changed="$(rpm -V --noconfig hkdfguard "${lib_package}" 2>&1 || true)"
-    [[ -z ${changed} ]] || die "the installed hkdfguard packages don't match their checksums:"$'\n'"${changed}"
-else
-    die "neither dpkg nor rpm is here, so the installed hkdfguard packages can't be checked"
-fi
 
 in_group() { id -nG -- "$1" | tr ' ' '\n' | grep -qx -- "$2"; }
 
