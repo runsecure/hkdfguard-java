@@ -450,36 +450,6 @@
           </dependencies>
         </plugin>
         <plugin>
-          <groupId>org.apache.maven.plugins</groupId>
-          <artifactId>maven-gpg-plugin</artifactId>
-          <version>3.2.8</version>
-          <!-- The release profile signs with this plugin's own Bouncy Castle ("signer" is "bc"),
-               and 3.2.8, the latest, ships 1.81, which has advisories fixed since. Sign with the
-               version the library itself uses. Drop this once the plugin's own is as new. -->
-          <dependencies>
-            <dependency>
-              <groupId>org.bouncycastle</groupId>
-              <artifactId>bcprov-jdk18on</artifactId>
-              <version>${bouncycastle.version}</version>
-            </dependency>
-            <dependency>
-              <groupId>org.bouncycastle</groupId>
-              <artifactId>bcutil-jdk18on</artifactId>
-              <version>${bouncycastle.version}</version>
-            </dependency>
-            <dependency>
-              <groupId>org.bouncycastle</groupId>
-              <artifactId>bcpg-jdk18on</artifactId>
-              <version>${bouncycastle.version}</version>
-            </dependency>
-            <dependency>
-              <groupId>org.codehaus.plexus</groupId>
-              <artifactId>plexus-utils</artifactId>
-              <version>${plexus-utils3.version}</version>
-            </dependency>
-          </dependencies>
-        </plugin>
-        <plugin>
           <groupId>org.sonatype.central</groupId>
           <artifactId>central-publishing-maven-plugin</artifactId>
           <version>0.12.0</version>
@@ -615,33 +585,16 @@
       </build>
     </profile>
 
-    <!-- Signs every artifact and gathers the signed files into the bundle Maven Central takes
-         (target/central-publishing/central-bundle.zip). Run only by .github/workflows/release.yml,
-         together with dist. The signing key and passphrase come from the MAVEN_GPG_KEY and
-         MAVEN_GPG_PASSPHRASE environment variables (BouncyCastle signer, so no gpg install or
-         agent is needed). Maven never uploads the bundle and never holds the Portal token: the
-         workflow first checks the bundle's jars are the ones that were tested, then uploads it. -->
+    <!-- Gathers every artifact into the bundle Maven Central takes
+         (target/central-publishing/central-bundle.zip), unsigned. Run only by
+         .github/workflows/release.yml, together with dist. No Maven plugin signs anything and no
+         Maven process holds the signing key or the Portal token: the workflow first checks the
+         bundle's jars are the ones that were tested, then signs the bundle's files with gpg in a
+         step that runs nothing else, then uploads it. -->
     <profile>
       <id>release</id>
       <build>
         <plugins>
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-gpg-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>sign-artifacts</id>
-                <phase>verify</phase>
-                <goals>
-                  <goal>sign</goal>
-                </goals>
-                <configuration>
-                  <signer>bc</signer>
-                  <bestPractices>true</bestPractices>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
           <plugin>
             <groupId>org.sonatype.central</groupId>
             <artifactId>central-publishing-maven-plugin</artifactId>

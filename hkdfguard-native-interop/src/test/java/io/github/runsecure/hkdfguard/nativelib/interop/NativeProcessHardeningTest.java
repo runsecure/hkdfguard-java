@@ -4,6 +4,7 @@ import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -11,6 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.AbstractHkdfGuardNativeLibrary;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeTestEnvironment;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
@@ -19,8 +23,15 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.VarHandle;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -138,6 +149,215 @@ class NativeProcessHardeningTest {
         library.throwOnCall = new SecurityException("refused");
 
         assertSame(library.throwOnCall, assertThrows(SecurityException.class, () -> NativeProcessHardening.apply(library, 0)));
+    }
+
+    // ---- The JVM's own ways in ----
+
+    private static JvmDebugChannels.Jvm jvm(String disableAttach, String... arguments) {
+        return new JvmDebugChannels.Jvm(List.of(arguments), disableAttach, "false");
+    }
+
+    @Test
+    void checkJvm_Passes_WhenAttachIsOffAndNoJdwpAgentIsLoaded() {
+        NativeProcessHardening.checkJvm(jvm("true"), false);
+    }
+
+    @Test
+    void checkJvm_RefusesTheAttachApi_NamingTheFlagAndTheOptOut() {
+        var exception = assertThrows(IllegalStateException.class, () -> NativeProcessHardening.checkJvm(jvm("false"), false));
+
+        assertTrue(exception.getMessage().contains("-XX:+DisableAttachMechanism"), exception.getMessage());
+        assertTrue(exception.getMessage().contains("ALLOW_DEBUGGING"), exception.getMessage());
+    }
+
+    @Test
+    void checkJvm_RefusesAJdwpAgent_WithoutEchoingItsSettings() {
+        var exception = assertThrows(IllegalStateException.class,
+                () -> NativeProcessHardening.checkJvm(jvm("true", "-agentlib:jdwp=transport=dt_socket,address=10.1.2.3:5005"), false));
+
+        assertTrue(exception.getMessage().contains("JDWP"), exception.getMessage());
+        assertFalse(exception.getMessage().contains("10.1.2.3"), exception.getMessage());
+    }
+
+    @Test
+    void checkJvm_RefusesAJvmThatDoesntReportTheAttachOption() {
+        assertThrows(IllegalStateException.class, () -> NativeProcessHardening.checkJvm(jvm(null), false));
+    }
+
+    @Test
+    void checkJvm_WithAllowDebugging_OnlyWarns() {
+        NativeProcessHardening.checkJvm(jvm("false", "-agentlib:jdwp=transport=dt_socket"), true);
+    }
+
+    @Test
+    void allowDebugging_SetsNoNativeFlag() {
+        assertEquals(0, NativeProcessHardening.flagsOf(ProcessHardeningOption.ALLOW_DEBUGGING));
+        assertEquals(AbstractHkdfGuardNativeLibrary.HARDEN_REQUIRE_PROTECTED_SIGNATURE, NativeProcessHardening.flagsOf(
+                ProcessHardeningOption.ALLOW_DEBUGGING, ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE));
+    }
+
+    @Test
+    void allowsDebugging_OnlyWithTheOption() {
+        assertFalse(NativeProcessHardening.allowsDebugging());
+        assertFalse(NativeProcessHardening.allowsDebugging(ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE));
+        assertTrue(NativeProcessHardening.allowsDebugging(ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE,
+                ProcessHardeningOption.ALLOW_DEBUGGING));
+    }
+
+    // ---- A child JVM, attached to with jcmd: the attach checks for real. ----
+
+    /**
+     * A JVM started without -XX:+DisableAttachMechanism is refused before anything changes - no
+     * native library needed, since the check comes first.
+     */
+    @Test
+    void apply_InAJvmWithTheAttachApiOn_IsRefused() throws Exception {
+        try (var child = HardenedChild.start(false)) {
+            var exit = child.awaitExit();
+            assertEquals(2, exit, child.output());
+            assertTrue(child.output().contains("Process hardening refused"), child.output());
+            assertTrue(child.output().contains("-XX:+DisableAttachMechanism"), child.output());
+        }
+    }
+
+    /** Hardened and started with -XX:+DisableAttachMechanism: jcmd can't attach. */
+    @Test
+    void apply_WithAttachDisabled_jcmdCantAttach() throws Exception {
+        NativeTestEnvironment.assumeLibraryInstalled();
+        var jcmd = assumeJcmd();
+
+        try (var child = HardenedChild.start(true)) {
+            child.awaitReady();
+            var run = jcmd(jcmd, child.pid());
+            assertNotEquals(0, run.exitCode(), run.output());
+        }
+    }
+
+    /**
+     * Why the check exists (security review M-1): on Linux and macOS the native hardening alone
+     * leaves the Attach API working, so jcmd attaches to a hardened JVM that has it on. On Windows
+     * the hardening denies the thread injection attach needs, so this is Linux and macOS only.
+     */
+    @Test
+    void apply_WithAllowDebugging_OnLinuxAndMacOs_LeavesAttachWorking() throws Exception {
+        Assumptions.assumeFalse(NativeTestEnvironment.isWindows(), "Windows' hardening blocks attach itself.");
+        NativeTestEnvironment.assumeLibraryInstalled();
+        var jcmd = assumeJcmd();
+
+        try (var child = HardenedChild.start(false, ProcessHardeningOption.ALLOW_DEBUGGING)) {
+            child.awaitReady();
+            var run = jcmd(jcmd, child.pid());
+            assertEquals(0, run.exitCode(), run.output());
+        }
+    }
+
+    private static Path assumeJcmd() {
+        var jcmd = Path.of(System.getProperty("java.home"), "bin", NativeTestEnvironment.isWindows() ? "jcmd.exe" : "jcmd");
+        Assumptions.assumeTrue(Files.isExecutable(jcmd), "No jcmd in this Java runtime.");
+        return jcmd;
+    }
+
+    private static NativeTestEnvironment.ToolRun jcmd(Path jcmd, long pid) throws Exception {
+        var process = new ProcessBuilder(jcmd.toString(), Long.toString(pid), "VM.version").redirectErrorStream(true).start();
+        process.getOutputStream().close();
+        var output = new CompletableFuture<String>();
+        Thread.ofVirtual().start(() -> {
+            try {
+                output.complete(new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                output.completeExceptionally(e);
+            }
+        });
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new AssertionError("jcmd didn't finish within 60 seconds.");
+        }
+        return new NativeTestEnvironment.ToolRun(process.exitValue(), output.get(10, TimeUnit.SECONDS));
+    }
+
+    /** A JVM running {@link HardenedJvmMain} on this test's class path and module path. */
+    private static final class HardenedChild implements AutoCloseable {
+        private final Process process;
+        private final StringBuffer output = new StringBuffer();
+        private final CompletableFuture<Void> ready = new CompletableFuture<>();
+
+        private HardenedChild(Process process) {
+            this.process = process;
+            Thread.ofVirtual().start(() -> {
+                try (var reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    for (var line = reader.readLine(); line != null; line = reader.readLine()) {
+                        output.append(line).append('\n');
+                        if (line.equals(HardenedJvmMain.READY))
+                            ready.complete(null);
+                    }
+                    ready.completeExceptionally(new AssertionError("The child JVM ended without hardening:\n" + output));
+                } catch (Exception e) {
+                    ready.completeExceptionally(e);
+                }
+            });
+        }
+
+        static HardenedChild start(boolean disableAttach, ProcessHardeningOption... options) throws Exception {
+            var java = ProcessHandle.current().info().command().orElseThrow();
+            var command = new ArrayList<String>();
+            command.add(java);
+            if (disableAttach)
+                command.add("-XX:+DisableAttachMechanism");
+            command.add("--enable-native-access=ALL-UNNAMED");
+            command.add("-cp");
+            command.add(classPath());
+            command.add(HardenedJvmMain.class.getName());
+            for (var option : options)
+                command.add(option.name());
+            return new HardenedChild(new ProcessBuilder(command).redirectErrorStream(true).start());
+        }
+
+        /** Everything this test JVM loads from, on one class path: the child needs no module setup. */
+        private static String classPath() {
+            var entries = new LinkedHashSet<String>();
+            for (var property : new String[] {"jdk.module.path", "java.class.path"}) {
+                var value = System.getProperty(property, "");
+                if (!value.isEmpty())
+                    entries.addAll(List.of(value.split(File.pathSeparator)));
+            }
+            for (var type : new Class<?>[] {HardenedJvmMain.class, NativeProcessHardening.class}) {
+                var source = type.getProtectionDomain().getCodeSource();
+                if (source != null)
+                    try {
+                        entries.add(Path.of(source.getLocation().toURI()).toString());
+                    } catch (Exception e) {
+                        // A location that isn't a file: the properties above must cover it.
+                    }
+            }
+            return String.join(File.pathSeparator, entries);
+        }
+
+        long pid() {
+            return process.pid();
+        }
+
+        String output() {
+            return output.toString();
+        }
+
+        void awaitReady() throws Exception {
+            ready.get(60, TimeUnit.SECONDS);
+        }
+
+        int awaitExit() throws Exception {
+            if (!process.waitFor(60, TimeUnit.SECONDS))
+                throw new AssertionError("The child JVM didn't exit within 60 seconds:\n" + output);
+            // Let the reader drain what the child printed last.
+            ready.handle((ignored, failure) -> null).get(10, TimeUnit.SECONDS);
+            return process.exitValue();
+        }
+
+        @Override
+        public void close() throws Exception {
+            process.getOutputStream().close();
+            if (!process.waitFor(10, TimeUnit.SECONDS))
+                process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+        }
     }
 
     // ---- Opt-in: these harden this very test process. ----

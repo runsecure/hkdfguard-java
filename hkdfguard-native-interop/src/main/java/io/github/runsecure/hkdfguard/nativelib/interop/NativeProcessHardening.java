@@ -25,8 +25,18 @@ import java.util.Objects;
  * check but not change.</li>
  * </ul>
  * <p>
- * It is opt-in because it is process-wide: debuggers, jcmd, jstack and other attach-based tools,
- * and crash dumps stop working for the application. Call it once, early - first thing in
+ * None of that closes the JVM's own ways in, which use none of ptrace, /proc/&lt;pid&gt;/mem or a
+ * crash dump: the Attach API (jcmd, jstack, jmap, profilers, dynamically loaded agents), which any
+ * process of the same user can use, and a JDWP debug agent, which anyone who reaches its socket can
+ * use. So it first checks the JVM and throws, before changing anything, unless the JVM was started
+ * with {@code -XX:+DisableAttachMechanism} and without {@code -agentlib:jdwp} or
+ * {@code -Xrunjdwp} (JAVA_TOOL_OPTIONS included). {@link ProcessHardeningOption#ALLOW_DEBUGGING}
+ * turns that refusal into a warning, for development. It also warns when
+ * {@code -XX:+HeapDumpOnOutOfMemoryError} is on, since that writes the heap to a file.
+ * <p>
+ * It is opt-in because it is process-wide: native debuggers (lldb, gdb, Visual Studio), the
+ * attach-based tools and crash dumps stop working for the application. Java debuggers keep working
+ * only under {@link ProcessHardeningOption#ALLOW_DEBUGGING}. Call it once, early - first thing in
  * {@code main}, before starting a framework or worker threads - and after any privilege drop (on
  * Linux the kernel resets the dumpable flag when a process's credentials change). It is a
  * same-user barrier: it does not stop administrators, root, SYSTEM, a process with CAP_SYS_PTRACE
@@ -44,7 +54,9 @@ public final class NativeProcessHardening {
      *
      * @param options how strict to be; none for the plain hardening
      * @throws NullPointerException           options, or one of them, is null
-     * @throws IllegalStateException          the hardening failed, or the process can't meet
+     * @throws IllegalStateException          the JVM leaves the Attach API on or loads a JDWP agent
+     *                                        (without {@link ProcessHardeningOption#ALLOW_DEBUGGING}),
+     *                                        the hardening failed, or the process can't meet
      *                                        {@link ProcessHardeningOption#REQUIRE_PROTECTED_SIGNATURE};
      *                                        treat it as a reason not to start
      * @throws NativeLibraryNotFoundException the native library is not installed
@@ -52,15 +64,50 @@ public final class NativeProcessHardening {
      * @throws UnsupportedOperationException  there is no native library for this platform
      */
     public static void apply(ProcessHardeningOption... options) {
-        // The options are checked before the native library is loaded.
+        // The options, then the JVM, are checked before the native library is loaded.
         var flags = flagsOf(options);
+        var jvm = JvmDebugChannels.current();
+        checkJvm(jvm, allowsDebugging(options));
         apply(NativeHost.library(), flags);
+        var logger = System.getLogger(NativeProcessHardening.class.getName());
+        if (JvmDebugChannels.writesHeapDumps(jvm))
+            logger.log(System.Logger.Level.WARNING,
+                    "Process hardening was applied, but the JVM runs with -XX:+HeapDumpOnOutOfMemoryError, which writes the whole "
+                            + "heap, plaintexts included, to a file when memory runs out. Start it with -XX:-HeapDumpOnOutOfMemoryError.");
         if (leavesLaterThreadsOpen(OsPlatform.current(), flags))
-            System.getLogger(NativeProcessHardening.class.getName()).log(System.Logger.Level.WARNING,
+            logger.log(System.Logger.Level.WARNING,
                     "Process hardening was applied without REQUIRE_PROTECTED_SIGNATURE. On Windows that covers only the threads that "
                             + "exist now; the JVM starts more whenever it needs them, and other processes of this user can still read and "
                             + "change those. Pass ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE unless this process shares named "
                             + "objects with others.");
+    }
+
+    /** Whether {@code options} (already checked for nulls) include ALLOW_DEBUGGING. */
+    static boolean allowsDebugging(ProcessHardeningOption... options) {
+        for (var option : options)
+            if (option == ProcessHardeningOption.ALLOW_DEBUGGING)
+                return true;
+        return false;
+    }
+
+    /**
+     * The decision on the JVM's own ways in: throws if {@code jvm} leaves any open, or with
+     * {@code allowDebugging} logs a warning naming them instead.
+     *
+     * @throws IllegalStateException the JVM leaves one open and {@code allowDebugging} is false
+     */
+    static void checkJvm(JvmDebugChannels.Jvm jvm, boolean allowDebugging) {
+        var open = JvmDebugChannels.open(jvm);
+        if (open.isEmpty())
+            return;
+        var channels = String.join("; ", open);
+        if (!allowDebugging)
+            throw new IllegalStateException("Process hardening refused: the JVM has its own ways in to its heap, which the "
+                    + "native hardening can't close: " + channels + ". Pass ProcessHardeningOption.ALLOW_DEBUGGING to harden "
+                    + "anyway in development.");
+        System.getLogger(NativeProcessHardening.class.getName()).log(System.Logger.Level.WARNING,
+                "Process hardening is being applied with ALLOW_DEBUGGING, so it doesn't keep plaintexts from other processes: "
+                        + channels + ". Don't use ALLOW_DEBUGGING in production.");
     }
 
     /**

@@ -8,7 +8,7 @@
 #
 # A second job, build-plugins, does the same for what the scan above can't see:
 # the libraries each Maven plugin of this build loads on its own class path.
-# One of them signs every release (maven-gpg-plugin's Bouncy Castle). It fails
+# Some of them run in the release job that builds the bundle. It fails
 # on an advisory that .github/build-plugin-advisories-allowed.txt doesn't allow.
 #
 # Findings appear under Security > Code scanning. A pull request from a fork

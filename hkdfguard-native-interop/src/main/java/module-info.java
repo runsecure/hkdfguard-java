@@ -13,6 +13,9 @@ module io.github.runsecure.hkdfguard.nativelib.interop {
     requires transitive io.github.runsecure.hkdfguard.abstractions;
     requires io.github.runsecure.hkdfguard.platform;
     requires org.bouncycastle.provider;
+    // NativeProcessHardening reads the JVM's attach and JDWP settings (JvmDebugChannels).
+    requires java.management;
+    requires jdk.management;
 
     exports io.github.runsecure.hkdfguard.nativelib.interop;
 }

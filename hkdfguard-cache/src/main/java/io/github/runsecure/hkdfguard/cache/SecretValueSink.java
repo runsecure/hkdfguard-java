@@ -86,6 +86,20 @@ public final class SecretValueSink {
         }
     }
 
+    /**
+     * Drops every value and key set so far, so the fetch can start again. For a fetch whose client
+     * retries below it - an HTTP pipeline's retry policy - and hands values over from each attempt:
+     * clearing the sink as each attempt starts keeps only the last attempt's values, so a value
+     * from an attempt that was refused can't be cached under a later attempt's outcome.
+     *
+     * @throws IllegalStateException the fetch has returned
+     */
+    public synchronized void discard() {
+        if (closed)
+            throw new IllegalStateException("The fetch this value belongs to has already returned.");
+        values.clear();
+    }
+
     /** Refuses every later call, and returns every value set, by the entry name it was encrypted under. */
     synchronized Map<String, KeyTrackingValue> close() {
         closed = true;

@@ -191,8 +191,8 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   pipeline. The JCE keeps its own copy of a managed key, in its `SecretKeySpec` and cipher state:
   closing a key destroys the spec where the JDK allows and drops the ciphers, but the JDK's copies
   stay in the heap until the collector reuses that memory. Buffers passed to the native library
-  are off-heap and zeroed before release. Process hardening, which blocks core dumps and debugger
-  attachment, is what keeps such copies out of reach.
+  are off-heap and zeroed before release. Process hardening, which blocks core dumps, debugger
+  attachment and the JVM's attach and JDWP channels, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
   with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. The ids
   are .NET's, plus event 11, `BackgroundTaskTerminated`, which is Java's own. Events 15-19 come
@@ -751,10 +751,35 @@ public static void main(String[] args) {
 }
 ```
 
-It loads and verifies the native library first, so it can also throw what loading throws
-(`NativeLibraryNotFoundException`, `SecurityException`, or `UnsupportedOperationException` on a
-platform without one). Debuggers, `jcmd`, `jstack` and other attach-based tools, and crash dumps
-stop working for the process. It is a same-user barrier: it does not stop administrators, root,
+The native hardening doesn't close the JVM's own ways in, which use neither ptrace nor a crash
+dump: the **Attach API** (`jcmd`, `jstack`, `jmap`, VisualVM, profilers, dynamically loaded agents),
+which any process of the same user can use to dump the heap or load an agent, and a **JDWP debug
+agent**, which authenticates no one, so whoever reaches its socket can read the heap and run code.
+So `apply()` first checks the JVM, and throws `IllegalStateException` before changing anything
+unless it was started with these options:
+
+```bash
+java -XX:+DisableAttachMechanism -XX:-HeapDumpOnOutOfMemoryError \
+     --enable-native-access=io.github.runsecure.hkdfguard.nativelib.interop,io.github.runsecure.hkdfguard.platform \
+     -jar my-service.jar
+```
+
+and without `-agentlib:jdwp`, `-Xrunjdwp` or an `-agentpath:` to the JDWP library, including any
+that `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` add. On a JVM that doesn't report
+`DisableAttachMechanism` (one that isn't HotSpot), it can't confirm the Attach API is off and
+refuses. `-XX:+HeapDumpOnOutOfMemoryError` is no way in, but it writes the heap, plaintexts
+included, to a file, so `apply()` logs a warning when it is on.
+
+**Debugging a hardened application.** Java debuggers (IntelliJ, VS Code, Eclipse) connect through
+JDWP, so for a development run pass `ProcessHardeningOption.ALLOW_DEBUGGING`: the attach and JDWP
+checks then log a warning instead of throwing, and the native hardening is applied as usual.
+Keep it out of production, for example by passing it only when a development profile is active. A
+run that doesn't debug needs only `-XX:+DisableAttachMechanism` in its launch configuration.
+
+It loads and verifies the native library after that check, so it can also throw what loading
+throws (`NativeLibraryNotFoundException`, `SecurityException`, or `UnsupportedOperationException`
+on a platform without one). Native debuggers (lldb, gdb, Visual Studio), `jcmd`, `jstack` and other
+attach-based tools, and crash dumps stop working for the process. It is a same-user barrier: it does not stop administrators, root,
 SYSTEM, `SeDebugPrivilege`, `CAP_SYS_PTRACE` or the kernel, and it does not keep memory out of
 swap, the page file or hibernation files. Nor does it stop the JVM's own injection points
 (`-agentpath`, `-javaagent`, `JAVA_TOOL_OPTIONS`), which act before `main`.
@@ -1173,7 +1198,8 @@ SDK can parse it into one: the AWS and Azure caches read the raw response body i
 their own, hand the value to the cache as bytes (`SecretJsonBody`), and give the SDK the body with
 the value blanked; the Vault cache reads its response the same way, with no SDK above it; the
 Google cache reads gRPC's message into an array of its own instead of gRPC's reused thread-local
-buffer, and zeroes it and the payload once the payload is encrypted. Every array that held a value
+buffer, and zeroes it and the payload once the payload is encrypted (and refuses to run with the
+Google SDK's payload logging on; see below). Every array that held a value
 is zeroed. Out of reach are the HTTP stack's own buffers (TLS decryption, socket reads, Netty's
 pools) and, as everywhere on the JVM, copies a compacting collector left behind.
 
@@ -1234,6 +1260,13 @@ read (Secret Manager's payloads are at most 64 KiB). For your own credentials or
 to the constructor: its transport must be an `InstantiatingGrpcChannelProvider` (the default),
 which the cache keeps as configured and adds its interceptor to. The cache owns the client it
 builds, so close it.
+
+**`GOOGLE_SDK_JAVA_LOGGING` must not be `true`.** With it, the Google SDK logs every response as
+JSON at DEBUG, secret payloads included, before the cache sees the message, which no zeroing can
+undo. The SDK reads the variable once, at startup, and has no supported way to turn its logging
+off for one client, so the cache and the Secret Manager pipeline writer refuse to build their
+client (`IllegalStateException`) while it is set. To diagnose a connection problem, enable gRPC's
+own transport logging instead, or reproduce it in a process that handles no real secrets.
 
 ### HashiCorp Vault
 
@@ -1606,9 +1639,12 @@ files between them. On Windows each session also locks 28 KiB of RAM, and a proc
 minimum working set fits only about six, so the test JVM raises its own working set before the first
 native test (`WindowsLockedMemory`, in hkdfguard-test-support), as the library asks of every host.
 
-**Process hardening.** `NativeProcessHardeningTest`'s Windows and Linux tests harden the test JVM
-itself, so they run only with `HKDFGUARD_TEST_PROCESS_HARDENING=1` (and the native library
-installed). Run them on their own, each in its own JVM, since the plain and strict forms can't be
+**Process hardening.** This module's test JVM runs with `-XX:+DisableAttachMechanism`, which
+`NativeProcessHardening.apply()` requires. Two tests start a hardened child JVM and attach to it
+with `jcmd`, whenever the native library is installed: with the flag `jcmd` must fail, and on
+Linux and macOS, with `ALLOW_DEBUGGING` and no flag, it must succeed, which is why `apply()` checks
+the flag. `NativeProcessHardeningTest`'s Windows and Linux tests harden the test JVM itself, so
+they run only with `HKDFGUARD_TEST_PROCESS_HARDENING=1` (and the native library installed). Run them on their own, each in its own JVM, since the plain and strict forms can't be
 undone:
 
 ```bash

@@ -39,7 +39,9 @@
          own native library to a temporary directory - both would weaken how the native library is
          verified before it is trusted with every DEK and plaintext. -->
     <maven.compiler.release>25</maven.compiler.release>
-    <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.nativelib.interop,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>
+    <!-- DisableAttachMechanism: NativeProcessHardening refuses a JVM that leaves the Attach API
+         on, and the opt-in NativeProcessHardeningTest tests harden this very test JVM. -->
+    <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.nativelib.interop,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED -XX:+DisableAttachMechanism</hkdfguard.test.argLine>
   </properties>
 
   <dependencies>

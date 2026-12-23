@@ -1,5 +1,11 @@
 package io.github.runsecure.hkdfguard.cache.azurekeyvault;
 
+import java.time.Duration;
+
+import com.azure.core.http.policy.RetryOptions;
+
+import com.azure.core.http.policy.FixedDelayOptions;
+
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.assertFailsWith;
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.await;
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.TestRings.text;
@@ -359,6 +365,48 @@ class AzureKeyVaultSecretCacheImplTest {
         vault.rawBody = "{\"value\":\"value\",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/db-password/0123456789abcdef0123456789abcdef\"}";
 
         assertEquals("value", decryptString(cache, "Db-Password"));
+    }
+
+    /** A cache whose client retries, as one built with the SDK's default retry options would. */
+    private AzureKeyVaultSecretCacheImpl createRetrying() {
+        return new AzureKeyVaultSecretCacheImpl(vault.builder().retryOptions(new RetryOptions(new FixedDelayOptions(3, Duration.ZERO))), ring);
+    }
+
+    /**
+     * Security review L-1: a 200 whose value is followed by junk is refused - after the value was
+     * handed over - and retried; Key Vault's 404 on the retry must leave the name missing, not cache
+     * the refused attempt's value under it.
+     */
+    @Test
+    void aRefusedAttempt_ThenKeyVaultsNotFound_CachesNothing() {
+        var cache = createRetrying();
+        vault.rawBody = "{\"value\":\"planted\",\"id\":\"" + SecretsHttpStub.VAULT + "/secrets/item/1\"} junk";
+        vault.onGet = () -> {
+            if (vault.gets.size() == 2)
+                vault.rawBody = null; // the retry: Key Vault's own SecretNotFound
+        };
+
+        assertEquals(0, cache.decrypt("item", new byte[64]));
+        assertEquals(2, vault.gets.size(), "the refused attempt wasn't retried, so this didn't test the retry");
+        assertTrue(cache.findMaxDecryptedLength("item").isEmpty());
+    }
+
+    /** A body that is refused on every attempt fails with the refusal, not with "a value has already been set". */
+    @Test
+    void aBodyRefusedOnEveryAttempt_FailsWithTheRefusal() {
+        var cache = createRetrying();
+        vault.rawBody = "{\"value\":\"one\",\"value\":\"two\",\"id\":\"" + SecretsHttpStub.VAULT + "/secrets/item/1\"}";
+
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item", new byte[64]));
+    }
+
+    /** I-15: an identifier in another vault is refused, however the secret's name matches. */
+    @Test
+    void aResponseFromAnotherVault_IsRefused() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"value\",\"id\":\"https://another-vault.vault.azure.net/secrets/item/1\"}";
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
     }
 
     @Test

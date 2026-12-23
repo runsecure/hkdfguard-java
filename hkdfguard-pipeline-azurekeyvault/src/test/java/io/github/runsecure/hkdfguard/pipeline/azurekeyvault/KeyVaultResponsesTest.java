@@ -87,15 +87,37 @@ class KeyVaultResponsesTest {
         "https://v.vault.azure.net/Db-Password?/secrets/Db-Password/1"})
     void secretName_IsNullForAnythingElse(String id) {
         assertNull(KeyVaultResponses.secretName(id));
-        assertFalse(KeyVaultResponses.names(id, "Db-Password"));
+        assertFalse(KeyVaultResponses.names(id, "Db-Password", VAULT));
     }
+
+    private static final String VAULT = "https://v.vault.azure.net";
 
     @Test
     void names_ComparesTheNameIgnoringCase_AndRefusesNoIdentifier() {
-        assertTrue(KeyVaultResponses.names("https://v.vault.azure.net/secrets/db-password/1", "DB-Password"));
-        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/Db-Password-2/1", "Db-Password"));
-        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/Db/1", "Db-Password"));
-        assertFalse(KeyVaultResponses.names(null, "Db-Password"));
+        assertTrue(KeyVaultResponses.names("https://v.vault.azure.net/secrets/db-password/1", "DB-Password", VAULT));
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/Db-Password-2/1", "Db-Password", VAULT));
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/Db/1", "Db-Password", VAULT));
+        assertFalse(KeyVaultResponses.names(null, "Db-Password", VAULT));
+    }
+
+    @Test
+    void names_IgnoresOnlyAsciiCase() {
+        // U+212A KELVIN SIGN: String.equalsIgnoreCase folds it onto 'k'.
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/\u212Aey/1", "key", VAULT));
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net/secrets/key/1", "key", "https://\u212A.vault.azure.net"));
+        assertTrue(KeyVaultResponses.equalsIgnoreAsciiCase("Db-Password", "dB-pASSWORD"));
+        assertFalse(KeyVaultResponses.equalsIgnoreAsciiCase("\u212A", "k"));
+    }
+
+    @Test
+    void names_RequiresTheVaultAskedFor() {
+        assertTrue(KeyVaultResponses.names("https://V.Vault.Azure.NET/secrets/key/1", "key", VAULT));
+        assertTrue(KeyVaultResponses.names("https://v.vault.azure.net:443/secrets/key/1", "key", VAULT + "/"));
+        assertFalse(KeyVaultResponses.names("https://other.vault.azure.net/secrets/key/1", "key", VAULT));
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net.evil.example/secrets/key/1", "key", VAULT));
+        assertFalse(KeyVaultResponses.names("http://v.vault.azure.net/secrets/key/1", "key", VAULT));
+        assertFalse(KeyVaultResponses.names("https://v.vault.azure.net:8443/secrets/key/1", "key", VAULT));
+        assertFalse(KeyVaultResponses.names("https://user@v.vault.azure.net/secrets/key/1", "key", VAULT));
     }
 
     @Test

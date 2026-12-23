@@ -11,6 +11,8 @@
 #
 # Native integration tests run only when HKDFGUARD_TEST_SERVICE names a
 # provisioned KEK, which a hosted runner never has, so they report as skipped.
+# docs/how-to/publish-a-release.md therefore has the native tests run on all
+# three platforms, and recorded, before a release is tagged.
 name: Build
 
 on:

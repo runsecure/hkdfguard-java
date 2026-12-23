@@ -2,7 +2,7 @@
 """Checks the libraries the build's own Maven plugins run with against the OSV database.
 
 The dependency scan reads the POMs' dependencies. It does not see what each build plugin brings on
-its own class path - and one of those, maven-gpg-plugin's Bouncy Castle, signs every release.
+its own class path - and those run in the release job that builds the bundle Maven Central receives.
 
 Reads, on standard input or from the file named as the first argument, the log of
 

@@ -94,6 +94,8 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      *                                  isn't an InstantiatingGrpcChannelProvider (HTTP/JSON, or a
      *                                  channel the caller built)
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger)
             throws IOException {
@@ -110,6 +112,8 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      * @throws IllegalArgumentException projectId isn't a project ID or number, or the settings'
      *                                  transport isn't an InstantiatingGrpcChannelProvider
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger,
             RemoteSecretCacheOptions options) throws IOException {
@@ -142,6 +146,8 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      * @throws NullPointerException     projectId or keyRing is null
      * @throws IllegalArgumentException projectId isn't a project ID or number
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public static GoogleSecretManagerSecretCacheImpl create(String projectId, KeyRing keyRing, Logger logger) throws IOException {
         return new GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings.newBuilder().build(), projectId, keyRing, logger);
@@ -243,6 +249,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
     // configurator, which gax applies after the interceptor provider's interceptors - leaving those,
     // and any configurator already set, as they were.
     private static SecretManagerServiceSettings withScrubber(SecretManagerServiceSettings settings) throws IOException {
+        GoogleSdkLogging.refuseIfEnabled();
         if (!(settings.getTransportChannelProvider() instanceof InstantiatingGrpcChannelProvider provider))
             throw new IllegalArgumentException("The settings' transport must be gRPC, through an InstantiatingGrpcChannelProvider, so the "
                     + "cache can zero the buffer each response is parsed from; got "

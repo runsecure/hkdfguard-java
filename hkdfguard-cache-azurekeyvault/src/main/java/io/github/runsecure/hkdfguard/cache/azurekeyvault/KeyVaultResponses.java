@@ -10,7 +10,7 @@ import java.util.Arrays;
 
 /**
  * What the cache checks about a Key Vault response before trusting it: that a 404 is Key Vault's own
- * "no such secret", that a secret's {@code id} names the secret asked for, and that a body arriving
+ * "no such secret", that a secret's {@code id} names the secret asked for in the vault asked, and that a body arriving
  * in pieces stays under a fixed size. The same class is in hkdfguard-pipeline-azurekeyvault.
  */
 final class KeyVaultResponses {
@@ -84,10 +84,45 @@ final class KeyVaultResponses {
         return segments[2];
     }
 
-    /** Whether id is the identifier of the secret called name, names compared as Key Vault does: ignoring ASCII case. */
-    static boolean names(String id, String name) {
-        // Valid names are ASCII, so ignoring case is ignoring ASCII case.
-        return name.equalsIgnoreCase(secretName(id));
+    /**
+     * Whether id is the identifier of the secret called name in the vault at vaultUrl: the same
+     * scheme, host and port as vaultUrl, and the same secret name. Names and hosts are compared as
+     * Key Vault and DNS compare them, ignoring ASCII case only - String.equalsIgnoreCase would also
+     * fold some non-ASCII letters, such as the Kelvin sign, onto ASCII ones.
+     */
+    static boolean names(String id, String name, String vaultUrl) {
+        if (!equalsIgnoreAsciiCase(name, secretName(id)))
+            return false;
+        try {
+            var reported = URI.create(id);
+            var vault = URI.create(vaultUrl);
+            return reported.getScheme() != null && equalsIgnoreAsciiCase(reported.getScheme(), vault.getScheme())
+                    && reported.getHost() != null && equalsIgnoreAsciiCase(reported.getHost(), vault.getHost())
+                    && port(reported) == port(vault)
+                    && reported.getRawUserInfo() == null;
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return false;
+        }
+    }
+
+    // A URI's port, the scheme's default when it names none.
+    private static int port(URI uri) {
+        if (uri.getPort() >= 0)
+            return uri.getPort();
+        return equalsIgnoreAsciiCase(uri.getScheme(), "http") ? 80 : 443;
+    }
+
+    /** Whether a and b are equal ignoring the case of ASCII letters, and only of those. */
+    static boolean equalsIgnoreAsciiCase(String a, String b) {
+        if (a == null || b == null || a.length() != b.length())
+            return false;
+        for (var i = 0; i < a.length(); i++) {
+            var x = a.charAt(i);
+            var y = b.charAt(i);
+            if (x != y && (x > 0x7f || y > 0x7f || Character.toLowerCase(x) != Character.toLowerCase(y)))
+                return false;
+        }
+        return true;
     }
 
     /**

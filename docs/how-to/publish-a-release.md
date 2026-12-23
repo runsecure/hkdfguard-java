@@ -14,13 +14,17 @@ step below that guards the release exists to keep a mistake from becoming one.
   and test jobs, CI, and pull requests from forks can't read them.
 - **What is signed is what was tested.** The `publish` job builds once, with a Maven repository of
   its own, and stops unless its jars are byte-identical to the ones the test jobs built.
+- **No build code sees the signing key.** Maven builds the bundle unsigned, with no secret in its
+  environment. A separate step that runs only the runner's `gpg`, in a keyring of its own that is
+  deleted afterwards, signs every file in the checked bundle and verifies each signature.
 - **Maven never holds the Central token.** Maven builds the bundle and stops (`skipUpload` in the
   POM). The workflow uploads that checked bundle itself.
 - **Releases come from `main` only.** A tag on a commit that isn't on `main` fails before anything
   is built.
 - **Provenance.** Every jar and POM gets a GitHub build-provenance attestation, signed through
   Sigstore with the workflow's own short-lived identity. Verify one with
-  `gh attestation verify <file> --repo runsecure/hkdfguard-java`.
+  `gh attestation verify <file> --repo runsecure/hkdfguard-java`. The attestation is made before
+  the upload to Central, so a version on Central always has one.
 - **Pinned actions.** Every third-party action is pinned to a commit SHA.
 
 Maven Central has no trusted publishing (publishing with the workflow's OIDC identity and no stored
@@ -99,8 +103,16 @@ variable in **Settings > Secrets and variables > Actions > Variables**.
 
 ## Cut a release
 
-1. Merge the release to `main`, and wait for CI to pass on that commit.
-2. Tag that commit and push the tag. The tag is the version: the workflow stamps it into every POM,
+1. Run the native integration tests on Windows, macOS and Linux, against the native library
+   version this release supports (0.9.4 or later), on the commit you will tag. CI can't: a hosted
+   runner has no TPM, Platform Crypto Provider or Secure Enclave, so there the native tests report
+   as skipped, and the loader verification and FFM bindings would otherwise ship untested against a
+   real library. See [Native integration tests](../../README.md#native-integration-tests) for the
+   setup on each platform. Record each run - platform, native library version, commit, and the
+   test summary showing no native test skipped - in the description of the pull request that
+   merges the release to `main`. Don't tag until all three pass.
+2. Merge the release to `main`, and wait for CI to pass on that commit.
+3. Tag that commit and push the tag. The tag is the version: the workflow stamps it into every POM,
    so the POM's own version doesn't need to match.
 
    ```sh
@@ -109,9 +121,9 @@ variable in **Settings > Secrets and variables > Actions > Variables**.
    git push origin v1.2.3
    ```
 
-3. Wait for the `build` job, then approve the `publish` job when GitHub asks. Check the tag and the
-   commit before approving.
-4. The job waits until Central reports the version published (usually minutes; it gives up after
+4. Wait for the `build` job, then approve the `publish` job when GitHub asks. Check the tag and the
+   commit, and that the pull request records the three native test runs, before approving.
+5. The job waits until Central reports the version published (usually minutes; it gives up after
    40). The GitHub Release is created afterwards.
 
 A `v0.x.y` tag, or one with a suffix such as `v1.2.3-rc.1`, becomes a GitHub pre-release. On Central
@@ -120,7 +132,8 @@ every version is simply a version, and equally permanent.
 ## If a release fails
 
 - **Before "Publish to Maven Central":** nothing reached Central. Fix the cause, delete the tag,
-  and tag again.
+  and tag again. If the attestation step had already run, the attestation for the unpublished
+  files stays; it is harmless, since it names files by hash and they were never released.
 - **During or after it:** look at the deployment in the Portal before doing anything. If Central
   published the version, it exists for good: don't re-run the job, and release a fix as the next
   version. If Central rejected it, nothing was published, and the same version can be released again:

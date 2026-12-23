@@ -14,13 +14,15 @@
 #            on Linux, Windows and macOS with the version stamped in, and
 #            upload the Linux jars. Holds no secrets at all.
 #   publish  in the "release" environment, the only job that sees the signing
-#            key or the Central token. It builds and signs once, with nothing
-#            from the Maven cache the test jobs wrote, and refuses to continue
-#            unless the jars it signed are byte-identical to the ones build
-#            tested (the build is reproducible - see
-#            project.build.outputTimestamp). Only then, if enabled, does it
-#            upload those same signed files to Central - Maven is not run
-#            again, and never sees the Central token - and attest provenance.
+#            key or the Central token. It builds the bundle once, with nothing
+#            from the Maven cache the test jobs wrote and no secret in Maven's
+#            environment, and refuses to continue unless the jars in it are
+#            byte-identical to the ones build tested (the build is
+#            reproducible - see project.build.outputTimestamp). Then a step
+#            that runs only gpg signs the bundle's files, and the signed files
+#            are attested. Only then, if enabled, does it upload them to
+#            Central - permanent, so it comes last; Maven is not run again and
+#            never sees the Central token.
 #   github   creates the GitHub Release from publish's files.
 #
 # Publishing to Maven Central is PERMANENT: a version can never be deleted or
@@ -167,30 +169,21 @@ jobs:
           path: tested
 
       # The one build of this job. Tests already passed in build, on all three
-      # platforms, for this commit, so they are skipped. The release profile
-      # signs every artifact in verify (BouncyCastle signer: the key comes
-      # straight from the environment, no gpg install) and, in deploy, gathers
-      # the signed files into target/central-publishing/central-bundle.zip
-      # without uploading it (skipUpload in the POM). The Central token is not
-      # in this step's environment.
-      - name: Build and sign
-        env:
-          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          if [[ "$MAVEN_GPG_KEY" != *"-----BEGIN PGP PRIVATE KEY BLOCK-----"* || -z "$MAVEN_GPG_PASSPHRASE" ]]; then
-            echo "::error::MAVEN_GPG_PRIVATE_KEY (an armored private key) and MAVEN_GPG_PASSPHRASE must be set in the release environment."
-            exit 1
-          fi
-          ./mvnw -B -ntp -Pdist,release -DskipTests deploy
+      # platforms, for this commit, so they are skipped. In deploy, the release
+      # profile gathers every artifact, unsigned, into
+      # target/central-publishing/central-bundle.zip without uploading it
+      # (skipUpload in the POM). No secret is in this step's environment, so
+      # no Maven plugin or library it loads can read the signing key or the
+      # Central token.
+      - name: Build the bundle
+        run: ./mvnw -B -ntp -Pdist,release -DskipTests deploy
 
-      # Stop unless every jar this job built - the files that were just signed,
-      # and the copies of them in the bundle Central would receive - matches
-      # what build tested, byte for byte, and the bundle holds no other library
-      # jar. Nothing is built again after this point, so what ships is exactly
-      # what was tested.
-      - name: Check what was signed is what was tested
+      # Stop unless every jar this job built - in target/, and its copy in the
+      # bundle Central would receive - matches what build tested, byte for
+      # byte, and the bundle holds no other library jar. Nothing is built
+      # again after this point, so what is signed and shipped is exactly what
+      # was tested.
+      - name: Check the bundle is what was tested
         run: |
           set -euo pipefail
           bundle=target/central-publishing/central-bundle.zip
@@ -236,10 +229,105 @@ jobs:
               status=1
             fi
           done < <(find bundle -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' | sort)
+
+          # Nothing in the build signs anything; a signature here came from
+          # something that shouldn't have run.
+          if [[ -n "$(find bundle -type f -name '*.asc')" ]]; then
+            echo "::error::The bundle already holds signatures; the build must not sign."
+            status=1
+          fi
           rm -rf bundle
           exit "$status"
 
-      # Uploads the bundle checked above through the Central Portal's
+      # The only step that sees the signing key, and it runs nothing but the
+      # runner's gpg (from the Ubuntu image), in a keyring of its own that is
+      # deleted afterwards. It signs every file of the checked bundle -
+      # jars, sources and javadoc jars, POMs; not the checksum files - checks
+      # each signature, and puts the bundle back together. signed-bundle/ is
+      # what is attested, released on GitHub and uploaded to Central.
+      - name: Sign the bundle
+        env:
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [[ "$MAVEN_GPG_KEY" != *"-----BEGIN PGP PRIVATE KEY BLOCK-----"* || -z "$MAVEN_GPG_PASSPHRASE" ]]; then
+            echo "::error::MAVEN_GPG_PRIVATE_KEY (an armored private key) and MAVEN_GPG_PASSPHRASE must be set in the release environment."
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "$GNUPGHOME"
+          trap 'gpgconf --kill all || true; rm -rf "$GNUPGHOME"' EXIT
+          passphrase="$GNUPGHOME/passphrase"
+          (umask 077 && printf '%s' "$MAVEN_GPG_PASSPHRASE" > "$passphrase")
+          printf '%s\n' "$MAVEN_GPG_KEY" | gpg --batch --quiet --import
+          unset MAVEN_GPG_KEY MAVEN_GPG_PASSPHRASE
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [[ -z "$fingerprint" ]]; then
+            echo "::error::MAVEN_GPG_PRIVATE_KEY holds no secret key."
+            exit 1
+          fi
+
+          bundle=target/central-publishing/central-bundle.zip
+          mkdir signed-bundle
+          unzip -q "$bundle" -d signed-bundle
+          count=0
+          while IFS= read -r -d '' file; do
+            gpg --batch --yes --quiet --pinentry-mode loopback --passphrase-file "$passphrase" \
+              --local-user "$fingerprint" --armor --detach-sign --output "$file.asc" "$file"
+            if ! gpg --batch --quiet --verify "$file.asc" "$file" 2>/dev/null; then
+              echo "::error::The signature of $file does not verify."
+              exit 1
+            fi
+            count=$((count + 1))
+          done < <(find signed-bundle -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' ! -name '*.asc' -print0)
+          if [[ "$count" -eq 0 ]]; then
+            echo "::error::The bundle holds no files to sign."
+            exit 1
+          fi
+          echo "Signed $count files with key $fingerprint."
+
+          rm "$bundle"
+          (cd signed-bundle && zip -q -X -r "$GITHUB_WORKSPACE/$bundle" .)
+
+      # Each module's jars (main, sources, javadoc), its POM, and the .asc
+      # signature of every one of them: exactly the files the bundle holds,
+      # without its checksum files.
+      - name: Collect the release files
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/release
+          find signed-bundle -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' \
+            -exec cp {} artifacts/release/ \;
+          cd artifacts/release
+          for file in *.jar *.pom; do
+            sha256sum "$file" | cut -d' ' -f1 > "$file.sha256"
+          done
+          ls -l
+
+      # Signed, verifiable statement that these exact files (by SHA-256) were
+      # built by this workflow, from this commit, in this repository. Made
+      # before the upload to Central, so a version on Central always has its
+      # attestation. Verify one with:
+      #   gh attestation verify <file> --repo runsecure/hkdfguard-java
+      # Attestations need a public repository, or GitHub Enterprise Cloud for
+      # a private one.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/release/*.jar
+            artifacts/release/*.pom
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: artifacts/release/
+          if-no-files-found: error
+
+      # Uploads the bundle checked and signed above through the Central Portal's
       # Publisher API (central.sonatype.org/publish/publish-portal-api), and
       # waits until Central reports the version as published. AUTOMATIC:
       # Central publishes it once it passes validation, with no further step -
@@ -306,51 +394,6 @@ jobs:
             fi
             sleep 15
           done
-
-      - name: Collect the release files
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts/release
-          # Each module's jars (main, sources, javadoc), its POM, and the .asc
-          # signature of every one of them, from the one build above: the files
-          # the bundle was made from.
-          # hkdfguard-test-support is test code: never signed or published
-          # (see its POM), so it is no release file either.
-          for module in */pom.xml; do
-            dir="$(dirname "$module")"
-            if [[ "$dir" == hkdfguard-test-support ]]; then
-              continue
-            fi
-            cp "$dir"/target/*.jar "$dir"/target/*.asc artifacts/release/
-            cp "$module" "artifacts/release/$dir-$VERSION.pom"
-          done
-          cp pom.xml "artifacts/release/hkdfguard-parent-$VERSION.pom"
-          cp target/*.asc artifacts/release/
-          cd artifacts/release
-          for file in *.jar *.pom; do
-            sha256sum "$file" | cut -d' ' -f1 > "$file.sha256"
-          done
-          ls -l
-
-      # Signed, verifiable statement that these exact files (by SHA-256) were
-      # built by this workflow, from this commit, in this repository. Verify
-      # one with:
-      #   gh attestation verify <file> --repo runsecure/hkdfguard-java
-      # Attestations need a public repository, or GitHub Enterprise Cloud for
-      # a private one.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            artifacts/release/*.jar
-            artifacts/release/*.pom
-
-      - name: Upload the release files
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-assets
-          path: artifacts/release/
-          if-no-files-found: error
 
   github:
     needs: [version, publish]

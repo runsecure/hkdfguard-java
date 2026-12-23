@@ -103,6 +103,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      *                                  two with the same file name, in any case; or the settings'
      *                                  transport isn't an InstantiatingGrpcChannelProvider
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
             List<String> secretNames) throws IOException {
@@ -133,6 +135,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @throws NullPointerException     projectId, protector or secretNames is null
      * @throws IllegalArgumentException as for the constructor
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public static GoogleSecretManagerSecretPipelineWriterImpl create(String projectId, PipelineDataProtector protector, List<String> secretNames)
             throws IOException {
@@ -239,6 +243,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     // applies after the interceptor provider's interceptors - leaving those, and any configurator
     // already set, as they were.
     private static SecretManagerServiceSettings withScrubber(SecretManagerServiceSettings settings) throws IOException {
+        GoogleSdkLogging.refuseIfEnabled();
         if (!(settings.getTransportChannelProvider() instanceof InstantiatingGrpcChannelProvider provider))
             throw new IllegalArgumentException("The settings' transport must be gRPC, through an InstantiatingGrpcChannelProvider, so the "
                     + "writer can zero the buffer each response is parsed from; got "

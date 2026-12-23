@@ -158,8 +158,12 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
             // Missing only when Key Vault says so itself: a 404 from anything else on the way (a
             // proxy, a gateway, a wrong host) says nothing about the secret, and reporting it
             // missing would let it be remembered as missing.
-            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404 && capture.secretNotFound())
+            if (e.getResponse() != null && e.getResponse().getStatusCode() == 404 && capture.secretNotFound()) {
+                // The policy cleared the sink as the last attempt started; clearing it again here
+                // keeps "missing" from ever caching a value an earlier attempt handed over.
+                value.discard();
                 return;
+            }
             throw e;
         }
 
@@ -168,7 +172,7 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
 
         // Thrown after the value reached the sink, which caches nothing from a fetch that fails.
         var id = secret == null ? null : secret.getId();
-        if (!KeyVaultResponses.names(id, name))
+        if (!KeyVaultResponses.names(id, name, client.getVaultUrl()))
             throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
                     + (id == null ? "a secret that has no identifier." : "'" + LogText.quote(id, 512) + "'."));
     }

@@ -12,8 +12,6 @@ import com.azure.core.util.BinaryData;
 import com.azure.core.util.Context;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.pipeline.ResponseBody;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -29,7 +27,8 @@ import reactor.core.publisher.Mono;
  * <p>
  * For a capturing request it turns azure-core's eager reading of the response off, so the HTTP
  * client hands over the body as a stream rather than reading it into an array of its own first. A
- * 200's body is then read straight into a {@link ResponseBody}, handed to the capture and zeroed,
+ * 200's body is then collected piece by piece into an array of the policy's own, under
+ * {@link ResponseBody#MAX_LENGTH} - never into one of azure-core's - handed to the capture and zeroed,
  * and SecretClient is given an empty object in its place - nothing the writer needs is in the
  * response, as with the .NET pipeline writer. An HTTP client that buffers the body regardless hands
  * it over as an array this policy can reach, and that array is zeroed once the capture has it. Any
@@ -123,10 +122,12 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
                     ArrayUtility.zeroMemory(bytes);
                 }
             } else {
-                try (var stream = body.toStream(); var read = ResponseBody.read(stream)) {
-                    capture.take(read.buffer(), read.length());
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
+                // Piece by piece into an array of this policy's own, refused at the limit as it
+                // grows: BinaryData.toStream() would first collect the whole body into an array of
+                // azure-core's that nothing zeroes, with no limit.
+                try (var collected = new KeyVaultResponses.BoundedBody(ResponseBody.MAX_LENGTH)) {
+                    body.toFluxByteBuffer().doOnNext(collected::add).blockLast();
+                    capture.take(collected.buffer(), collected.length());
                 }
             }
             return new CapturedResponse(response);

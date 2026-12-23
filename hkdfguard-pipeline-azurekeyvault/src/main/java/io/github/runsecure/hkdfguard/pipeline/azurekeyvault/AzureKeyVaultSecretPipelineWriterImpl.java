@@ -205,7 +205,7 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
                 }
             }
 
-            if (ids != 1 || !KeyVaultResponses.names(id, name)) {
+            if (ids != 1 || !KeyVaultResponses.names(id, name, client.getVaultUrl())) {
                 throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
                         + (ids == 0 ? "a secret that has no identifier." : ids > 1 ? "more than one identifier." : "'" + LogText.quote(id, 512) + "'."));
             }
