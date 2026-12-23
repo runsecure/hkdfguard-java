@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
@@ -65,7 +66,6 @@ import javax.net.ssl.X509TrustManager;
  * decrypted into a char array only while the store is read, and zeroed at once.
  */
 public final class VaultTlsOptions {
-    private static final Pattern PEM_BLOCK = Pattern.compile("-----BEGIN ([A-Z0-9 ]+)-----([A-Za-z0-9+/=\\s]*)-----END \\1-----");
     private static final Pattern IPV4_LITERAL = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
     private static final String CLIENT_ALIAS = "vault-client";
 
@@ -353,7 +353,7 @@ public final class VaultTlsOptions {
                     roots.add(certificate);
             }
             if (roots.isEmpty())
-                throw new IllegalArgumentException("The trust store " + trustStoreFile + " holds no trusted certificate.");
+                throw new IllegalArgumentException("The trust store '" + LogText.quote(String.valueOf(trustStoreFile)) + "' holds no trusted certificate.");
             return roots;
         });
     }
@@ -385,7 +385,9 @@ public final class VaultTlsOptions {
     }
 
     private ClientKey clientKeyFromPem() {
-        var certificatePem = clientCertificateFile != null ? read(clientCertificateFile) : clientCertificatePem;
+        // Read from its file, the certificate PEM may hold the key too: zeroed like the key's.
+        var certificateFromFile = clientCertificateFile != null;
+        var certificatePem = certificateFromFile ? read(clientCertificateFile) : clientCertificatePem;
         // A key read from its file is this call's own, zeroed once the key is made; the options'
         // copy is read again by the next client, so is left as it is.
         var keyFromFile = clientCertificateKeyFile != null;
@@ -400,6 +402,8 @@ public final class VaultTlsOptions {
         } finally {
             if (keyFromFile)
                 ArrayUtility.zeroMemory(keyPem);
+            if (certificateFromFile)
+                ArrayUtility.zeroMemory(certificatePem);
         }
         if (chain.isEmpty())
             throw new IllegalArgumentException("Could not read the client certificate and key: the certificate PEM holds no certificate.");
@@ -415,14 +419,14 @@ public final class VaultTlsOptions {
                     if (!store.entryInstanceOf(name, KeyStore.PrivateKeyEntry.class))
                         continue;
                     if (alias != null)
-                        throw new IllegalArgumentException("The client key store " + clientKeyStoreFile
-                                + " holds more than one private key: name the one to present with clientKeyStoreAlias.");
+                        throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile))
+                                + "' holds more than one private key: name the one to present with clientKeyStoreAlias.");
                     alias = name;
                 }
                 if (alias == null)
-                    throw new IllegalArgumentException("The client key store " + clientKeyStoreFile + " holds no private key.");
+                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds no private key.");
             } else if (!store.entryInstanceOf(alias, KeyStore.PrivateKeyEntry.class)) {
-                throw new IllegalArgumentException("The client key store " + clientKeyStoreFile + " holds no private key named '" + alias + "'.");
+                throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds no private key named '" + LogText.quote(alias) + "'.");
             }
 
             // The store's password unlocks the key too, as PKCS#12 requires.
@@ -430,7 +434,7 @@ public final class VaultTlsOptions {
             var chain = new ArrayList<X509Certificate>();
             for (var certificate : store.getCertificateChain(alias)) {
                 if (!(certificate instanceof X509Certificate x509))
-                    throw new IllegalArgumentException("The client key store " + clientKeyStoreFile + " holds a certificate that isn't X.509.");
+                    throw new IllegalArgumentException("The client key store '" + LogText.quote(String.valueOf(clientKeyStoreFile)) + "' holds a certificate that isn't X.509.");
                 chain.add(x509);
             }
             return new ClientKey(chain, key);
@@ -446,7 +450,7 @@ public final class VaultTlsOptions {
     // zeroed once it returns.
     private <T> T withKeyStore(Path file, String protectedPassword, String what, KeyStoreUse<T> use) throws GeneralSecurityException {
         if (protectedPassword == null || protectedPassword.isEmpty())
-            throw new IllegalArgumentException("The " + what + " " + file + " needs its password, protected: VaultTlsOptions.protectPassword.");
+            throw new IllegalArgumentException("The " + what + " '" + LogText.quote(String.valueOf(file)) + "' needs its password, protected: VaultTlsOptions.protectPassword.");
         if (passwordProtector == null)
             throw new IllegalArgumentException("The " + what + "'s password needs the protector that protected it: set passwordProtector.");
 
@@ -457,7 +461,7 @@ public final class VaultTlsOptions {
                 store = KeyStore.getInstance(file.toFile(), password);
             } catch (IOException e) {
                 // A wrong password is reported as an IOException too.
-                throw new IllegalArgumentException("Could not read the " + what + " " + file + ": " + e.getMessage(), e);
+                throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file)) + "': " + e.getMessage(), e);
             }
             return use.apply(store, password);
         } finally {
@@ -509,14 +513,38 @@ public final class VaultTlsOptions {
         return store;
     }
 
+    private static final byte[] BEGIN_CERTIFICATE = "-----BEGIN CERTIFICATE-----".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] END_CERTIFICATE = "-----END CERTIFICATE-----".getBytes(StandardCharsets.US_ASCII);
+
+    // The certificates in pem, found as bytes: pem may be a combined certificate-and-key file, and
+    // nothing but the CERTIFICATE blocks - public - is copied or decoded, so its key never becomes a
+    // String or an unzeroed array here.
     private static List<X509Certificate> certificates(byte[] pem) throws CertificateException {
         var factory = CertificateFactory.getInstance("X.509");
         var certificates = new ArrayList<X509Certificate>();
-        for (var block : pemBlocks(pem)) {
-            if (block.label().equals("CERTIFICATE"))
-                certificates.add((X509Certificate) factory.generateCertificate(new ByteArrayInputStream(block.der())));
+        var from = 0;
+        while (true) {
+            var begin = indexOf(pem, BEGIN_CERTIFICATE, from);
+            if (begin < 0)
+                break;
+            var bodyStart = begin + BEGIN_CERTIFICATE.length;
+            var end = indexOf(pem, END_CERTIFICATE, bodyStart);
+            if (end < 0)
+                break;
+            var body = Arrays.copyOfRange(pem, bodyStart, end);
+            for (var b : body) {
+                if (!isBase64OrSpace(b))
+                    throw new CertificateException("A CERTIFICATE block holds something other than base64.");
+            }
+            certificates.add((X509Certificate) factory.generateCertificate(new ByteArrayInputStream(Base64.getMimeDecoder().decode(body))));
+            from = end + END_CERTIFICATE.length;
         }
         return certificates;
+    }
+
+    private static boolean isBase64OrSpace(byte b) {
+        return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '='
+                || b == ' ' || b == '\t' || b == '\r' || b == '\n';
     }
 
     // The PEM labels a private key may have.
@@ -597,37 +625,11 @@ public final class VaultTlsOptions {
         return -1;
     }
 
-    private record PemBlock(String label, byte[] der) {
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof PemBlock that && Objects.equals(label, that.label) && Arrays.equals(der, that.der);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * Objects.hashCode(label) + Arrays.hashCode(der);
-        }
-
-        // The DER may be a private key: only its length is shown.
-        @Override
-        public String toString() {
-            return "PemBlock[label=" + label + ", length=" + der.length + "]";
-        }
-    }
-
-    private static List<PemBlock> pemBlocks(byte[] pem) {
-        var blocks = new ArrayList<PemBlock>();
-        var matcher = PEM_BLOCK.matcher(new String(pem, StandardCharsets.US_ASCII));
-        while (matcher.find())
-            blocks.add(new PemBlock(matcher.group(1), Base64.getMimeDecoder().decode(matcher.group(2))));
-        return blocks;
-    }
-
     private static byte[] read(Path file) {
         try {
             return Files.readAllBytes(file);
         } catch (IOException e) {
-            throw new IllegalArgumentException("Could not read " + file + ": " + e.getMessage(), e);
+            throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file)) + "': " + e.getMessage(), e);
         }
     }
 
@@ -731,7 +733,7 @@ public final class VaultTlsOptions {
 
         private void checkName(X509Certificate[] chain) throws CertificateException {
             if (chain == null || chain.length == 0 || !matchesHostname(chain[0], serverName))
-                throw new CertificateException("Vault's certificate isn't issued to '" + serverName + "' (VAULT_TLS_SERVER_NAME).");
+                throw new CertificateException("Vault's certificate isn't issued to '" + LogText.quote(serverName) + "' (VAULT_TLS_SERVER_NAME).");
         }
 
         @Override

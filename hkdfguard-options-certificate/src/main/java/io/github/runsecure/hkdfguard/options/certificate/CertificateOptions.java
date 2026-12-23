@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -217,12 +218,12 @@ public final class CertificateOptions {
                 known.put(normalize(field), field);
             for (var entry : map.entrySet()) {
                 if (!(entry.getKey() instanceof String key))
-                    throw new IllegalArgumentException(where + " has a key that is not a string: " + entry.getKey() + ".");
+                    throw new IllegalArgumentException(where + " has a key that is not a string: " + quoted(entry.getKey()) + ".");
                 var name = known.get(normalize(key));
                 if (name == null)
-                    throw new IllegalArgumentException(where + " has an unknown key '" + key + "'. Known keys: " + String.join(", ", fields) + ".");
+                    throw new IllegalArgumentException(where + " has an unknown key '" + quoted(key) + "'. Known keys: " + String.join(", ", fields) + ".");
                 if (values.containsKey(name))
-                    throw new IllegalArgumentException(where + " gives '" + name + "' more than once.");
+                    throw new IllegalArgumentException(where + " gives '" + quoted(name) + "' more than once.");
                 values.put(name, entry.getValue());
             }
         }
@@ -267,12 +268,17 @@ public final class CertificateOptions {
     }
 
     private static String describe(Object value) {
-        return value instanceof String text ? "'" + text + "'" : value + " (" + typeName(value) + ")";
+        return value instanceof String text ? "'" + quoted(text) + "'" : quoted(value) + " (" + typeName(value) + ")";
     }
 
     @Override
     public String toString() {
         return "CertificateOptions[windows=" + windows + ", macOS=" + macOS + ", linux=" + linux + ", file=" + file + ", requirePrivateKey="
                 + requirePrivateKey + "]";
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

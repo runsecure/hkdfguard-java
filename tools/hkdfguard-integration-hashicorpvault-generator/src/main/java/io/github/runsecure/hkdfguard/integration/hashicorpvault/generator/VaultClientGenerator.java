@@ -63,15 +63,22 @@ public final class VaultClientGenerator {
     // sent, so such a value never becomes a String here. Vault's spec doesn't say which members
     // these are; this list does. A member it names must be a plain string.
     private static final Pattern SECRET_MEMBER = Pattern.compile(
-            // What a login proves itself with.
-            "(?:\\w*LoginRequest\\.(?:password|secret_id|jwt|token|totp|authorization|signature|request_headers"
+            // What a login proves itself with: LoginRequest and its variants, such as
+            // RadiusLoginWithUsernameRequest. AWS's nonce is the client's proof of identity for an
+            // EC2 instance login.
+            "(?:\\w*Login\\w*Request\\.(?:password|secret_id|jwt|token|totp|authorization|signature|request_headers"
                     + "|identity_request_headers|iam_request_headers)"
-                    // A token named in a body, an OIDC callback's proof, a token's chosen id, and what transit is asked to encrypt.
-                    + "|\\w*Request\\.token"
+                    + "|AwsLoginRequest\\.nonce"
+                    // A credential in any request - a token named in a body, a password or AppRole secret id
+                    // being set or looked up - then an OIDC callback's proof, a token's chosen id, and what
+                    // transit is asked to encrypt.
+                    + "|\\w*Request\\.(?:password|secret_id|jwt|token)"
                     + "|JwtOidcCallbackFormPostRequest\\.(?:code|id_token|client_nonce)"
                     + "|JwtOidcRequestAuthorizationUrlRequest\\.client_nonce"
                     + "|TokenCreate\\w*Request\\.id"
-                    + "|TransitEncryptRequest\\.plaintext)");
+                    + "|TransitEncryptRequest\\.plaintext"
+                    // A transit key's backup holds the key itself.
+                    + "|TransitRestore\\w*Request\\.backup)");
     private static final JavaType SECRET = JavaType.of("char[]", "readChars");
 
     private static final Pattern PLACEHOLDER = Pattern.compile("([^{]*)\\{([^}]*)\\}");

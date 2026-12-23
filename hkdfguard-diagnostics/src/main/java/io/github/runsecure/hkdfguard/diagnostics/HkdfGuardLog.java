@@ -47,6 +47,8 @@ public final class HkdfGuardLog {
     public static final int NATIVE_ENCRYPTION_LIMIT_REACHED = 17;
     public static final int NATIVE_KEY_ROTATION_REQUIRED = 18;
     public static final int NATIVE_PAYLOAD_EXPIRED = 19;
+    /** Java's own: who may turn sensitive logging on is any code in the process, so each change is logged. */
+    public static final int SENSITIVE_LOGGING_CHANGED = 20;
 
     private HkdfGuardLog() {
     }
@@ -156,6 +158,20 @@ public final class HkdfGuardLog {
                 .addKeyValue(EVENT_ID_KEY, ENCRYPTION_BUDGET_WARNING)
                 .log("This key has performed {} encryptions of its {} limit; rotate it before the limit, when it stops encrypting.",
                         encryptionCount, encryptionLimit);
+    }
+
+    /**
+     * Warning when sensitive logging is turned on for {@code component}, information when it is
+     * turned off: from then on, exceptions are logged and recorded with or without their messages.
+     */
+    public static void sensitiveLoggingChanged(Logger logger, String component, boolean enabled) {
+        if (logger == null)
+            return;
+
+        (enabled ? logger.atWarn() : logger.atInfo())
+                .addKeyValue(EVENT_ID_KEY, SENSITIVE_LOGGING_CHANGED)
+                .log(enabled ? "Sensitive logging was turned on for {}: exceptions are now logged and recorded with their messages."
+                        : "Sensitive logging was turned off for {}.", component);
     }
 
     /**

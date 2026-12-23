@@ -311,10 +311,10 @@ public final class VaultHttp {
     public static void checkSettings(String mountPath, boolean allowReservedNestedMountSegments, String namespace, Duration timeout,
             int retryCount, Duration retryDelay) {
         if (!isValidPath(mountPath))
-            throw new IllegalArgumentException("The mount path '" + mountPath + "' isn't a Vault path.");
+            throw new IllegalArgumentException("The mount path '" + LogText.quote(mountPath) + "' isn't a Vault path.");
         checkSecretsMountPath(mountPath, allowReservedNestedMountSegments);
         if (namespace != null && !isValidPath(namespace))
-            throw new IllegalArgumentException("The namespace '" + namespace + "' isn't a Vault path.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(namespace) + "' isn't a Vault path.");
         if (timeout.isNegative() || timeout.isZero())
             throw new IllegalArgumentException("The timeout must be positive; it is " + timeout + ".");
         if (retryCount < MIN_RETRY_COUNT || retryCount > MAX_RETRY_COUNT)

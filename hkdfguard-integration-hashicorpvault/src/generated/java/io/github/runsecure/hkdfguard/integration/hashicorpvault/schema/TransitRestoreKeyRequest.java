@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.SecretsApi#transitRestoreKeyAsync}. */
 public final class TransitRestoreKeyRequest implements VaultModel {
-    private String backup;
+    private char[] backup;
     private Boolean force;
 
     /** An empty model: set what it should hold. */
@@ -19,20 +19,35 @@ public final class TransitRestoreKeyRequest implements VaultModel {
     /**
      * Backed up key data to be restored. This should be the output from the 'backup/' endpoint.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getBackup() {
+    public char[] getBackup() {
         return backup;
     }
 
     /**
      * Backed up key data to be restored. This should be the output from the 'backup/' endpoint.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public TransitRestoreKeyRequest setBackup(char[] value) {
+        this.backup = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setBackup(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public TransitRestoreKeyRequest setBackup(String value) {
-        this.backup = value;
+        this.backup = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -81,7 +96,7 @@ public final class TransitRestoreKeyRequest implements VaultModel {
     public static TransitRestoreKeyRequest fromJson(JsonValue json) {
         json.requireObject("TransitRestoreKeyRequest");
         var model = new TransitRestoreKeyRequest();
-        model.backup = json.member("backup").readString();
+        model.backup = json.member("backup").readChars();
         model.force = json.member("force").readBoolean();
         return model;
     }

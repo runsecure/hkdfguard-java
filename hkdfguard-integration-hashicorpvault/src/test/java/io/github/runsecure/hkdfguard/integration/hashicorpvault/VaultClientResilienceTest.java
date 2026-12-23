@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLHandshakeException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -179,6 +180,21 @@ class VaultClientResilienceTest {
             assertTrue(entry.message().contains("retry 1 of 2"), entry.message());
             assertFalse(entry.message().contains("hush"));
             assertFalse(entry.message().contains(FakeVault.TOKEN));
+        }
+    }
+
+    /** Security review I-10: a transport failure is logged by type, as every other exception is. */
+    @Test
+    void aRetriedTransportFailure_IsLoggedByTypeOnly() {
+        var logger = new RecordingLogger();
+        try (var t = TestClient.create(null, true, logger)) {
+            // A DELETE: java.net.http resends a dropped GET itself, so the client never sees it fail.
+            t.vault().then(r -> FakeVault.Answer.DROP).then(204, "");
+
+            await(t.client().deleteAsync("a"));
+
+            var message = logger.entries().getFirst().message();
+            assertTrue(Pattern.compile("failed \\([\\w.$]+(, caused by [\\w.$]+)*\\);").matcher(message).find(), message);
         }
     }
 

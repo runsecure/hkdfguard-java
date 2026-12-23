@@ -49,6 +49,23 @@ class VaultClientTest {
         assertTrue(v1.endsWith(path));
     }
 
+    /**
+     * Security review I-12: a character a URL can't hold fails at once, quoting the path only - not
+     * later, quoting the whole URL with its query.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"a{b", "a|b", "a\"b", "a<b", "a`b", "a[b", "a\u00A0b", "a\u2028b"})
+    void aPathCharacterAUrlCantHold_IsRefusedAtOnce(String path) {
+        try (var t = TestClient.create()) {
+            var options = VaultRequestOptions.builder().queryParameter("secret_id", "hush").build();
+
+            var e = assertThrows(IllegalArgumentException.class, () -> t.client().readAsync(path, options));
+
+            assertFalse(e.getMessage().contains("hush"), e.getMessage());
+            assertTrue(t.vault().requests().isEmpty());
+        }
+    }
+
     @Test
     void readAsync_GetsThePath_WithTheTokenAndClientHeaders() {
         try (var t = TestClient.create()) {
@@ -509,18 +526,19 @@ class VaultClientTest {
     }
 
     @ParameterizedTest
+    // A body that isn't Vault's error list is quoted with its quote characters escaped (LogText.quote).
     @CsvSource(delimiter = '|', value = {
         "500|{\"errors\":[\"error1\", \"error2\"]}|error1;error2||500 Internal Server Error: error1, error2",
         "410|{\"error\":\"single error\"}|single error||410: single error",
-        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: {\"data\":{\"key1\":\"value1\"}}",
-        "404|{\"errors\":[]}|||404 Not Found: {\"errors\":[]}",
-        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: {\"errors\":[1, \"x\"]}",
+        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: {\\\"data\\\":{\\\"key1\\\":\\\"value1\\\"}}",
+        "404|{\"errors\":[]}|||404 Not Found: {\\\"errors\\\":[]}",
+        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: {\\\"errors\\\":[1, \\\"x\\\"]}",
         "418|this is just a string|||418: this is just a string",
         "403|''|||403 Forbidden",
-        "400|{\"error\":5}|||400 Bad Request: {\"error\":5}",
-        "400|{\"errors\":\"one\"}|||400 Bad Request: {\"errors\":\"one\"}",
-        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: {\"other\":[1],\"error\":\"\"}",
-        "400|[\"x\"]|||400 Bad Request: [\"x\"]"})
+        "400|{\"error\":5}|||400 Bad Request: {\\\"error\\\":5}",
+        "400|{\"errors\":\"one\"}|||400 Bad Request: {\\\"errors\\\":\\\"one\\\"}",
+        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: {\\\"other\\\":[1],\\\"error\\\":\\\"\\\"}",
+        "400|[\"x\"]|||400 Bad Request: [\\\"x\\\"]"})
     void vaultsRefusals_FailWithItsErrors_OrItsBody(int status, String body, String errors, String unused, String message) {
         try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
             t.vault().then(status, body);

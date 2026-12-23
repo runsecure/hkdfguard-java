@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.cache;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -56,7 +57,7 @@ public final class SecretValueSink {
     public synchronized void setKeyBytes(String key, byte[] plaintext) {
         try {
             if (!RemoteSecretCache.isValidKey(key))
-                throw new IllegalArgumentException("'" + key + "' isn't a key: 1-" + RemoteSecretCache.MAX_KEY_LENGTH
+                throw new IllegalArgumentException("'" + LogText.quote(key) + "' isn't a key: 1-" + RemoteSecretCache.MAX_KEY_LENGTH
                         + " printable ASCII characters other than space, '!' and '#'.");
 
             set(secretEntryName + RemoteSecretCache.KEY_SEPARATOR + RemoteSecretCache.entryName(key), plaintext);

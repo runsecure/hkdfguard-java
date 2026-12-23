@@ -173,6 +173,21 @@ class CacheMetricsAndLoggerTest {
         assertTrue(logger.entries().isEmpty());
     }
 
+    /** Security review I-2: turning sensitive logging on is a warning; off, information. */
+    @Test
+    void sensitiveLoggingChanged_WarnsWhenTurnedOn() {
+        var on = new RecordingLogger();
+        HkdfGuardLog.sensitiveLoggingChanged(on, "HkdfGuard", true);
+        var entry = single(on);
+        assertEquals(Level.WARN, entry.level());
+        assertEquals(HkdfGuardLog.SENSITIVE_LOGGING_CHANGED, entry.eventId());
+        assertTrue(entry.message().contains("turned on for HkdfGuard"), entry.message());
+
+        var off = new RecordingLogger();
+        HkdfGuardLog.sensitiveLoggingChanged(off, "HkdfGuard", false);
+        assertEquals(Level.INFO, single(off).level());
+    }
+
     @Test
     void logMessages_WithANullLogger_DoNothing() {
         assertDoesNotThrow(() -> HkdfGuardLog.ephemeralKeyRotationStarted(null, 1, "spent"));

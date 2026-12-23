@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.EphemeralKeyStorage;
 import io.github.runsecure.hkdfguard.abstractions.ServiceNames;
@@ -355,12 +356,12 @@ public final class HkdfGuardOptions {
                 known.put(normalize(field), field);
             for (var entry : map.entrySet()) {
                 if (!(entry.getKey() instanceof String key))
-                    throw new IllegalArgumentException(where + " has a key that is not a string: " + entry.getKey() + ".");
+                    throw new IllegalArgumentException(where + " has a key that is not a string: " + quoted(entry.getKey()) + ".");
                 var name = known.get(normalize(key));
                 if (name == null)
-                    throw new IllegalArgumentException(where + " has an unknown key '" + key + "'. Known keys: " + String.join(", ", fields) + ".");
+                    throw new IllegalArgumentException(where + " has an unknown key '" + quoted(key) + "'. Known keys: " + String.join(", ", fields) + ".");
                 if (values.containsKey(name))
-                    throw new IllegalArgumentException(where + " gives '" + name + "' more than once.");
+                    throw new IllegalArgumentException(where + " gives '" + quoted(name) + "' more than once.");
                 values.put(name, entry.getValue());
             }
         }
@@ -464,7 +465,7 @@ public final class HkdfGuardOptions {
     }
 
     private static String describe(Object value) {
-        return value instanceof String text ? "'" + text + "'" : value + " (" + typeName(value) + ")";
+        return value instanceof String text ? "'" + quoted(text) + "'" : quoted(value) + " (" + typeName(value) + ")";
     }
 
     // --- Object --------------------------------------------------------------------------------
@@ -494,5 +495,10 @@ public final class HkdfGuardOptions {
                 + ", ephemeralKeyRotationHours=" + ephemeralKeyRotationHours
                 + ", disableEphemeralKeyRotation=" + disableEphemeralKeyRotation + ", ephemeralKeyRetentionHours=" + ephemeralKeyRetentionHours
                 + ", keyFiles=" + keyFiles + ", ephemeralKeys=" + ephemeralKeys + "]";
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

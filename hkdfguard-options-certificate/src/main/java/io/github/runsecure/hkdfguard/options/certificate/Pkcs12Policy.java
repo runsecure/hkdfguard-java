@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +76,7 @@ final class Pkcs12Policy {
             throw e;
         } catch (RuntimeException e) {
             // Der's IllegalArgumentException, or a structure with a part missing.
-            throw new CryptographicException("'" + path + "' isn't a PKCS#12 file whose protection can be checked: it isn't PKCS#12, or isn't DER-encoded ("
+            throw new CryptographicException("'" + quoted(path) + "' isn't a PKCS#12 file whose protection can be checked: it isn't PKCS#12, or isn't DER-encoded ("
                     + REEXPORT + ").", e);
         }
     }
@@ -175,7 +176,7 @@ final class Pkcs12Policy {
     }
 
     private static CryptographicException refused(String path, String why) {
-        return new CryptographicException("The PKCS#12 file '" + path + "' isn't accepted: " + why + ". " + Character.toUpperCase(REEXPORT.charAt(0))
+        return new CryptographicException("The PKCS#12 file '" + quoted(path) + "' isn't accepted: " + why + ". " + Character.toUpperCase(REEXPORT.charAt(0))
                 + REEXPORT.substring(1) + ".");
     }
 
@@ -228,5 +229,10 @@ final class Pkcs12Policy {
         for (var i = 0; i < value.length(); i++)
             result = (result << 8) | (value.buffer()[value.offset() + i] & 0xFF);
         return result;
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

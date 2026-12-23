@@ -243,30 +243,34 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
     }
 
     private Map<String, String> readResponse(String path, int status, InputStream stream, List<SecretRequest> requests) throws IOException {
-        try (var body = ResponseBody.read(stream)) {
-            if (status >= 200 && status < 300)
+        if (status >= 200 && status < 300) {
+            try (var body = ResponseBody.read(stream)) {
                 return protectValues(body.buffer(), body.length(), requests);
-
-            // An error response holds no secret: read whole, as Vault's error list.
-            var errors = VaultHttp.readErrors(body.buffer(), body.length());
-
-            // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version
-            // 2 secret whose latest version is deleted, with its metadata and none. A 404 naming an
-            // error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is
-            // one warning that the path is invalid for a versioned engine: the engine is KV version
-            // 2, read as version 1, and every secret would otherwise be missing.
-            if (status == 404 && errors != null && errors.isEmpty()) {
-                var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(body.buffer(), 0, body.length()), "warnings"));
-                if (mismatch != null)
-                    throw new VaultRequestException("Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
-                            + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2."
-                            + " Vault warned: " + LogText.quote(mismatch, 512), status);
-                return Map.of();
             }
-
-            var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
-            throw new VaultRequestException("Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status) + detail, status);
         }
+
+        // An error response holds no secret, and its status decides whether the read is retried, so
+        // it is never refused for its size: up to ErrorResponseBody.MAX_BODY_LENGTH is read as
+        // Vault's error list, and a longer one - a proxy's page - is a failure without detail.
+        var bytes = stream.readNBytes(ErrorResponseBody.MAX_BODY_LENGTH);
+        var errors = stream.read() < 0 ? VaultHttp.readErrors(bytes, bytes.length) : null;
+
+        // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version
+        // 2 secret whose latest version is deleted, with its metadata and none. A 404 naming an
+        // error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is
+        // one warning that the path is invalid for a versioned engine: the engine is KV version
+        // 2, read as version 1, and every secret would otherwise be missing.
+        if (status == 404 && errors != null && errors.isEmpty()) {
+            var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
+            if (mismatch != null)
+                throw new VaultRequestException("Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
+                        + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2."
+                        + " Vault warned: " + LogText.quote(mismatch, 512), status);
+            return Map.of();
+        }
+
+        var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
+        throw new VaultRequestException("Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status) + detail, status);
     }
 
     // The warning Vault gives for a KV version 1 read of a KV version 2 engine, or null.

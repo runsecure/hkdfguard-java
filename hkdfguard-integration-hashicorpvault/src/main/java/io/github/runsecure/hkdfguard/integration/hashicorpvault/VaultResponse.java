@@ -28,15 +28,17 @@ public record VaultResponse<T>(
         VaultResponseAuth auth,
         VaultResponseWrapInfo wrapInfo) {
     /**
-     * The response without its contents: data is what a secret engine returned - a KV secret's
-     * values, a transit plaintext, generated credentials - so only whether there is any is said,
-     * and a response can be logged. The tokens in auth and wrapInfo are held protected, and show as
-     * that.
+     * The response without its contents, so it can be logged: data is what a secret engine
+     * returned - a KV secret's values, a transit plaintext, generated credentials - and warnings is
+     * text Vault sent, which can quote the request, so only whether there are any, and how many, is
+     * said. auth and wrapInfo say only whether they are there: their tokens, accessors and entity id
+     * are for revoking and looking up, not for a log.
      */
     @Override
     public String toString() {
         return "VaultResponse[requestId=" + requestId + ", leaseId=" + leaseId + ", leaseDuration=" + leaseDuration
-                + ", renewable=" + renewable + ", data=" + (data == null ? "null" : "(not shown)") + ", warnings=" + warnings
-                + ", auth=" + auth + ", wrapInfo=" + wrapInfo + "]";
+                + ", renewable=" + renewable + ", data=" + (data == null ? "null" : "(not shown)")
+                + ", warnings=" + (warnings == null ? "null" : warnings.size() + " (not shown)")
+                + ", auth=" + (auth == null ? "null" : "(not shown)") + ", wrapInfo=" + (wrapInfo == null ? "null" : "(not shown)") + "]";
     }
 }

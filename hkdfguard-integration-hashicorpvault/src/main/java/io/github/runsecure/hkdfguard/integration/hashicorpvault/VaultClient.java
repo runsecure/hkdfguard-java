@@ -1,6 +1,9 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -161,7 +164,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             checkRedirectOrigin(origin, options);
         var ns = options.namespace();
         if (ns != null && !ns.isEmpty() && !isValidNamespace(ns))
-            throw new IllegalArgumentException("The namespace '" + ns + "' contains non-printable characters.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(ns) + "' contains non-printable characters.");
         var supplied = options.httpClient();
         if (supplied != null && VaultHttp.followsRedirects(supplied))
             throw new IllegalArgumentException("The HttpClient follows redirects, which would send the Vault token wherever they point. "
@@ -278,7 +281,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     public void setNamespace(String ns) {
         Objects.requireNonNull(ns, "ns");
         if (!ns.isEmpty() && !isValidNamespace(ns))
-            throw new IllegalArgumentException("The namespace '" + ns + "' contains non-printable characters.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(ns) + "' contains non-printable characters.");
         update(m -> m.withNamespace(ns.isEmpty() ? null : ns));
     }
 
@@ -692,6 +695,9 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * @throws IllegalArgumentException path holds a "." or ".." segment, '?', '#', '%', '\', a
      *                                  space or a control character
      */
+    // ASCII characters java.net.URI refuses in a path.
+    private static final String NOT_IN_A_URL = "\"<>[]^`{|}";
+
     static String v1Path(String path) {
         checkGenericPath(path);
         if (path.startsWith("/v1/"))
@@ -704,14 +710,16 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     }
 
     // A path sent as given must name what it says: no segment that walks elsewhere, nothing that
-    // starts a query or fragment, no encoding that could hide either.
+    // starts a query or fragment, no encoding that could hide either. Nor anything a URL can't hold
+    // unescaped, so the request fails here, at once, and not later with a message quoting the URL.
     private static void checkGenericPath(String path) {
         for (var i = 0; i < path.length(); i++) {
             var c = path.charAt(i);
-            if (c == '?' || c == '#' || c == '%' || c == '\\' || c <= ' ' || c == 0x7F)
+            var spaceOrControl = c <= ' ' || c == 0x7F || Character.isSpaceChar(c) || Character.isISOControl(c);
+            if (c == '?' || c == '#' || c == '%' || c == '\\' || spaceOrControl || NOT_IN_A_URL.indexOf(c) >= 0)
                 throw new IllegalArgumentException("The Vault path '" + VaultResponseException.quote(path, 256)
-                        + "' holds '" + (c <= ' ' || c == 0x7F ? "a space or control character" : String.valueOf(c))
-                        + "', which would change what the request reaches.");
+                        + "' holds '" + (spaceOrControl ? "a space or control character" : String.valueOf(c))
+                        + "', which would change what the request reaches, or can't be sent unescaped.");
         }
         var start = 0;
         while (start <= path.length()) {
@@ -802,7 +810,14 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         if (closed.get())
             throw new IllegalStateException("This Vault client has been closed.");
 
-        var uri = URI.create(baseAddress + path + queryString(query));
+        URI uri;
+        try {
+            uri = URI.create(baseAddress + path + queryString(query));
+        } catch (IllegalArgumentException e) {
+            // Its message quotes the whole URL, query values included: neither it nor e is kept.
+            throw new IllegalArgumentException("The request to Vault path '" + VaultResponseException.quote(path, 256)
+                    + "' isn't a valid URL: a path segment or query parameter holds a character that can't be sent.");
+        }
         var timedOut = "Vault didn't answer " + method + " " + path + " within " + options.requestTimeout() + ".";
 
         var limiter = options.rateLimiter();
@@ -953,7 +968,11 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                 throw new DeadlineExceeded(timedOut);
 
             logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} {} failed ({}); retry {} of {} in {}.", method, path,
-                    failure != null ? failure.toString() : status + VaultHttp.reasonPhrase(status), attempt + 1, retry.retryMax(), delay);
+                    failure == null ? status + VaultHttp.reasonPhrase(status)
+                            // A transport failure's message can name hosts, addresses and proxies: only
+                            // with sensitive logging on, as for every other logged exception.
+                            : HkdfGuardTelemetry.isAnySensitiveLoggingEnabled() ? failure.toString() : RedactedException.describe(failure),
+                    attempt + 1, retry.retryMax(), delay);
             Thread.sleep(delay);
         }
     }

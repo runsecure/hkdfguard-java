@@ -217,8 +217,10 @@ try {
 Four things the generated methods do for you, each of which the .NET client does not (yet):
 
 - **Credentials in a request are `char[]`.** A request model holds what a login proves itself with
-  (`password`, `secret_id`, `jwt`, `token` and the like), a token named in a body, an OIDC
-  callback's `code`, a new token's chosen `id` and transit's `plaintext` as `char[]`. The model
+  (`signature`, `totp`, AWS's `nonce` and the like), any member of any request named `password`,
+  `secret_id`, `jwt` or `token`, an OIDC callback's `code`, a new token's chosen `id`, transit's
+  `plaintext` and a transit key's restore `backup` as `char[]`. The generator's tests fail if a
+  request member with one of those four names is ever generated as a `String`. The model
   keeps your array, not a copy, and writes it straight into the request body, which is zeroed once
   sent - so the secret never becomes a `String` here. Zero your array after the call. Each such
   member also has a `String` setter, for a secret that is a `String` already.

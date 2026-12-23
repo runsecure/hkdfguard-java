@@ -8,6 +8,8 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * One component's telemetry surface: a {@link Tracer} and {@link Meter} sharing that component's
@@ -23,6 +25,7 @@ public final class ComponentTelemetry {
     // OpenTelemetry's own names for a recorded exception, so a redacted one is found the same way.
     private static final String EXCEPTION_EVENT = "exception";
     private static final AttributeKey<String> EXCEPTION_TYPE = AttributeKey.stringKey("exception.type");
+    private static final Logger LOGGER = LoggerFactory.getLogger(ComponentTelemetry.class);
 
     private final String sourceName;
     private final ComponentTelemetry sharedFlagOwner;
@@ -76,12 +79,23 @@ public final class ComponentTelemetry {
         return sharedFlagOwner != null ? sharedFlagOwner.isSensitiveLoggingEnabled() : sensitiveLoggingEnabled;
     }
 
-    /** See {@link #isSensitiveLoggingEnabled()}. */
+    /**
+     * See {@link #isSensitiveLoggingEnabled()}. The components are static and this is public, so
+     * any code in the process can call it: each change is logged
+     * ({@link HkdfGuardLog#SENSITIVE_LOGGING_CHANGED}, a warning when turned on), so one that
+     * wasn't expected shows. Setting the value it already has logs nothing.
+     */
     public void setSensitiveLoggingEnabled(boolean enabled) {
-        if (sharedFlagOwner != null)
+        if (sharedFlagOwner != null) {
             sharedFlagOwner.setSensitiveLoggingEnabled(enabled);
-        else
+            return;
+        }
+        synchronized (this) {
+            if (sensitiveLoggingEnabled == enabled)
+                return;
             sensitiveLoggingEnabled = enabled;
+        }
+        HkdfGuardLog.sensitiveLoggingChanged(LOGGER, sourceName, enabled);
     }
 
     /**

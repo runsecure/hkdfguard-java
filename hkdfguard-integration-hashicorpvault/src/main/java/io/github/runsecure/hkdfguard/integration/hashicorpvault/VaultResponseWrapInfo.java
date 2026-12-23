@@ -20,4 +20,13 @@ public record VaultResponseWrapInfo(
         OffsetDateTime creationTime,
         String creationPath,
         String wrappedAccessor) {
+    /**
+     * The wrapping token's lifetime and where it was made, so it can be logged: not the token or
+     * either accessor, which identify it.
+     */
+    @Override
+    public String toString() {
+        return "VaultResponseWrapInfo[token=" + (token == null ? "null" : "(not shown)") + ", ttl=" + ttl + ", creationTime=" + creationTime
+                + ", creationPath=" + creationPath + "]";
+    }
 }

@@ -180,10 +180,14 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   its causes' types, and a span gets only `exception.type`. Messages can quote secret names, file
   paths and what a remote service answered. `setSensitiveLoggingEnabled(true)` on any
   `HkdfGuardTelemetry` component logs exceptions whole. Exceptions thrown to your code are
-  unchanged. Names and server text quoted in
-  messages are cut to 128 characters (`LogText.quote`) with control and invisible characters
-  replaced by `?`; `VaultResponse.toString()` omits `data`, and `JsonValue.toString()` says only
-  what kind of value it is - use `toJson()` for its text.
+  unchanged. Names, paths, configuration values, certificate subjects and server text quoted in
+  messages go through `LogText.quote`: cut to a fixed length (128 characters for a name or path;
+  Vault's error list, which `errors()` keeps whole, up to 2,048), with control, formatting,
+  line-separator and invisible characters (non-ASCII spaces, combining marks, Hangul fillers)
+  replaced by `?`, and `'`, `"` and `` ` `` escaped with a backslash so quoted text can't close its
+  quotes. `VaultResponse.toString()` omits `data`, Vault's warnings, and its `auth` and
+  `wrapInfo` (tokens, accessors, entity id), and `JsonValue.toString()` says only what kind of
+  value it is - use `toJson()` for its text.
 - **Memory hygiene**: the JVM has no pinned or stack allocation for arrays, so zeroing erases the
   live copy of a secret but not copies a compacting GC may have left. Where .NET says "pinned",
   Java means "zeroed on close". Key files' and native ephemeral keys' DEKs never reach the JVM, so
@@ -195,7 +199,9 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   attachment and the JVM's attach and JDWP channels, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
   with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. The ids
-  are .NET's, plus event 11, `BackgroundTaskTerminated`, which is Java's own. Events 15-19 come
+  are .NET's, plus two of Java's own: event 11, `BackgroundTaskTerminated`, and event 20,
+  `SensitiveLoggingChanged` - a warning whenever sensitive logging is turned on, information when
+  it is turned off, since any code in the process can call `setSensitiveLoggingEnabled`. Events 15-19 come
   from native keys: `NativeKeyAccessSuspended` (critical) and `NativeKeyAccessResumed` as the
   library suspends and resumes a key, `NativeEncryptionLimitReached`, `NativeKeyRotationRequired`
   (critical, a native key past the policy's `encrypt_max_age_seconds`) and `NativePayloadExpired`

@@ -118,11 +118,27 @@ class VaultDisclosureTest {
         var text = response.toString();
 
         assertEquals("VaultResponse[requestId=req-1, leaseId=lease-1, leaseDuration=60, renewable=true, data=(not shown), "
-                + "warnings=[a warning], auth=null, wrapInfo=null]", text);
+                + "warnings=1 (not shown), auth=null, wrapInfo=null]", text);
         assertFalse(text.contains("s3cr3t"));
         assertFalse(text.contains("password"));
         assertTrue(new VaultResponse<>("req-2", null, 0, false, null, List.of(), null, null).toString().contains("data=null"));
         // A model, or a String a caller chose to read data as, is left out the same way.
         assertFalse(new VaultResponse<>("req-3", null, 0, false, "s3cr3t-pw", List.of(), null, null).toString().contains("s3cr3t"));
+    }
+
+    /** Security review I-13: accessors, the entity id, metadata and Vault's warnings stay out. */
+    @Test
+    void aResponsesToString_LeavesItsAuthAndWarningsOut() {
+        var auth = new VaultResponseAuth(new StaticVaultToken("client-token"), "accessor-1", List.of("default"), List.of(), List.of(),
+                Map.of("role", "meta-1"), false, "entity-1", 60, true, null);
+        var wrap = new VaultResponseWrapInfo(new StaticVaultToken("wrap-token"), "accessor-2", 30, null, "sys/wrapping/wrap", "accessor-3");
+        var response = new VaultResponse<>("req-1", null, 0, false, null, List.of("echoed s3cr3t-pw"), auth, wrap);
+
+        var text = response + " " + auth + " " + wrap;
+
+        for (var hidden : List.of("client-token", "wrap-token", "accessor-", "entity-1", "meta-1", "s3cr3t"))
+            assertFalse(text.contains(hidden), hidden + " in " + text);
+        assertTrue(text.contains("auth=(not shown)") && text.contains("wrapInfo=(not shown)"), text);
+        assertTrue(auth.toString().contains("policies=[default]"), auth.toString());
     }
 }

@@ -23,6 +23,14 @@ public final class LogText {
      * text's first maxLength characters, each control, line-separator, formatting (bidirectional
      * overrides, zero-width characters), unassigned, private-use or unpaired-surrogate character
      * replaced by '?', and followed by how long text is when it was cut. "null" for null.
+     * <p>
+     * So are the characters that show as nothing or as a space without being one - every space but
+     * U+0020 (non-breaking, ideographic and the like), the combining marks, which draw over what is
+     * before them, and the Hangul fillers and braille blank. The characters that would let text end
+     * the quotes it is put in - {@code '}, {@code "} and {@code `} - are kept, each after a
+     * backslash, so quoted text can't close its quotes and pose as another {@code key=value} field.
+     * {@code =} itself is kept as it is - every distinguished name has it - and so is a backslash:
+     * every Windows path has them.
      *
      * @throws IllegalArgumentException maxLength is negative
      */
@@ -43,6 +51,8 @@ public final class LogText {
             i += Character.charCount(codePoint);
             if (isUnsafe(codePoint))
                 quoted.append('?');
+            else if (codePoint == '\'' || codePoint == '"' || codePoint == '`')
+                quoted.append('\\').append((char) codePoint);
             else
                 quoted.appendCodePoint(codePoint);
         }
@@ -52,10 +62,16 @@ public final class LogText {
     }
 
     private static boolean isUnsafe(int codePoint) {
-        return switch (Character.getType(codePoint)) {
-            case Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR,
-                    Character.SURROGATE, Character.PRIVATE_USE, Character.UNASSIGNED -> true;
-            default -> false;
+        return switch (codePoint) {
+            case ' ' -> false;
+            // Hangul choseong and jungseong fillers, Hangul filler, halfwidth Hangul filler, braille blank.
+            case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800 -> true;
+            default -> switch (Character.getType(codePoint)) {
+                case Character.CONTROL, Character.FORMAT, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR,
+                        Character.SPACE_SEPARATOR, Character.NON_SPACING_MARK, Character.ENCLOSING_MARK,
+                        Character.COMBINING_SPACING_MARK, Character.SURROGATE, Character.PRIVATE_USE, Character.UNASSIGNED -> true;
+                default -> false;
+            };
         };
     }
 }

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
 import java.io.Serial;
@@ -80,26 +81,16 @@ public final class VaultResponseException extends VaultRequestException {
     // whole body stays in rawResponseBytes.
     private static String excerpt(byte[] raw) {
         var text = new String(raw, 0, Math.min(raw.length, MAX_QUOTED_LENGTH * 4), StandardCharsets.UTF_8);
-        var quoted = sanitized(text, MAX_QUOTED_LENGTH);
-        return text.length() > MAX_QUOTED_LENGTH || raw.length > MAX_QUOTED_LENGTH * 4 ? quoted + "... (" + raw.length + " bytes)" : quoted;
+        if (text.length() <= MAX_QUOTED_LENGTH && raw.length <= MAX_QUOTED_LENGTH * 4)
+            return LogText.quote(text, MAX_QUOTED_LENGTH);
+        // Cut: said in bytes, the body's own length, rather than the decoded excerpt's characters.
+        return LogText.quote(text.substring(0, Math.min(text.length(), MAX_QUOTED_LENGTH)), MAX_QUOTED_LENGTH) + "... (" + raw.length + " bytes)";
     }
 
-    // text for a message: at most maxLength characters, and marked when cut.
+    // text for a message: at most maxLength characters, marked when cut, with every character that
+    // could forge or hide a log line replaced (LogText.quote).
     static String quote(String text, int maxLength) {
-        var quoted = sanitized(text, maxLength);
-        return text.length() > maxLength ? quoted + "... (" + text.length() + " characters)" : quoted;
-    }
-
-    // text's first maxLength characters, with control characters - which could forge log lines -
-    // replaced by spaces.
-    private static String sanitized(String text, int maxLength) {
-        var length = Math.min(text.length(), maxLength);
-        var quoted = new StringBuilder(length);
-        for (var i = 0; i < length; i++) {
-            var c = text.charAt(i);
-            quoted.append(Character.isISOControl(c) ? ' ' : c);
-        }
-        return quoted.toString();
+        return LogText.quote(text, maxLength);
     }
 
     private static List<String> readErrors(byte[] body, int length) {

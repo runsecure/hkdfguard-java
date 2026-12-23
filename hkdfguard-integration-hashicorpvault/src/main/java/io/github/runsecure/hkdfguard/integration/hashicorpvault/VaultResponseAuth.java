@@ -33,4 +33,14 @@ public record VaultResponseAuth(
         long leaseDuration,
         boolean renewable,
         VaultMfaRequirement mfaRequirement) {
+    /**
+     * The token's policies and lifetime, so it can be logged: not the token, its accessor, the
+     * entity id or the auth method's metadata, which identify it or the caller.
+     */
+    @Override
+    public String toString() {
+        return "VaultResponseAuth[clientToken=" + (clientToken == null ? "null" : "(not shown)") + ", policies=" + policies
+                + ", orphan=" + orphan + ", leaseDuration=" + leaseDuration + ", renewable=" + renewable
+                + ", mfaRequired=" + (mfaRequirement != null) + "]";
+    }
 }

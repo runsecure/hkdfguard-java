@@ -138,6 +138,21 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         }
     }
 
+    /**
+     * Security review I-14: an error response is judged by its status, whatever its size - a proxy's
+     * large error page fails as that status, and is retried, not refused as invalid secret data.
+     */
+    @Test
+    void aLargeErrorResponse_FailsAsItsStatus_AndIsRetried() {
+        vault.answer = new Answer(503, "x".repeat(2 * 1024 * 1024));
+        try (var writer = createWriter(protector, List.of("item"))) {
+            var e = assertPullFails(VaultRequestException.class, writer);
+
+            assertEquals(503, e.statusCode());
+            assertTrue(vault.reads().size() > 1, vault.reads().toString());
+        }
+    }
+
     @Test
     void kvVersion1_IsReadAtTheMountPath() {
         try (var v1 = new FakeVault("kv", VaultKvVersion.V1, "");

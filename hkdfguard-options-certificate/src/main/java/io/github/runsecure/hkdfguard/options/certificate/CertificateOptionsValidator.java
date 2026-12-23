@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -145,14 +146,14 @@ public final class CertificateOptionsValidator {
         try {
             new X500Principal(subject);
         } catch (IllegalArgumentException e) {
-            failures.add(source + ".Subject must be a distinguished name, e.g. \"CN=api.example.com, O=Contoso\", not '" + subject + "'.");
+            failures.add(source + ".Subject must be a distinguished name, e.g. \"CN=api.example.com, O=Contoso\", not '" + quoted(subject) + "'.");
         }
     }
 
     private void validateLinux(LinuxOpenSslProviderOptions linux, boolean requirePrivateKey, List<String> failures) {
         var provider = linux.getProvider();
         if (provider == null || provider.isEmpty() || !provider.chars().allMatch(c -> isAsciiLetterOrDigit(c) || c == '-' || c == '_'))
-            failures.add("Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '" + provider + "'.");
+            failures.add("Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '" + quoted(provider) + "'.");
         if (requirePrivateKey && (linux.getKeyUri() == null || linux.getKeyUri().isBlank()))
             failures.add("Linux.KeyUri is required: the key as the provider names it, e.g. \"handle:0x81000001\".");
         validatePath("Linux.CertificateFile", linux.getCertificateFile(), failures);
@@ -182,7 +183,7 @@ public final class CertificateOptionsValidator {
         if (path == null || path.isBlank())
             failures.add(what + " is required.");
         else if (!isAbsolute(path))
-            failures.add(what + " must be an absolute path, not '" + path + "'.");
+            failures.add(what + " must be an absolute path, not '" + quoted(path) + "'.");
     }
 
     /** Whether path is fully qualified on this operating system: "C:\x" or "\\server\share" on Windows, "/x" elsewhere. */
@@ -196,5 +197,10 @@ public final class CertificateOptionsValidator {
 
     private static boolean isAsciiLetterOrDigit(int c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

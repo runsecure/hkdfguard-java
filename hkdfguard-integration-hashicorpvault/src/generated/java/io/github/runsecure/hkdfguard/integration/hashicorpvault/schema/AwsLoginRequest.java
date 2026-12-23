@@ -14,7 +14,7 @@ public final class AwsLoginRequest implements VaultModel {
     private char[] iamRequestHeaders;
     private String iamRequestUrl;
     private String identity;
-    private String nonce;
+    private char[] nonce;
     private String pkcs7;
     private String role;
     private char[] signature;
@@ -141,20 +141,35 @@ public final class AwsLoginRequest implements VaultModel {
     /**
      * The nonce to be used for subsequent login requests when auth_type is ec2. If this parameter is not specified at all and if reauthentication is allowed, then the backend will generate a random nonce, attaches it to the instance's identity access list entry and returns the nonce back as part of auth metadata. This value should be used with further login requests, to establish client authenticity. Clients can choose to set a custom nonce if preferred, in which case, it is recommended that clients provide a strong nonce. If a nonce is provided but with an empty value, it indicates intent to disable reauthentication. Note that, when 'disallow_reauthentication' option is enabled on either the role or the role tag, the 'nonce' holds no significance.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getNonce() {
+    public char[] getNonce() {
         return nonce;
     }
 
     /**
      * The nonce to be used for subsequent login requests when auth_type is ec2. If this parameter is not specified at all and if reauthentication is allowed, then the backend will generate a random nonce, attaches it to the instance's identity access list entry and returns the nonce back as part of auth metadata. This value should be used with further login requests, to establish client authenticity. Clients can choose to set a custom nonce if preferred, in which case, it is recommended that clients provide a strong nonce. If a nonce is provided but with an empty value, it indicates intent to disable reauthentication. Note that, when 'disallow_reauthentication' option is enabled on either the role or the role tag, the 'nonce' holds no significance.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AwsLoginRequest setNonce(char[] value) {
+        this.nonce = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setNonce(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AwsLoginRequest setNonce(String value) {
-        this.nonce = value;
+        this.nonce = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -273,7 +288,7 @@ public final class AwsLoginRequest implements VaultModel {
         model.iamRequestHeaders = json.member("iam_request_headers").readChars();
         model.iamRequestUrl = json.member("iam_request_url").readString();
         model.identity = json.member("identity").readString();
-        model.nonce = json.member("nonce").readString();
+        model.nonce = json.member("nonce").readChars();
         model.pkcs7 = json.member("pkcs7").readString();
         model.role = json.member("role").readString();
         model.signature = json.member("signature").readChars();

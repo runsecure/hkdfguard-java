@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
@@ -326,13 +327,13 @@ public final class CertificateOptionsLoader {
     // refused, before anything is allocated, when no password is that long.
     private static int passwordBufferLength(String passwordName, int maxLength) {
         if (maxLength < 0 || maxLength > MAX_PASSWORD_LENGTH)
-            throw new CryptographicException("The password source says the secret '" + passwordName + "' may be " + maxLength
+            throw new CryptographicException("The password source says the secret '" + quoted(passwordName) + "' may be " + maxLength
                     + " chars long; a password of at most " + MAX_PASSWORD_LENGTH + " is accepted.");
         return maxLength;
     }
 
     private static NoSuchElementException missingPassword(String passwordName) {
-        return new NoSuchElementException("The password source holds no secret named '" + passwordName + "'.");
+        return new NoSuchElementException("The password source holds no secret named '" + quoted(passwordName) + "'.");
     }
 
     private static Throwable unwrap(Throwable failure) {
@@ -367,9 +368,9 @@ public final class CertificateOptionsLoader {
         try {
             var leaf = certificate.getCertificate();
             if (require && !certificate.hasPrivateKey())
-                throw new IllegalStateException("The certificate '" + leaf.getSubjectX500Principal() + "' has no private key.");
+                throw new IllegalStateException("The certificate '" + quoted(leaf.getSubjectX500Principal()) + "' has no private key.");
             if (!isValidNow(leaf))
-                throw new IllegalStateException("The certificate '" + leaf.getSubjectX500Principal() + "' is valid from "
+                throw new IllegalStateException("The certificate '" + quoted(leaf.getSubjectX500Principal()) + "' is valid from "
                         + UNIVERSAL.format(leaf.getNotBefore().toInstant()) + " to " + UNIVERSAL.format(leaf.getNotAfter().toInstant()) + ", not now.");
             return certificate;
         } catch (RuntimeException e) {
@@ -404,8 +405,8 @@ public final class CertificateOptionsLoader {
                     .orElse(null);
             if (chosen == null)
                 throw new IllegalStateException(named.isEmpty()
-                        ? where + " holds no certificate whose subject is '" + store.getSubject() + "'."
-                        : where + "'s " + named.size() + " certificate(s) whose subject is '" + store.getSubject() + "' are all "
+                        ? where + " holds no certificate whose subject is '" + quoted(store.getSubject()) + "'."
+                        : where + "'s " + named.size() + " certificate(s) whose subject is '" + quoted(store.getSubject()) + "' are all "
                                 + (requirePrivateKey ? "expired, not yet valid, or without a private key." : "expired or not yet valid."));
 
             // Only the chosen one's key, and only when it is required: on Windows a handle to the key
@@ -436,7 +437,7 @@ public final class CertificateOptionsLoader {
         try {
             var key = PemKeys.read(pem, file.getPasswordSecretName() == null ? null : password, file.getKeyPath());
             if (!PemKeys.matches(key, certificates.get(0).getPublicKey()))
-                throw new CryptographicException("The private key in '" + file.getKeyPath() + "' isn't the key of the certificate in '" + file.getPath() + "'.");
+                throw new CryptographicException("The private key in '" + quoted(file.getKeyPath()) + "' isn't the key of the certificate in '" + quoted(file.getPath()) + "'.");
             return new LoadedCertificate(certificates.get(0), certificates, key);
         } finally {
             ArrayUtility.zeroMemory(pem);
@@ -467,21 +468,21 @@ public final class CertificateOptionsLoader {
                     firstCertificate = alias;
             }
             if (keyEntries.size() > 1)
-                throw new CryptographicException("The PKCS#12 file '" + path + "' holds " + keyEntries.size()
+                throw new CryptographicException("The PKCS#12 file '" + quoted(path) + "' holds " + keyEntries.size()
                         + " private keys, so which certificate is meant isn't clear: export the one certificate, with its key and chain, on its own.");
             var chosen = keyEntries.isEmpty() ? firstCertificate : keyEntries.get(0);
             if (chosen == null)
-                throw new CryptographicException("The PKCS#12 file '" + path + "' holds no certificate.");
+                throw new CryptographicException("The PKCS#12 file '" + quoted(path) + "' holds no certificate.");
 
             var key = requirePrivateKey && keyStore.isKeyEntry(chosen) && keyStore.getKey(chosen, pfxPassword) instanceof PrivateKey privateKey
                     ? privateKey
                     : null;
             var leaf = (X509Certificate) keyStore.getCertificate(chosen);
             if (key != null && !PemKeys.matches(key, leaf.getPublicKey()))
-                throw new CryptographicException("The private key in the PKCS#12 file '" + path + "' isn't the key of the certificate stored with it.");
+                throw new CryptographicException("The private key in the PKCS#12 file '" + quoted(path) + "' isn't the key of the certificate stored with it.");
             return new LoadedCertificate(leaf, chain(keyStore.getCertificateChain(chosen)), key);
         } catch (IOException | GeneralSecurityException e) {
-            throw new CryptographicException("The PKCS#12 file '" + path + "' couldn't be opened: its password is wrong, or it isn't PKCS#12.", e);
+            throw new CryptographicException("The PKCS#12 file '" + quoted(path) + "' couldn't be opened: its password is wrong, or it isn't PKCS#12.", e);
         } finally {
             ArrayUtility.zeroMemory(contents);
         }
@@ -507,10 +508,10 @@ public final class CertificateOptionsLoader {
                     certificates.add(x509);
             }
             if (certificates.isEmpty())
-                throw new CryptographicException("'" + path + "' holds no certificate.");
+                throw new CryptographicException("'" + quoted(path) + "' holds no certificate.");
             return certificates;
         } catch (CertificateException e) {
-            throw new CryptographicException("'" + path + "' isn't a PEM certificate.", e);
+            throw new CryptographicException("'" + quoted(path) + "' isn't a PEM certificate.", e);
         }
     }
 
@@ -539,5 +540,10 @@ public final class CertificateOptionsLoader {
         var keyStore = KeyStore.getInstance(Objects.requireNonNull(type));
         keyStore.load(null, null);
         return keyStore;
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

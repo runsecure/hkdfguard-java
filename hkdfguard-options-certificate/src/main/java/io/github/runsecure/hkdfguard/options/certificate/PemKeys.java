@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import java.io.IOException;
@@ -93,11 +94,11 @@ final class PemKeys {
             if (otherDer != null) {
                 ArrayUtility.zeroMemory(otherDer);
                 throw new CryptographicException(password == null
-                        ? "The key in '" + path + "' is encrypted, but no File.PasswordSecretName names its password."
-                        : "The key in '" + path + "' isn't encrypted, but File.PasswordSecretName names a password: encrypt it as PKCS#8 "
+                        ? "The key in '" + quoted(path) + "' is encrypted, but no File.PasswordSecretName names its password."
+                        : "The key in '" + quoted(path) + "' isn't encrypted, but File.PasswordSecretName names a password: encrypt it as PKCS#8 "
                                 + "(openssl pkcs8 -topk8 -v2 aes-256-cbc), or unset the password and set File.AllowUnprotectedPrivateKey.");
             }
-            throw new CryptographicException("'" + path + "' holds no PEM \"" + label + "\" block: the key must be PKCS#8"
+            throw new CryptographicException("'" + quoted(path) + "' holds no PEM \"" + label + "\" block: the key must be PKCS#8"
                     + (password == null ? "" : ", encrypted") + " (convert a PKCS#1 or SEC1 key with openssl pkcs8 -topk8).");
         }
 
@@ -182,7 +183,7 @@ final class PemKeys {
         try {
             info = new EncryptedPrivateKeyInfo(der);
         } catch (IOException e) {
-            throw new CryptographicException("The key in '" + path + "' isn't an encrypted PKCS#8 key.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' isn't an encrypted PKCS#8 key.", e);
         }
 
         // PBES2 names its key derivation and cipher in its parameters: the JDK's cipher name for them
@@ -193,7 +194,7 @@ final class PemKeys {
         if (parameters != null && (PBES2_OID.equals(algorithm) || "PBES2".equalsIgnoreCase(algorithm)))
             algorithm = parameters.toString();
         if (parameters == null || !ALLOWED_PBES2.matcher(algorithm).matches())
-            throw new CryptographicException("The key in '" + path + "' is encrypted with " + algorithm + ", which isn't accepted (PBKDF2 with"
+            throw new CryptographicException("The key in '" + quoted(path) + "' is encrypted with " + quoted(algorithm) + ", which isn't accepted (PBKDF2 with"
                     + " HMAC-SHA224/256/384/512 and AES-128 or AES-256 is): " + REENCRYPT + ".");
         int iterations;
         int saltLength;
@@ -202,13 +203,13 @@ final class PemKeys {
             iterations = pbe.getIterationCount();
             saltLength = pbe.getSalt().length;
         } catch (GeneralSecurityException e) {
-            throw new CryptographicException("The key in '" + path + "' has PBES2 parameters the JDK can't read.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' has PBES2 parameters the JDK can't read.", e);
         }
         if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS)
-            throw new CryptographicException("The key in '" + path + "' asks for " + iterations + " PBKDF2 iterations; " + MIN_ITERATIONS + "-"
+            throw new CryptographicException("The key in '" + quoted(path) + "' asks for " + iterations + " PBKDF2 iterations; " + MIN_ITERATIONS + "-"
                     + MAX_ITERATIONS + " are accepted: " + REENCRYPT + ".");
         if (saltLength < MIN_SALT_LENGTH)
-            throw new CryptographicException("The key in '" + path + "' has a PBKDF2 salt of " + saltLength + " byte(s); at least " + MIN_SALT_LENGTH
+            throw new CryptographicException("The key in '" + quoted(path) + "' has a PBKDF2 salt of " + saltLength + " byte(s); at least " + MIN_SALT_LENGTH
                     + " are required: " + REENCRYPT + ".");
 
         var spec = new PBEKeySpec(password);
@@ -219,9 +220,9 @@ final class PemKeys {
             cipher.init(Cipher.DECRYPT_MODE, key, parameters);
             return cipher.doFinal(info.getEncryptedData());
         } catch (java.security.NoSuchAlgorithmException e) {
-            throw new CryptographicException("The key in '" + path + "' is encrypted with " + algorithm + ", which the JDK doesn't have.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' is encrypted with " + quoted(algorithm) + ", which the JDK doesn't have.", e);
         } catch (GeneralSecurityException e) {
-            throw new CryptographicException("The key in '" + path + "' couldn't be decrypted: its password is wrong, or the file is damaged.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' couldn't be decrypted: its password is wrong, or the file is damaged.", e);
         } finally {
             spec.clearPassword();
             if (key != null && !key.isDestroyed()) {
@@ -241,15 +242,15 @@ final class PemKeys {
             var info = Der.parse(pkcs8).children();
             oid = oidToString(info.get(1).children().get(0));
         } catch (RuntimeException e) {
-            throw new CryptographicException("The key in '" + path + "' couldn't be decrypted: its password is wrong, or it isn't a PKCS#8 key.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' couldn't be decrypted: its password is wrong, or it isn't a PKCS#8 key.", e);
         }
         var algorithm = KEY_ALGORITHMS.get(oid);
         if (algorithm == null)
-            throw new CryptographicException("The key in '" + path + "' is a " + oid + " key, which isn't RSA, EC, EdDSA or DSA.");
+            throw new CryptographicException("The key in '" + quoted(path) + "' is a " + quoted(oid) + " key, which isn't RSA, EC, EdDSA or DSA.");
         try {
             return KeyFactory.getInstance(algorithm).generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
         } catch (GeneralSecurityException e) {
-            throw new CryptographicException("The key in '" + path + "' isn't a valid " + algorithm + " key.", e);
+            throw new CryptographicException("The key in '" + quoted(path) + "' isn't a valid " + quoted(algorithm) + " key.", e);
         }
     }
 
@@ -274,5 +275,10 @@ final class PemKeys {
             component = 0;
         }
         return text.toString();
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value));
     }
 }

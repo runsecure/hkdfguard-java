@@ -63,6 +63,35 @@ class VaultClientGeneratorTest {
             assertEquals(file.getValue(), onDisk.get(file.getKey()), file.getKey() + " differs from what openapi.json generates: regenerate it.");
     }
 
+    /**
+     * Security review L-12: the secret-member list names members by their schema, so a new request
+     * whose name it doesn't expect - RadiusLoginWithUsernameRequest was one - would hold its
+     * credential as a String. Every request member with a credential's name must be char[].
+     */
+    @Test
+    void everyRequestMemberNamedLikeACredential_IsHeldAsCharacters() throws IOException {
+        var library = library();
+        var files = VaultClientGenerator.generate(Files.readString(library.resolve("openapi.json")), null);
+        var credential = Pattern.compile("private String (password|secretId|jwt|token|backup);");
+
+        var held = new TreeSet<String>();
+        var asString = new TreeSet<String>();
+        for (var file : files.entrySet()) {
+            if (!file.getKey().startsWith(P + "schema/") || !file.getKey().endsWith("Request.java"))
+                continue;
+            var schema = file.getKey().substring((P + "schema/").length(), file.getKey().length() - ".java".length());
+            var matcher = credential.matcher(file.getValue());
+            while (matcher.find())
+                asString.add(schema + "." + matcher.group(1));
+            if (file.getValue().contains("private char[] "))
+                held.add(schema);
+        }
+
+        assertEquals(new TreeSet<String>(), asString, "Add these to VaultClientGenerator's SECRET_MEMBER, or say there why they aren't secret.");
+        assertTrue(held.containsAll(List.of("RadiusLoginRequest", "RadiusLoginWithUsernameRequest", "AwsLoginRequest",
+                "TransitRestoreKeyRequest", "TransitRestoreAndRenameKeyRequest")), held.toString());
+    }
+
     @Test
     void theGeneratedApi_IsTheSubsetGeneratorJsonNames() throws IOException {
         var library = library();
