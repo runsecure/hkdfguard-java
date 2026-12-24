@@ -178,6 +178,13 @@ too. A request that gets no answer fails with the `IOException` `java.net.http` 
 outlives `requestTimeout` (60 seconds by default) fails with `TimeoutException`. An answer that
 isn't the JSON expected fails with `VaultJsonException`.
 
+When the body of a refusal isn't Vault's error list, the message gives only its length while
+sensitive logging is off. With it on, a JSON body is shown with every value replaced by
+`REDACTED`, and any other body (a proxy's page) by its first 256 characters. `rawResponseBytes()`
+has the whole body, except for a Vault response carrying `data`, `auth` or `wrap_info`: a refused
+transit batch answers with one whose `batch_results` hold the plaintexts of the items that
+succeeded, so it isn't kept.
+
 ```java
 try {
     vault.secrets().kvV2ReadAsync("myapp/missing", kv).join();

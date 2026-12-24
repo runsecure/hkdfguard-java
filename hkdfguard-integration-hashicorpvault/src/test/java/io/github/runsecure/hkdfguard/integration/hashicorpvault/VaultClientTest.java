@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.AppRoleLoginRequest;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.KvV2ReadResponse;
 import java.io.ByteArrayInputStream;
@@ -526,19 +527,19 @@ class VaultClientTest {
     }
 
     @ParameterizedTest
-    // A body that isn't Vault's error list is quoted with its quote characters escaped (LogText.quote).
+    // Without sensitive logging, a body that isn't Vault's error list shows only as its length.
     @CsvSource(delimiter = '|', value = {
         "500|{\"errors\":[\"error1\", \"error2\"]}|error1;error2||500 Internal Server Error: error1, error2",
         "410|{\"error\":\"single error\"}|single error||410: single error",
-        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: {\\\"data\\\":{\\\"key1\\\":\\\"value1\\\"}}",
-        "404|{\"errors\":[]}|||404 Not Found: {\\\"errors\\\":[]}",
-        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: {\\\"errors\\\":[1, \\\"x\\\"]}",
-        "418|this is just a string|||418: this is just a string",
+        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: a body of 26 bytes, shown (redacted) only with sensitive logging on",
+        "404|{\"errors\":[]}|||404 Not Found: a body of 13 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: a body of 19 bytes, shown (redacted) only with sensitive logging on",
+        "418|this is just a string|||418: a body of 21 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"error\":5}|||400 Bad Request: a body of 11 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"errors\":\"one\"}|||400 Bad Request: a body of 16 bytes, shown (redacted) only with sensitive logging on",
         "403|''|||403 Forbidden",
-        "400|{\"error\":5}|||400 Bad Request: {\\\"error\\\":5}",
-        "400|{\"errors\":\"one\"}|||400 Bad Request: {\\\"errors\\\":\\\"one\\\"}",
-        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: {\\\"other\\\":[1],\\\"error\\\":\\\"\\\"}",
-        "400|[\"x\"]|||400 Bad Request: [\\\"x\\\"]"})
+        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: a body of 24 bytes, shown (redacted) only with sensitive logging on",
+        "400|[\"x\"]|||400 Bad Request: a body of 5 bytes, shown (redacted) only with sensitive logging on"})
     void vaultsRefusals_FailWithItsErrors_OrItsBody(int status, String body, String errors, String unused, String message) {
         try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
             t.vault().then(status, body);
@@ -548,7 +549,7 @@ class VaultClientTest {
             assertEquals(status, e.statusCode());
             assertEquals(message, e.getMessage());
             assertEquals(errors == null ? List.of() : List.of(errors.split(";")), e.errors());
-            if (errors == null && !body.isEmpty())
+            if (errors == null && !body.isEmpty() && !body.startsWith("{\"data\""))
                 assertEquals(body, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
             else
                 assertNull(e.rawResponseBytes());
@@ -566,6 +567,74 @@ class VaultClientTest {
                 assertFalse(e.redactedMessage().contains(body), e.redactedMessage());
             for (var error : e.errors())
                 assertFalse(e.redactedMessage().contains(error), e.redactedMessage());
+        }
+    }
+
+    // With sensitive logging on, a JSON body shows with every value redacted, and another body (a
+    // proxy's page) quoted. A Vault response carrying data, auth or wrap_info isn't kept.
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "404|{\"data\":{\"key1\":\"value1\"}}|404 Not Found: {\\\"data\\\":{\\\"key1\\\":REDACTED}}|false",
+        "404|{\"errors\":[]}|404 Not Found: {\\\"errors\\\":[]}|true",
+        "400|{\"errors\":[1, \"x\"]}|400 Bad Request: {\\\"errors\\\":[REDACTED,REDACTED]}|true",
+        "400|{\"other\":[1,{\"a\":true,\"b\":null}],\"error\":\"\"}|400 Bad Request: {\\\"other\\\":[REDACTED,{\\\"a\\\":REDACTED,\\\"b\\\":null}],\\\"error\\\":REDACTED}|true",
+        "400|[\"x\", 2]|400 Bad Request: [REDACTED,REDACTED]|true",
+        "400|{\"data\":null,\"warnings\":[\"w\"]}|400 Bad Request: {\\\"data\\\":null,\\\"warnings\\\":[REDACTED]}|true",
+        "400|{\"auth\":{}}|400 Bad Request: {\\\"auth\\\":{}}|false",
+        "400|{\"wrap_info\":{\"token\":\"t\"}}|400 Bad Request: {\\\"wrap_info\\\":{\\\"token\\\":REDACTED}}|false",
+        "400|{\"x\":{\"data\":\"d\"}}|400 Bad Request: {\\\"x\\\":{\\\"data\\\":REDACTED}}|true",
+        "418|this is just a string|418: this is just a string|true"})
+    void vaultsRefusals_WithSensitiveLogging_ShowTheBodyRedacted(int status, String body, String message, boolean kept) {
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(status, body);
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertEquals(message, e.getMessage());
+            if (kept)
+                assertEquals(body, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
+            else
+                assertNull(e.rawResponseBytes());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    // A refused transit batch answers with the envelope, whose batch_results hold the plaintexts of
+    // the items that succeeded: they reach neither the message nor the exception, either way.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRefusedBatch_KeepsItsPlaintextsOutOfTheException(boolean sensitive) {
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(400, "{\"data\":{\"batch_results\":[{\"plaintext\":\"c2VjcmV0\"},{\"error\":\"bad\"}]}}");
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertFalse(e.getMessage().contains("c2VjcmV0"), e.getMessage());
+            assertFalse(e.toString().contains("c2VjcmV0"), e.toString());
+            assertNull(e.rawResponseBytes());
+            assertEquals(List.of(), e.errors());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    // A long JSON body is cut in the message, which then gives the body's length.
+    @Test
+    void aLongJsonBody_IsCutInTheMessage() {
+        var body = "{\"warnings\":[" + "\"w\",".repeat(1_000) + "\"w\"]}";
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(400, body);
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertTrue(e.getMessage().length() < VaultResponseException.MAX_REDACTED_LENGTH + 100, e.getMessage());
+            assertTrue(e.getMessage().endsWith("(" + body.length() + " bytes)"), e.getMessage());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
         }
     }
 

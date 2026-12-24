@@ -191,7 +191,10 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   the unprotected-private-key warning omits the file; the Vault client's retry and redirect
   events omit request paths (a redirect names only its target's origin); a pipeline protector's
   wrong-version failure omits the versions; every tag mismatch from `DataProtector.decrypt` has the
-  one fixed message (a provider's own is its cause); and a Spring Boot startup that can't build the
+  one fixed message (a provider's own is its cause); a Vault refusal whose body isn't Vault's error
+  list (a proxy's page, say, or a refused transit batch, whose envelope holds the plaintexts of the
+  items that succeeded) gives only the body's length - with sensitive logging on, a JSON body with
+  every value replaced by `REDACTED`, another body's first 256 characters; and a Spring Boot startup that can't build the
   ring fails naming only the failure's types - Spring logs a failed startup whole - with a
   `RedactedException` as its cause. Names, paths, configuration values, certificate subjects and server text quoted in
   messages go through `LogText.quote`: cut to a fixed length (128 characters for a name; 1,024 for a

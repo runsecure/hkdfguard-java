@@ -310,19 +310,26 @@ class VaultClientResilienceTest {
         }
     }
 
-    // A proxy's page: quoted in the message only in part, on one line; whole in rawResponseBytes.
+    // A proxy's page: with sensitive logging, quoted in the message only in part, on one line;
+    // without, only its length. Whole in rawResponseBytes either way.
     @Test
     void aLongErrorBody_IsQuotedInPart_OnOneLine() {
         var page = "<html>\r\nInjected: line\n" + "x".repeat(10_000) + "</html>";
         try (var t = TestClient.create()) {
             t.vault().then(400, page);
-
             var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+            assertEquals("400 Bad Request: a body of " + page.length() + " bytes, shown (redacted) only with sensitive logging on", e.getMessage());
+            assertEquals(page, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
 
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+            t.vault().then(400, page);
+            e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
             assertTrue(e.getMessage().length() < 400, e.getMessage());
             assertFalse(e.getMessage().contains("\n") || e.getMessage().contains("\r"), e.getMessage());
             assertTrue(e.getMessage().endsWith("(" + page.length() + " bytes)"), e.getMessage());
             assertEquals(page, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
         }
     }
 
