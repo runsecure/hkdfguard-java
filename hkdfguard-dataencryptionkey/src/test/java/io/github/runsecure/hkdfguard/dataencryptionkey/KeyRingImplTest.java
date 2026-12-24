@@ -123,6 +123,99 @@ class KeyRingImplTest {
         assertTrue(after.closed);
     }
 
+    // Telemetry whose spans throw on addEvent and end, as a broken exporter or SDK might.
+    private static Object throwingTelemetry(Class<?> type) {
+        return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> {
+            var name = method.getName();
+            if (name.equals("addEvent") || name.equals("end"))
+                throw new IllegalStateException("telemetry failed");
+            var returns = method.getReturnType();
+            if (returns == io.opentelemetry.context.Scope.class)
+                return io.opentelemetry.context.Scope.noop();
+            if (returns == io.opentelemetry.api.trace.SpanContext.class)
+                return io.opentelemetry.api.trace.SpanContext.getInvalid();
+            if (returns == io.opentelemetry.context.propagation.ContextPropagators.class)
+                return io.opentelemetry.context.propagation.ContextPropagators.noop();
+            if (returns == io.opentelemetry.context.Context.class)
+                return io.opentelemetry.context.Context.root();
+            if (returns == boolean.class)
+                return true;
+            if (returns == int.class || returns == long.class)
+                return 0;
+            if (name.equals("hashCode"))
+                return System.identityHashCode(proxy);
+            if (name.equals("equals"))
+                return proxy == args[0];
+            if (name.equals("toString"))
+                return type.getSimpleName();
+            if (returns.isInterface() && returns.getName().startsWith("io.opentelemetry.api"))
+                return throwingTelemetry(returns);
+            return null;
+        });
+    }
+
+    // 2026-12-23 L-12: once add has registered a key it doesn't throw, even when its telemetry
+    // does - its caller (a rotation) would take that to mean the key is still its own, and close
+    // the key the ring had just made current.
+    @Test
+    void add_DoesntThrowOnceTheKeyIsRegistered_EvenWhenTelemetryThrows() {
+        try (var ring = ring()) {
+            io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry.setOpenTelemetry(
+                    (io.opentelemetry.api.OpenTelemetry) throwingTelemetry(io.opentelemetry.api.OpenTelemetry.class));
+            try {
+                TestKeys.withSensitiveLogging(() -> {
+                    ring.add(1, TestKeys.newKey());
+                    ring.add(2, TestKeys.newKey());
+                    // A refused add still throws.
+                    assertThrows(IllegalArgumentException.class, () -> ring.add(2, new TestKeys.NonClosableKey()));
+                });
+            } finally {
+                io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry.setOpenTelemetry(null);
+            }
+
+            // Registered, current, and not closed.
+            assertEquals(2, ring.getCurrentVersion());
+            var result = new char[16];
+            var protector = ring.createProtector("purpose");
+            assertEquals("v", new String(result, 0, protector.decrypt(protector.encrypt("v"), result)));
+        }
+    }
+
+    // 2026-12-23 I-14: closeAsync while another thread is still closing keys completes only once
+    // that close has closed them all.
+    @Test
+    void closeAsync_DuringAnotherThreadsClose_CompletesWhenItsKeysAreClosed() throws Exception {
+        var ring = ring();
+        var closing = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        class SlowKey extends TestKeys.NonClosableKey implements AutoCloseable {
+            @Override
+            public void close() {
+                closing.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                closed.set(true);
+            }
+        }
+        var slow = new SlowKey();
+        ring.add(1, slow);
+        var closer = Thread.ofPlatform().start(ring::close);
+        closing.await();
+
+        var pending = ring.closeAsync();
+
+        Thread.sleep(50);
+        assertTrue(!pending.isDone(), "closeAsync completed while a key was still being closed");
+        release.countDown();
+        await(pending);
+        assertTrue(closed.get());
+        closer.join();
+    }
+
     @Test
     void closeAsync_ClosesEveryKey_AndCloseTwiceIsSafe() {
         var ring = ring();

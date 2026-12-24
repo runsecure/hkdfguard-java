@@ -87,7 +87,7 @@ final class AeadCryptoSession implements AutoCloseable {
 
     /**
      * A session over {@code dek} for {@code algorithm}. Takes ownership of {@code dek}: for
-     * AES-256-GCM it is the session's key, zeroed on close; for ChaCha20-Poly1305 the session keeps
+     * AES-256-GCM it is the session's key, zeroed on close (or before this throws); for ChaCha20-Poly1305 the session keeps
      * only K_chacha, and the DEK is zeroed before this returns or throws - a caller that must keep
      * the DEK (the pipeline, to deliver it) passes a copy.
      *
@@ -100,7 +100,16 @@ final class AeadCryptoSession implements AutoCloseable {
         Objects.requireNonNull(algorithm, "algorithm");
         Objects.requireNonNull(dek, "dek");
         return switch (algorithm) {
-            case AES_256_GCM -> new AeadCryptoSession(algorithm, dek, budget, logger);
+            case AES_256_GCM -> {
+                // The session takes the DEK as its key; if it can't be made, the DEK is zeroed here,
+                // as ownership passed on the call.
+                try {
+                    yield new AeadCryptoSession(algorithm, dek, budget, logger);
+                } catch (RuntimeException | Error e) {
+                    ArrayUtility.zeroMemory(dek);
+                    throw e;
+                }
+            }
             case CHACHA20_POLY1305 -> {
                 var chaChaKey = new byte[KEY_LENGTH];
                 try {

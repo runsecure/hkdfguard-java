@@ -355,8 +355,11 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
             } catch (ExecutionException | RuntimeException | Error e) {
                 // Not added, so not owned by the ring: release its key here, on every path.
                 // Errors too: a key factory failing with, say, a LinkageError is one more failed
-                // rotation, not a reason to stop rotating.
-                closeQuietly(key);
+                // rotation, not a reason to stop rotating. A key the ring holds is the ring's,
+                // though: add doesn't throw once it has registered one, but were anything to, the
+                // key it made current must not be closed.
+                if (key == null || keysByVersion.get(current + 1) != key)
+                    closeQuietly(key);
 
                 var cause = e instanceof ExecutionException ? e.getCause() : e;
                 if (stopping.getAsBoolean())
@@ -476,8 +479,9 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
     public void add(int version, DataEncryptionKey key) {
         Objects.requireNonNull(key, "key");
         var telemetry = HkdfGuardTelemetry.DATA_PROTECTION;
-        try (var op = telemetry.startSpan(SpanNames.DataProtection.KEY_RING_ADD)) {
-            var superseded = false;
+        var op = telemetry.startSpan(SpanNames.DataProtection.KEY_RING_ADD);
+        var superseded = false;
+        try {
             addGate.lock();
             try {
                 if (closed.get())
@@ -492,21 +496,29 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
                     currentVersion = version;
                 superseded = becameCurrent && current != NO_CURRENT_VERSION;
 
-                if (telemetry.isSensitiveLoggingEnabled())
-                    telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_RING_ADD,
-                            Attributes.of(KEY_VERSION, (long) version, BECAME_CURRENT, becameCurrent));
-            } catch (RuntimeException e) {
-                op.recordException(e);
-                throw e;
+                // Once the key is registered, add must not throw: the caller would take that to
+                // mean the key is still its own, and close a key the ring holds - perhaps the
+                // current one. So the telemetry after it is quiet.
+                quietly(() -> {
+                    if (telemetry.isSensitiveLoggingEnabled())
+                        telemetry.logSensitiveOperation(op.span(), SpanNames.DataProtection.KEY_RING_ADD,
+                                Attributes.of(KEY_VERSION, (long) version, BECAME_CURRENT, becameCurrent));
+                });
             } finally {
                 addGate.unlock();
             }
-
-            // Outside the gate, so a callback can use the ring. A rotation retires keys only after
-            // its add returns, so every callback has finished by then.
-            if (superseded)
-                notifyRotated(version);
+        } catch (RuntimeException e) {
+            // Thrown before the key was registered.
+            quietly(() -> op.recordException(e));
+            throw e;
+        } finally {
+            quietly(op::close);
         }
+
+        // Outside the gate, so a callback can use the ring. A rotation retires keys only after
+        // its add returns, so every callback has finished by then.
+        if (superseded)
+            notifyRotated(version);
     }
 
     /**
@@ -610,8 +622,9 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
      * on a background thread. Safe to call more than once.
      */
     public CompletableFuture<Void> closeAsync() {
+        // Closed, or being closed by another thread: done when that close has closed every key.
         if (closed.get())
-            return CompletableFuture.completedFuture(null);
+            return closeCompleted.copy();
 
         var done = new CompletableFuture<Void>();
         Thread.ofPlatform().daemon().name("hkdfguard-key-ring-close").start(() -> {
@@ -634,15 +647,22 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
         if (closed.getAndSet(true))
             return;
 
-        stopEphemeralKeyRotation();
-        addGate.lock();
         try {
-            for (var key : keysByVersion.values())
-                closeQuietly(key);
+            stopEphemeralKeyRotation();
+            addGate.lock();
+            try {
+                for (var key : keysByVersion.values())
+                    closeQuietly(key);
+            } finally {
+                addGate.unlock();
+            }
         } finally {
-            addGate.unlock();
+            closeCompleted.complete(null);
         }
     }
+
+    // Completed once the close that set closed has closed every key, for closeAsync.
+    private final CompletableFuture<Void> closeCompleted = new CompletableFuture<>();
 
     private static void closeQuietly(DataEncryptionKey key) {
         if (key instanceof AutoCloseable closeable) {

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.abstractions;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.Objects;
 
 /**
@@ -46,6 +47,6 @@ public enum AeadAlgorithm {
             if (algorithm.portableName.equalsIgnoreCase(name) || algorithm.name().equalsIgnoreCase(name))
                 return algorithm;
         }
-        throw new IllegalArgumentException("'" + name + "' is not an AEAD algorithm; use Aes256Gcm or ChaCha20Poly1305.");
+        throw new IllegalArgumentException("'" + LogText.quote(name) + "' is not an AEAD algorithm; use Aes256Gcm or ChaCha20Poly1305.");
     }
 }

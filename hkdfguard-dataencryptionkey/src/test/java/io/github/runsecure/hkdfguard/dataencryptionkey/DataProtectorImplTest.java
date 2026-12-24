@@ -77,6 +77,26 @@ class DataProtectorImplTest {
         }
     }
 
+    // 2026-12-23 I-13: HkdfGuard's own AADs - and any it adds - are reserved; the purposes it
+    // publishes for protectors are not.
+    @Test
+    void hkdfGuardsOwnAads_AreReserved_ButItsPublishedPurposesArent() {
+        try (var ring = ringWithOneKey()) {
+            for (var reserved : java.util.List.of("HkdfGuard.Health", "HkdfGuard.Native:open", "HkdfGuard.Anything", "HkdfGuard.",
+                    "HkdfGuard.EncryptedConfigurationX", "HkdfGuard.Cache:x"))
+                assertThrows(IllegalArgumentException.class, () -> ring.createProtector(reserved), reserved);
+            for (var published : java.util.List.of("HkdfGuard.EncryptedConfiguration:MY-SERVICE.API-KEY", "HkdfGuard.EncryptedConfiguration",
+                    "HkdfGuard.Integration.HashiCorpVault.Token", "HkdfGuard.Integration.HashiCorpVault.TlsPassword",
+                    "HkdfGuard.Cache.HashiCorpVault.Token", "hkdfguard.health", "MyApp.HkdfGuard.Health"))
+            {
+                var protector = ring.createProtector(published);
+                var result = new char[16];
+                var written = protector.decrypt(protector.encrypt("v"), result);
+                assertEquals("v", new String(result, 0, written), published);
+            }
+        }
+    }
+
     @Test
     void encrypt_OnAnEmptyRing_ThrowsIllegalState() {
         try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {

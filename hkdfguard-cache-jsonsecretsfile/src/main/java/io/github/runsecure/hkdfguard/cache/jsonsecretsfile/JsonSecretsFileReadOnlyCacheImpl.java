@@ -183,7 +183,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
         this.filePath = filePath.toAbsolutePath().normalize();
         if (!Files.isRegularFile(this.filePath))
-            throw new NoSuchFileException(this.filePath.toString(), null, "The secrets file '" + this.filePath + "' doesn't exist.");
+            throw new NoSuchFileException(this.filePath.toString(), null, "The secrets file '" + LogText.quote(this.filePath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' doesn't exist.");
 
         this.trust = trust;
         this.keyRing = keyRing;
@@ -421,7 +421,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
     }
 
     private InvalidSecretDataException invalid(String problem) {
-        return new InvalidSecretDataException("The secrets file '" + filePath + "' " + problem + ".");
+        return new InvalidSecretDataException("The secrets file '" + LogText.quote(filePath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' " + problem + ".");
     }
 
     // Decrypts value once into a buffer that is zeroed at once, so only values that authenticate

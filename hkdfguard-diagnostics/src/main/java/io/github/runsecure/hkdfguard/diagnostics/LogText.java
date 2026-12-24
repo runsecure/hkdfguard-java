@@ -32,11 +32,14 @@ public final class LogText {
      * <p>
      * So are the characters that show as nothing or as a space without being one - every space but
      * U+0020 (non-breaking, ideographic and the like), the combining marks, which draw over what is
-     * before them, and the Hangul fillers and braille blank. The characters that would let text end
-     * the quotes it is put in - {@code '}, {@code "} and {@code `} - are kept, each after a
-     * backslash, so quoted text can't close its quotes and pose as another {@code key=value} field.
-     * {@code =} itself is kept as it is - every distinguished name has it - and so is a backslash:
-     * every Windows path has them.
+     * before them, and the Hangul fillers and braille blank. That includes the combining marks of
+     * scripts that need them - Devanagari, Thai, or accents decomposed (NFD) - which come out as
+     * runs of '?': they can't be shown safely. The characters that would let text end the quotes it
+     * is put in - {@code '}, {@code "} and {@code `} - are replaced by '?' too, so quoted text can't
+     * close its quotes and pose as another {@code key=value} field. Escaping them with a backslash
+     * wouldn't do: a backslash in text is kept - every Windows path has them - so {@code x\'} would
+     * come out as {@code x\\'}, which a parser that honours escapes reads as a backslash and a
+     * closing quote. {@code =} is kept as well: every distinguished name has it.
      *
      * @throws IllegalArgumentException maxLength is negative
      */
@@ -55,10 +58,8 @@ public final class LogText {
         for (var i = 0; i < length; ) {
             var codePoint = text.codePointAt(i);
             i += Character.charCount(codePoint);
-            if (isUnsafe(codePoint))
+            if (isUnsafe(codePoint) || codePoint == '\'' || codePoint == '"' || codePoint == '`')
                 quoted.append('?');
-            else if (codePoint == '\'' || codePoint == '"' || codePoint == '`')
-                quoted.append('\\').append((char) codePoint);
             else
                 quoted.appendCodePoint(codePoint);
         }

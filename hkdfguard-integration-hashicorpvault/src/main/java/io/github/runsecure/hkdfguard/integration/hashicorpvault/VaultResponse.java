@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.List;
 
 /**
@@ -36,7 +37,7 @@ public record VaultResponse<T>(
      */
     @Override
     public String toString() {
-        return "VaultResponse[requestId=" + requestId + ", leaseId=" + leaseId + ", leaseDuration=" + leaseDuration
+        return "VaultResponse[requestId=" + LogText.quote(requestId) + ", leaseId=" + LogText.quote(leaseId, LogText.MAX_QUOTED_PATH_LENGTH) + ", leaseDuration=" + leaseDuration
                 + ", renewable=" + renewable + ", data=" + (data == null ? "null" : "(not shown)")
                 + ", warnings=" + (warnings == null ? "null" : warnings.size() + " (not shown)")
                 + ", auth=" + (auth == null ? "null" : "(not shown)") + ", wrapInfo=" + (wrapInfo == null ? "null" : "(not shown)") + "]";

@@ -161,7 +161,10 @@ public class DefaultFormatProviderImpl implements EncryptedFormatProvider {
         if (encrypted.length() > maxEncryptedLength)
             throw new EncryptedFormatException("Encrypted value is " + encrypted.length() + " characters, over the " + maxEncryptedLength + "-character limit.");
 
+        // Checked again on the snapshot: a CharSequence's length() and toString() need not agree.
         var text = encrypted.toString();
+        if (text.length() > maxEncryptedLength)
+            throw new EncryptedFormatException("Encrypted value is " + text.length() + " characters, over the " + maxEncryptedLength + "-character limit.");
         var firstDelimiter = text.indexOf(DELIMITER);
         if (firstDelimiter < 0)
             return null;

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.time.OffsetDateTime;
 
 /**
@@ -27,6 +28,6 @@ public record VaultResponseWrapInfo(
     @Override
     public String toString() {
         return "VaultResponseWrapInfo[token=" + (token == null ? "null" : "(not shown)") + ", ttl=" + ttl + ", creationTime=" + creationTime
-                + ", creationPath=" + creationPath + "]";
+                + ", creationPath=" + LogText.quote(creationPath, LogText.MAX_QUOTED_PATH_LENGTH) + "]";
     }
 }

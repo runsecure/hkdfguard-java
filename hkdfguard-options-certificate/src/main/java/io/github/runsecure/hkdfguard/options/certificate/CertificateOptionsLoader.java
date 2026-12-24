@@ -423,7 +423,7 @@ public final class CertificateOptionsLoader {
             var key = requirePrivateKey && keyStore.getKey(chosen.alias(), null) instanceof PrivateKey privateKey ? privateKey : null;
             return new LoadedCertificate(chosen.certificate(), chain(keyStore.getCertificateChain(chosen.alias())), key);
         } catch (IOException | GeneralSecurityException e) {
-            throw new CryptographicException(where + " couldn't be opened: " + e.getMessage(), e);
+            throw new CryptographicException(where + " couldn't be opened: " + quoted(e.getMessage()), e);
         }
     }
 

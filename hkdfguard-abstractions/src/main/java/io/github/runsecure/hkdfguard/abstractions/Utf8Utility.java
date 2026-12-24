@@ -33,9 +33,7 @@ public final class Utf8Utility {
      * unpaired surrogate. The caller owns the result and should zero it once done.
      */
     public static byte[] encode(CharSequence text) {
-        var bytes = new byte[encodedLength(text, false)];
-        write(text, bytes, false);
-        return bytes;
+        return encode(text, false);
     }
 
     /**
@@ -44,9 +42,33 @@ public final class Utf8Utility {
      * @throws IllegalArgumentException text is not valid UTF-16
      */
     public static byte[] encodeStrict(CharSequence text) {
-        var bytes = new byte[encodedLength(text, true)];
-        write(text, bytes, true);
+        return encode(text, true);
+    }
+
+    // Sized in one pass and written in a second: text that changes in between - a CharSequence
+    // another thread is editing - would overrun the array or leave NULs at its end, so that is
+    // refused, and the part already written, which can be a secret's, zeroed.
+    private static byte[] encode(CharSequence text, boolean strict) {
+        var bytes = new byte[encodedLength(text, strict)];
+        int written;
+        try {
+            written = write(text, bytes, strict);
+        } catch (IndexOutOfBoundsException e) {
+            ArrayUtility.zeroMemory(bytes);
+            throw changedWhileEncoded();
+        } catch (RuntimeException e) {
+            ArrayUtility.zeroMemory(bytes);
+            throw e;
+        }
+        if (written != bytes.length) {
+            ArrayUtility.zeroMemory(bytes);
+            throw changedWhileEncoded();
+        }
         return bytes;
+    }
+
+    private static java.util.ConcurrentModificationException changedWhileEncoded() {
+        return new java.util.ConcurrentModificationException("The text changed while it was encoded.");
     }
 
     /**
@@ -128,7 +150,8 @@ public final class Utf8Utility {
         return length;
     }
 
-    private static void write(CharSequence text, byte[] destination, boolean strict) {
+    // The bytes written.
+    private static int write(CharSequence text, byte[] destination, boolean strict) {
         var position = 0;
         var count = text.length();
         for (var i = 0; i < count; i++) {
@@ -157,6 +180,7 @@ public final class Utf8Utility {
                 destination[position++] = (byte) (0x80 | (c & 0x3F));
             }
         }
+        return position;
     }
 
     private static IllegalArgumentException unpairedSurrogate(int index) {

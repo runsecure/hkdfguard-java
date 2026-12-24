@@ -152,6 +152,12 @@ Linux `/etc/hkdfguard/keys` or `/var/lib/hkdfguard/keys` by default); a key file
 the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, unless the policy's
 `[key_files] roots` lists its folder.
 
+A protector's name is its AAD. Names starting `HkdfGuard.` are reserved for HkdfGuard's own AADs
+(a protected cache's entries, the health probe, the native library's), apart from the purposes it
+publishes for protectors: `ProtectedConfigurationPurpose` (and its bare `PREFIX`, the shared purpose
+older configuration values were written under), `HkdfGuard.Integration.*` and `HkdfGuard.Cache.*`
+(the Vault token and password purposes). `createProtector` refuses any other `HkdfGuard.` name.
+
 ## Differences from .NET, by design
 
 - **Async** is `CompletableFuture`; there is no `CancellationToken` - cancel the future instead.
@@ -201,8 +207,10 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   file path, certificate subject or configuration value; Vault's error list, which `errors()`
   keeps whole, up to 2,048), with control, formatting,
   line-separator and invisible characters (non-ASCII spaces, combining marks, Hangul fillers)
-  replaced by `?`, and `'`, `"` and `` ` `` escaped with a backslash so quoted text can't close its
-  quotes. `VaultResponse.toString()` omits `data`, Vault's warnings, and its `auth` and
+  replaced by `?`, and so are `'`, `"` and `` ` ``, so quoted text can't close its quotes (a
+  backslash is kept, for Windows paths, so escaping them wouldn't do). Combining marks are replaced
+  even in scripts that need them: a Devanagari or Thai name, or one with decomposed (NFD) accents,
+  shows partly as `?`. `VaultResponse.toString()` omits `data`, Vault's warnings, and its `auth` and
   `wrapInfo` (tokens, accessors, entity id), and `JsonValue.toString()` says only what kind of
   value it is - use `toJson()` for its text.
 - **Memory hygiene**: the JVM has no pinned or stack allocation for arrays, so zeroing erases the

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.cache.filepersecret;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
@@ -153,7 +154,7 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
 
         this.folderPath = folderPath.toAbsolutePath().normalize();
         if (!Files.isDirectory(this.folderPath))
-            throw new NoSuchFileException(this.folderPath.toString(), null, "The secrets folder '" + this.folderPath + "' doesn't exist.");
+            throw new NoSuchFileException(this.folderPath.toString(), null, "The secrets folder '" + LogText.quote(this.folderPath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' doesn't exist.");
 
         this.trust = trust;
         this.keyRing = keyRing;

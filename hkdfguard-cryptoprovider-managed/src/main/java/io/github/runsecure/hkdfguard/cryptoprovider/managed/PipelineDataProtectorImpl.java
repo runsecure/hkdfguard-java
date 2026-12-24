@@ -204,6 +204,18 @@ public final class PipelineDataProtectorImpl implements PipelineDataProtector {
         }
 
         var written = new CompletableFuture<Void>();
+        // Until the thread starts it is this method's to zero: a thread that can't be made or
+        // started never runs the finally below.
+        try {
+            startDekWriter(destination, ascii, written);
+        } catch (RuntimeException | Error e) {
+            ArrayUtility.zeroMemory(ascii);
+            throw e;
+        }
+        return written;
+    }
+
+    private static void startDekWriter(OutputStream destination, byte[] ascii, CompletableFuture<Void> written) {
         var thread = Thread.ofVirtual().name("hkdfguard-write-dek").unstarted(() -> {
             Throwable failure = null;
             try {
@@ -228,7 +240,6 @@ public final class PipelineDataProtectorImpl implements PipelineDataProtector {
                 thread.interrupt();
         });
         thread.start();
-        return written;
     }
 
     @Override

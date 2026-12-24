@@ -28,13 +28,16 @@ class LogTextTest {
         assertEquals("a?b", LogText.quote("a\ud800b")); // an unpaired surrogate
     }
 
-    /** Security review I-1: characters that show as nothing are replaced; those that end a quote are escaped. */
+    /** Security review I-1: characters that show as nothing are replaced, and so are those that end a quote. */
     @Test
-    void invisibleCharacters_AreReplaced_AndQuotes_Escaped() {
+    void invisibleCharacters_AndQuotes_AreReplaced() {
         assertEquals("a?b?c?d", LogText.quote("a\u00a0b\u3000c\u2007d")); // non-breaking, ideographic, figure spaces
         assertEquals("e?f?", LogText.quote("e\u0301f\u20dd")); // combining acute accent, enclosing circle
         assertEquals("a?b?c?d?e?f", LogText.quote("a\u115fb\u1160c\u3164d\uffa0e\u2800f")); // Hangul fillers, braille blank
-        assertEquals("name\\' level=ERROR msg=\\\"forged\\`", LogText.quote("name' level=ERROR msg=\"forged`"));
+        assertEquals("name? level=ERROR msg=?forged?", LogText.quote("name' level=ERROR msg=\"forged`"));
+        // 2026-12-23 L-08: a backslash before a quote can't turn an escape into a closing quote.
+        assertEquals("x\\? level=ERROR", LogText.quote("x\\' level=ERROR"));
+        assertEquals("x\\? level=ERROR", LogText.quote("x\\\" level=ERROR"));
         assertEquals("CN=api.example.com, O=Contoso", LogText.quote("CN=api.example.com, O=Contoso"));
         // Backslashes are kept: they are in every Windows path.
         assertEquals("C:\\keys\\a.key", LogText.quote("C:\\keys\\a.key"));

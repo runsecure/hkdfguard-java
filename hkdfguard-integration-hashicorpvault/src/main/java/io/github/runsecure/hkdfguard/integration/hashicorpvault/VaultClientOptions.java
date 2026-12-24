@@ -284,7 +284,7 @@ public final class VaultClientOptions {
             return parse.apply(value);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Configuration error: could not convert the " + name + " environment variable's value '"
-                    + LogText.quote(value) + "': " + e.getMessage(), e);
+                    + LogText.quote(value) + "': " + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
     }
 

@@ -78,4 +78,43 @@ class Utf8UtilityTest {
 
         assertEquals("a�b", new String(result, 0, written));
     }
+
+    // Text that switches to another the second time its first character is read: when the write
+    // pass starts, after the length pass.
+    private static CharSequence switching(String first, String second) {
+        return new CharSequence() {
+            private int firstCharReads;
+            private String text = first;
+
+            @Override
+            public int length() {
+                return text.length();
+            }
+
+            @Override
+            public char charAt(int index) {
+                if (index == 0 && ++firstCharReads == 2)
+                    text = second;
+                return text.charAt(index);
+            }
+
+            @Override
+            public CharSequence subSequence(int start, int end) {
+                return text.subSequence(start, end);
+            }
+
+            @Override
+            public String toString() {
+                return text;
+            }
+        };
+    }
+
+    // 2026-12-23 I-16: text that changes between the two passes is refused, not overrun or padded.
+    @Test
+    void textThatChangesWhileEncoded_IsRefused() {
+        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("ab", "\u00e9\u00e9")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("\u00e9\u00e9", "ab")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encodeStrict(switching("\u00e9\u00e9", "ab")));
+    }
 }

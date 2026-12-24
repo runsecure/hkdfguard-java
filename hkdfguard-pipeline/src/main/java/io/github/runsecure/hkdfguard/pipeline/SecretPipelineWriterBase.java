@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.pipeline;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
@@ -153,7 +154,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         Objects.requireNonNull(secretNames, "secretNames");
         Objects.requireNonNull(isValidSecretName, "isValidSecretName");
         if (defaultKey != null && (defaultKey.isEmpty() || defaultKey.indexOf(KEY_SEPARATOR) >= 0))
-            throw new IllegalArgumentException("The default key '" + defaultKey + "' isn't a key.");
+            throw new IllegalArgumentException("The default key '" + LogText.quote(defaultKey) + "' isn't a key.");
 
         addRequests(secretNames, isValidSecretName, defaultKey);
     }
@@ -696,17 +697,17 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             var key = separator < 0 ? defaultKey : secretName.substring(separator + 1);
             var fileName = getFileName(secretName);
             if (name.isEmpty() || !isValidSecretName.test(name) || (key != null && key.isEmpty()))
-                throw new IllegalArgumentException("'" + secretName + "' isn't a secret name this store can hold, with a key after '"
+                throw new IllegalArgumentException("'" + LogText.quote(secretName) + "' isn't a secret name this store can hold, with a key after '"
                         + KEY_SEPARATOR + "' if any.");
             var reason = ambiguousFileNameReason(secretName, name, separator < 0 ? null : key);
             if (reason != null)
-                throw new IllegalArgumentException("'" + secretName + "' " + reason + ", so its file name '" + fileName + "' could also be another secret's.");
+                throw new IllegalArgumentException("'" + LogText.quote(secretName) + "' " + reason + ", so its file name '" + LogText.quote(fileName) + "' could also be another secret's.");
             if (!FilePerSecretCacheImpl.isValidName(fileName))
-                throw new IllegalArgumentException("'" + secretName + "' can't be written as a file: its file name '" + fileName + "' must be 1-"
+                throw new IllegalArgumentException("'" + LogText.quote(secretName) + "' can't be written as a file: its file name '" + LogText.quote(fileName) + "' must be 1-"
                         + FilePerSecretCacheImpl.MAX_NAME_LENGTH + " ASCII letters, digits, '-', '_' and '.', neither starting nor ending with '.', and not"
                         + " a Windows device name (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9), with or without an extension.");
             if (!fileNames.add(fileName))
-                throw new IllegalArgumentException("'" + secretName + "' would be written as '" + fileName + "', as another secret named is.");
+                throw new IllegalArgumentException("'" + LogText.quote(secretName) + "' would be written as '" + LogText.quote(fileName) + "', as another secret named is.");
 
             requests.computeIfAbsent(name, ignored -> new ArrayList<>()).add(new SecretRequest(secretName, key, fileName));
         }

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.Serial;
 import java.util.List;
 
@@ -25,7 +26,7 @@ public final class CertificateOptionsValidationException extends IllegalArgument
      * @param failures    every rule broken, in the order found
      */
     public CertificateOptionsValidationException(String optionsName, List<String> failures) {
-        super((optionsName == null || optionsName.isEmpty() ? "Certificate options are invalid: " : "Certificate options '" + optionsName + "' are invalid: ")
+        super((optionsName == null || optionsName.isEmpty() ? "Certificate options are invalid: " : "Certificate options '" + LogText.quote(optionsName) + "' are invalid: ")
                 + String.join(" ", failures));
         this.optionsName = optionsName == null ? "" : optionsName;
         this.failures = failures.toArray(String[]::new);

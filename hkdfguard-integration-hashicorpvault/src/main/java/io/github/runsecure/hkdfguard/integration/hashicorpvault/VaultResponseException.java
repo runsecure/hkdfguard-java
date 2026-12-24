@@ -143,15 +143,17 @@ public final class VaultResponseException extends VaultRequestException {
                     }
                     case PROPERTY_NAME -> {
                         lastName = reader.getString();
-                        out.append('"').append(lastName).append("\":");
+                        // Only the names are Vault's text, so only they are quoted (LogText.quote);
+                        // the structure around them is this method's own.
+                        out.append('"').append(LogText.quote(lastName)).append("\":");
                         afterName = true;
                     }
                     case NULL -> out.append("null");
                     default -> out.append(REDACTED);
                 }
             }
-            var text = out.length() <= MAX_REDACTED_LENGTH ? LogText.quote(out.toString(), MAX_REDACTED_LENGTH)
-                    : LogText.quote(out.substring(0, MAX_REDACTED_LENGTH), MAX_REDACTED_LENGTH) + "... (" + length + " bytes)";
+            var text = out.length() <= MAX_REDACTED_LENGTH ? out.toString()
+                    : out.substring(0, MAX_REDACTED_LENGTH) + "... (" + length + " bytes)";
             return new RedactedJson(text, carriesVaultData);
         } catch (JsonReader.Malformed e) {
             return null;

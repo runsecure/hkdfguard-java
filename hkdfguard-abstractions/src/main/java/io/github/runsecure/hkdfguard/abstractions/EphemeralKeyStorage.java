@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.abstractions;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.Objects;
 
 /** Where a ring's ephemeral keys keep their DEKs. */
@@ -39,6 +40,6 @@ public enum EphemeralKeyStorage {
             if (storage.portableName.equalsIgnoreCase(name))
                 return storage;
         }
-        throw new IllegalArgumentException("'" + name + "' is not an ephemeral key storage; use Managed or Native.");
+        throw new IllegalArgumentException("'" + LogText.quote(name) + "' is not an ephemeral key storage; use Managed or Native.");
     }
 }

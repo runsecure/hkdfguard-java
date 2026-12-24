@@ -251,6 +251,37 @@ class DefaultFormatProviderImplTest {
         assertThrows(EncryptedFormatException.class, () -> provider.getMaxDecryptedLength(tooLong));
     }
 
+    // 2026-12-23 I-15: a CharSequence whose length() understates what toString() gives is refused
+    // on the snapshot.
+    @Test
+    void anInputWhoseLengthUnderstatesItsText_IsRefused() {
+        var tooLong = "enc::v1234::" + "A".repeat(4088);
+        CharSequence lying = new CharSequence() {
+            @Override
+            public int length() {
+                return 10;
+            }
+
+            @Override
+            public char charAt(int index) {
+                return tooLong.charAt(index);
+            }
+
+            @Override
+            public CharSequence subSequence(int start, int end) {
+                return tooLong.subSequence(start, end);
+            }
+
+            @Override
+            public String toString() {
+                return tooLong;
+            }
+        };
+
+        assertThrows(EncryptedFormatException.class, () -> provider.parse(lying));
+        assertThrows(EncryptedFormatException.class, () -> provider.getMaxDecryptedLength(lying));
+    }
+
     @Test
     void aCustomLimit_AppliesToFormatAndParse() {
         var small = new DefaultFormatProviderImpl(64);

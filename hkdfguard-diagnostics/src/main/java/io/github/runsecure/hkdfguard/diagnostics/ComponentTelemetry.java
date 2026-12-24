@@ -91,12 +91,14 @@ public final class ComponentTelemetry {
             sharedFlagOwner.setSensitiveLoggingEnabled(enabled);
             return;
         }
+        // Logged under the lock, so concurrent changes are logged in the order they were made and
+        // the last line logged is the value now in force. Changes are rare; the lock is this one's.
         synchronized (this) {
             if (sensitiveLoggingEnabled == enabled)
                 return;
             sensitiveLoggingEnabled = enabled;
+            HkdfGuardLog.sensitiveLoggingChanged(LOGGER, sourceName, enabled);
         }
-        HkdfGuardLog.sensitiveLoggingChanged(LOGGER, sourceName, enabled);
     }
 
     /**

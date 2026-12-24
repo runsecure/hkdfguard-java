@@ -392,8 +392,14 @@ public final class KeyRingBuilder {
                 }
 
                 return ring;
-            } catch (Exception e) {
-                ring.close();
+            } catch (Exception | Error e) {
+                // Errors too (an OutOfMemoryError, a LinkageError from a provider): the keys
+                // already added are released either way.
+                try {
+                    ring.close();
+                } catch (RuntimeException | Error closing) {
+                    e.addSuppressed(closing);
+                }
                 throw e;
             }
         }

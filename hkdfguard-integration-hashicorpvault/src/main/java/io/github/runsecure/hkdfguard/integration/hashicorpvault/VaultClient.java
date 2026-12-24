@@ -720,10 +720,13 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     private static void checkGenericPath(String path) {
         for (var i = 0; i < path.length(); i++) {
             var c = path.charAt(i);
-            var spaceOrControl = c <= ' ' || c == 0x7F || Character.isSpaceChar(c) || Character.isISOControl(c);
+            // Formatting characters too - bidirectional overrides, zero-width characters - which
+            // would make the path read differently in a message or a log than it is.
+            var spaceOrControl = c <= ' ' || c == 0x7F || Character.isSpaceChar(c) || Character.isISOControl(c)
+                    || Character.getType(c) == Character.FORMAT;
             if (c == '?' || c == '#' || c == '%' || c == '\\' || spaceOrControl || NOT_IN_A_URL.indexOf(c) >= 0)
                 throw new IllegalArgumentException("The Vault path '" + VaultResponseException.quote(path, 256)
-                        + "' holds '" + (spaceOrControl ? "a space or control character" : String.valueOf(c))
+                        + "' holds '" + (spaceOrControl ? "a space, control or formatting character" : String.valueOf(c))
                         + "', which would change what the request reaches, or can't be sent unescaped.");
         }
         var start = 0;
@@ -772,7 +775,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var timeout = options.requestTimeout();
         var hasDeadline = !timeout.isZero();
         var deadline = hasDeadline ? System.nanoTime() + VaultHttp.saturatedNanos(timeout) : Long.MAX_VALUE;
-        var timedOut = "Vault didn't answer " + method + " " + path + " within " + timeout + ".";
+        var timedOut = "Vault didn't answer " + method + " '" + VaultResponseException.quote(path, 256) + "' within " + timeout + ".";
 
         var sent = sendCore(method, path, body, bodyLength, query, modifiers, deadline, hasDeadline);
         var response = sent.response();
@@ -782,7 +785,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             try {
                 if (!content.readFrom(stream, MAX_RESPONSE_LENGTH)) {
                     // The client's own words, nothing Vault sent: logged as they are.
-                    var tooLong = "Vault's response to " + method + " " + path + " is over " + MAX_RESPONSE_LENGTH + " bytes, so it wasn't read.";
+                    var tooLong = "Vault's response to " + method + " '" + VaultResponseException.quote(path, 256) + "' is over " + MAX_RESPONSE_LENGTH + " bytes, so it wasn't read.";
                     throw new VaultRequestException(tooLong, tooLong, response.statusCode());
                 }
             } catch (IOException e) {
@@ -825,7 +828,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             throw new IllegalArgumentException("The request to Vault path '" + VaultResponseException.quote(path, 256)
                     + "' isn't a valid URL: a path segment or query parameter holds a character that can't be sent.");
         }
-        var timedOut = "Vault didn't answer " + method + " " + path + " within " + options.requestTimeout() + ".";
+        var timedOut = "Vault didn't answer " + method + " '" + VaultResponseException.quote(path, 256) + "' within " + options.requestTimeout() + ".";
 
         var limiter = options.rateLimiter();
         if (limiter != null && !limiter.acquire(hasDeadline ? deadline - System.nanoTime() : Long.MAX_VALUE))
@@ -869,7 +872,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             // and where the redirect goes.
             if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
                 logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
-                        .log("Vault redirected {} {} to {}; following it.", method, path, withoutQuery(target));
+                        .log("Vault redirected {} '{}' to {}; following it.", method, VaultResponseException.quote(path, 256), withoutQuery(target));
             else
                 logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
                         .log("Vault redirected {} to {}; following it.", method, origin(target));
@@ -988,7 +991,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                     : sensitive ? shownWithSensitiveLogging(failure) : RedactedException.describe(failure);
             // The path, which can name a secret, only while sensitive logging is on.
             if (sensitive)
-                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} {} failed ({}); retry {} of {} in {}.", method, path,
+                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} '{}' failed ({}); retry {} of {} in {}.", method, VaultResponseException.quote(path, 256),
                         reason, attempt + 1, retry.retryMax(), delay);
             else
                 logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} failed ({}); retry {} of {} in {}.", method,

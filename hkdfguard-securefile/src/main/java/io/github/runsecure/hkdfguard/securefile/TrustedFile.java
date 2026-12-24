@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.securefile;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFileStatus;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFiles;
 import io.github.runsecure.hkdfguard.platform.windows.WindowsAccessRules;
@@ -10,6 +11,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -17,6 +20,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /**
  * Reads a file only after its location passes the platform's checks (WindowsKeyFileChecks,
@@ -207,7 +211,7 @@ public final class TrustedFile {
             total += read;
 
         if (total == buffer.length)
-            throw new FileTooLargeException("'" + path + "' is larger than " + (buffer.length - 1) + " bytes, the most it may be.");
+            throw new FileTooLargeException("'" + LogText.quote(path, LogText.MAX_QUOTED_PATH_LENGTH) + "' is larger than " + (buffer.length - 1) + " bytes, the most it may be.");
         return total;
     }
 
@@ -275,23 +279,40 @@ public final class TrustedFile {
         }
         // What the walk saw at each path, so the file opened can be matched to the one it approved.
         var seen = new HashMap<String, UnixFileStatus>();
+        // The platform layer can't quote (LogText): what it throws naming a path is quoted here.
         var resolved = UnixKeyFileChecks.resolveTrusted(absolute, trust, component -> {
-            var status = UnixFiles.statusOrNull(component);
+            UnixFileStatus status;
+            try {
+                status = UnixFiles.statusOrNull(component);
+            } catch (IOException e) {
+                throw quotingPath(e, component);
+            }
             if (status != null)
                 seen.put(component, status);
             return status;
-        }, UnixFiles::readLink);
+        }, link -> {
+            try {
+                return UnixFiles.readLink(link);
+            } catch (IOException e) {
+                throw quotingPath(e, link);
+            }
+        });
         var approved = seen.get(resolved);
         if (approved == null)
-            throw new IOException("'" + text + "' resolved to '" + resolved + "', which the checks did not examine.");
+            throw new IOException("'" + quoted(text) + "' resolved to '" + quoted(resolved) + "', which the checks did not examine.");
 
         // Opened once, by the path the walk resolved - never through a link, encoded as the walk
         // encoded it - and then shown, by its descriptor, to be the very file the walk approved.
-        var file = UnixFiles.open(resolved);
+        UnixFiles.OpenFile file;
+        try {
+            file = UnixFiles.open(resolved);
+        } catch (IOException e) {
+            throw quotingPath(e, resolved);
+        }
         try {
             if (!file.status().isSameFileAs(approved))
-                throw new AccessDeniedException(text, null, "'" + text + "' changed between its checks and its opening: the file opened at '"
-                        + resolved + "' is not the one that was checked.");
+                throw new AccessDeniedException(quoted(text), null, "'" + quoted(text) + "' changed between its checks and its opening: the file "
+                        + "opened at '" + quoted(resolved) + "' is not the one that was checked.");
             return new OpenedFile(text, resolved, file, new InputStream() {
                 @Override
                 public int read() throws IOException {
@@ -301,13 +322,52 @@ public final class TrustedFile {
 
                 @Override
                 public int read(byte[] buffer, int offset, int length) throws IOException {
-                    return file.read(buffer, offset, length);
+                    try {
+                        return file.read(buffer, offset, length);
+                    } catch (IOException e) {
+                        throw quotingPath(e, resolved);
+                    }
                 }
             });
         } catch (IOException | RuntimeException e) {
             file.close();
             throw e;
         }
+    }
+
+    private static String quoted(String path) {
+        return LogText.quote(path, LogText.MAX_QUOTED_PATH_LENGTH);
+    }
+
+    /**
+     * e, with path quoted (LogText.quote) wherever it names it: a copy of the same type, without
+     * e as its cause, whose message would repeat the path as it is. e itself when quoting changes
+     * nothing, or when it is of a type not copied.
+     */
+    static IOException quotingPath(IOException e, String path) {
+        var quotedPath = quoted(path);
+        if (quotedPath.equals(path))
+            return e;
+        UnaryOperator<String> quote = text -> text == null ? null : text.replace(path, quotedPath);
+        IOException copy;
+        if (e.getClass() == NoSuchFileException.class) {
+            var f = (NoSuchFileException) e;
+            copy = new NoSuchFileException(quote.apply(f.getFile()), quote.apply(f.getOtherFile()), quote.apply(f.getReason()));
+        } else if (e.getClass() == AccessDeniedException.class) {
+            var f = (AccessDeniedException) e;
+            copy = new AccessDeniedException(quote.apply(f.getFile()), quote.apply(f.getOtherFile()), quote.apply(f.getReason()));
+        } else if (e.getClass() == FileSystemException.class) {
+            var f = (FileSystemException) e;
+            copy = new FileSystemException(quote.apply(f.getFile()), quote.apply(f.getOtherFile()), quote.apply(f.getReason()));
+        } else if (e.getClass() == IOException.class) {
+            copy = new IOException(quote.apply(e.getMessage()));
+        } else {
+            return e;
+        }
+        copy.setStackTrace(e.getStackTrace());
+        for (var suppressed : e.getSuppressed())
+            copy.addSuppressed(suppressed);
+        return copy;
     }
 
     /**

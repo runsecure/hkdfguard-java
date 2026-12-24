@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.net.Socket;
 import java.security.GeneralSecurityException;
 import java.security.Principal;
@@ -105,7 +106,8 @@ public final class LoadedCertificate implements AutoCloseable {
     public X509ExtendedKeyManager createKeyManager() {
         requireOpen();
         if (privateKey == null)
-            throw new IllegalStateException("The certificate '" + certificate.getSubjectX500Principal() + "' has no private key to present.");
+            throw new IllegalStateException("The certificate '" + LogText.quote(String.valueOf(certificate.getSubjectX500Principal()), LogText.MAX_QUOTED_PATH_LENGTH)
+                    + "' has no private key to present.");
         return new KeyManagerImpl();
     }
 
@@ -124,7 +126,8 @@ public final class LoadedCertificate implements AutoCloseable {
             context.init(new KeyManager[] { keyManager }, trustManagers == null || trustManagers.length == 0 ? null : trustManagers, null);
             return context;
         } catch (GeneralSecurityException e) {
-            throw new CryptographicException("A TLS context couldn't be made for the certificate: " + e.getMessage(), e);
+            throw new CryptographicException("A TLS context couldn't be made for the certificate: "
+                    + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
     }
 

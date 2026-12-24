@@ -10,7 +10,9 @@ import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -158,7 +160,7 @@ final class NativeFunctions implements NativeApi {
     @Override
     public int wrappedKeyRelease(String service, byte[] payload) {
         var function = function("hkdfguard_wrapped_key_release");
-        try (var arena = Arena.ofConfined()) {
+        try (var arena = new ZeroingArena()) {
             return (int) function.invokeExact(arena.allocateFrom(service), copy(arena, payload), payload.length);
         } catch (RuntimeException | Error e) {
             throw e;
@@ -208,10 +210,10 @@ final class NativeFunctions implements NativeApi {
 
     // Runs call with a native output buffer of out's length and an int holding that capacity, then
     // copies the output back to out on success, if the count is within the capacity - NativeBinding
-    // holds the library to that and zeroes out otherwise. The native output is zeroed in every case
-    // before the arena goes.
+    // holds the library to that and zeroes out otherwise. The native output, and every copy made in
+    // the arena - a wrapped payload, say - is zeroed in every case before the arena goes.
     private static int call(byte[] out, int[] outLen, Call call) {
-        try (var arena = Arena.ofConfined()) {
+        try (var arena = new ZeroingArena()) {
             var output = arena.allocate(Math.max(1, out.length));
             var length = arena.allocateFrom(JAVA_INT, out.length);
             try {
@@ -228,6 +230,37 @@ final class NativeFunctions implements NativeApi {
             throw e;
         } catch (Throwable t) {
             throw new IllegalStateException("The native call failed.", t);
+        }
+    }
+
+    /**
+     * A confined arena that zeroes everything allocated in it before freeing it: what Java copies
+     * into native memory for a call - a wrapped payload, an input buffer - doesn't outlive the call.
+     */
+    private static final class ZeroingArena implements Arena {
+        private final Arena arena = Arena.ofConfined();
+        private final List<MemorySegment> allocated = new ArrayList<>();
+
+        @Override
+        public MemorySegment allocate(long byteSize, long byteAlignment) {
+            var segment = arena.allocate(byteSize, byteAlignment);
+            allocated.add(segment);
+            return segment;
+        }
+
+        @Override
+        public MemorySegment.Scope scope() {
+            return arena.scope();
+        }
+
+        @Override
+        public void close() {
+            try {
+                for (var segment : allocated)
+                    segment.fill((byte) 0);
+            } finally {
+                arena.close();
+            }
         }
     }
 

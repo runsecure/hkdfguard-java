@@ -178,7 +178,7 @@ class VaultClientResilienceTest {
                 var entry = logger.entries().getFirst();
                 assertEquals(Level.WARN, entry.level());
                 assertEquals(1, entry.eventId());
-                assertEquals(sensitive, entry.message().contains("GET /v1/auth/x/login"), entry.message());
+                assertEquals(sensitive, entry.message().contains("GET '/v1/auth/x/login'"), entry.message());
                 assertEquals(sensitive, entry.message().contains("auth/x"), entry.message());
                 assertTrue(entry.message().contains("Vault request GET"), entry.message());
                 assertTrue(entry.message().contains("503 Service Unavailable"), entry.message());
@@ -431,7 +431,7 @@ class VaultClientResilienceTest {
             var started = System.nanoTime();
             var e = assertFailsWith(TimeoutException.class, t.client().readAsync("a"));
 
-            assertTrue(e.getMessage().contains("GET /v1/a"), e.getMessage());
+            assertTrue(e.getMessage().contains("GET '/v1/a'"), e.getMessage());
             assertTrue(Duration.ofNanos(System.nanoTime() - started).compareTo(Duration.ofSeconds(2)) < 0);
         }
     }

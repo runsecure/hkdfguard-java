@@ -141,4 +141,18 @@ class VaultDisclosureTest {
         assertTrue(text.contains("auth=(not shown)") && text.contains("wrapInfo=(not shown)"), text);
         assertTrue(auth.toString().contains("policies=[default]"), auth.toString());
     }
+
+    /** 2026-12-23 L-21: what Vault sent is quoted in toString, so it can't forge a log line. */
+    @Test
+    void aResponsesToString_QuotesVaultsText() {
+        var auth = new VaultResponseAuth(null, null, List.of("a\nlevel=ERROR"), List.of(), List.of(), Map.of(), false, null, 0, false, null);
+        var wrap = new VaultResponseWrapInfo(null, null, 0, null, "sys/\u202ewrap'", null);
+        var response = new VaultResponse<>("req\r\n1", "lease\u20601", 0, false, null, List.of(), null, null);
+
+        var text = response + " " + auth + " " + wrap;
+
+        assertFalse(text.contains("\n") || text.contains("\r") || text.contains("\u202e") || text.contains("\u2060") || text.contains("'"), text);
+        assertTrue(text.contains("requestId=req??1") && text.contains("leaseId=lease?1"), text);
+        assertTrue(text.contains("policies=[a?level=ERROR]") && text.contains("creationPath=sys/?wrap?"), text);
+    }
 }

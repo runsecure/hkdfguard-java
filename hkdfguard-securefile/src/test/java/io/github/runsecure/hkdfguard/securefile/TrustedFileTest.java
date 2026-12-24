@@ -295,4 +295,30 @@ class TrustedFileTest {
     private static KeyFileTrust trustCurrentWindowsUser() {
         return KeyFileTrust.ADMINISTRATORS_ONLY.withWindowsPrincipals(WindowsTempDirectory.currentUserSid());
     }
+
+    // 2026-12-23 L-21: the platform layer can't quote, so a path it names is quoted here - in a
+    // copy of the same type, without the original as its cause.
+    @Test
+    void quotingPath_QuotesThePathInAPlatformMessage_KeepingItsType() {
+        var path = "/keys/a\nlevel=ERROR'.key";
+        var denied = new AccessDeniedException(path, null, "This account may not read '" + path + "' (EACCES).");
+
+        var quoted = TrustedFile.quotingPath(denied, path);
+
+        assertInstanceOf(AccessDeniedException.class, quoted);
+        assertFalse(quoted.getMessage().contains("\n") || quoted.getMessage().contains("ERROR'"), quoted.getMessage());
+        assertTrue(quoted.getMessage().contains("/keys/a?level=ERROR?.key"), quoted.getMessage());
+        assertEquals(null, quoted.getCause());
+        assertArrayEquals(denied.getStackTrace(), quoted.getStackTrace());
+
+        var plain = new IOException("Could not open '" + path + "' (errno 5).");
+        assertEquals(IOException.class, TrustedFile.quotingPath(plain, path).getClass());
+        assertFalse(TrustedFile.quotingPath(plain, path).getMessage().contains("\n"));
+        assertInstanceOf(NoSuchFileException.class, TrustedFile.quotingPath(new NoSuchFileException(path), path));
+        // A safe path, or a type not copied, is left as it is.
+        var safe = new IOException("Could not open '/keys/a.key'.");
+        assertSame(safe, TrustedFile.quotingPath(safe, "/keys/a.key"));
+        var tooLarge = new FileTooLargeException("'" + path + "' is too large.");
+        assertSame(tooLarge, TrustedFile.quotingPath(tooLarge, path));
+    }
 }

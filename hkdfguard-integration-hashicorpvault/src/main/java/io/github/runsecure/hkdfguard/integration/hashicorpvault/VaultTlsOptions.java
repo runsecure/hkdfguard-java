@@ -325,7 +325,8 @@ public final class VaultTlsOptions {
                 for (var file : files.filter(Files::isRegularFile).sorted().toList())
                     importCertificates(roots, read(file), file.toString());
             } catch (IOException e) {
-                throw new IllegalArgumentException("Could not list the CA certificates in " + serverCertificateDirectory + ": " + e.getMessage(), e);
+                throw new IllegalArgumentException("Could not list the CA certificates in '" + LogText.quote(String.valueOf(serverCertificateDirectory),
+                        LogText.MAX_QUOTED_PATH_LENGTH) + "': " + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
             }
         } else {
             return null;
@@ -338,10 +339,11 @@ public final class VaultTlsOptions {
         try {
             roots.addAll(certificates(pem));
         } catch (CertificateException e) {
-            throw new IllegalArgumentException("Could not read the CA certificate(s) in " + source + ": " + e.getMessage(), e);
+            throw new IllegalArgumentException("Could not read the CA certificate(s) in '" + LogText.quote(source, LogText.MAX_QUOTED_PATH_LENGTH)
+                    + "': " + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
         if (roots.size() == before)
-            throw new IllegalArgumentException(source + " holds no PEM-encoded certificate.");
+            throw new IllegalArgumentException("'" + LogText.quote(source, LogText.MAX_QUOTED_PATH_LENGTH) + "' holds no PEM-encoded certificate.");
     }
 
     // The trusted-certificate entries of the trust store.
@@ -463,7 +465,8 @@ public final class VaultTlsOptions {
                 store = KeyStore.getInstance(file.toFile(), password);
             } catch (IOException e) {
                 // A wrong password is reported as an IOException too.
-                throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': " + e.getMessage(), e);
+                throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': "
+                        + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
             }
             return use.apply(store, password);
         } finally {
@@ -633,7 +636,8 @@ public final class VaultTlsOptions {
         try {
             return Files.readAllBytes(file);
         } catch (IOException e) {
-            throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': " + e.getMessage(), e);
+            throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': "
+                    + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
     }
 

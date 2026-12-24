@@ -588,15 +588,16 @@ class VaultClientTest {
     // proxy's page) quoted. A Vault response carrying data, auth or wrap_info isn't kept.
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-        "404|{\"data\":{\"key1\":\"value1\"}}|404 Not Found: {\\\"data\\\":{\\\"key1\\\":REDACTED}}|false",
-        "404|{\"errors\":[]}|404 Not Found: {\\\"errors\\\":[]}|true",
-        "400|{\"errors\":[1, \"x\"]}|400 Bad Request: {\\\"errors\\\":[REDACTED,REDACTED]}|true",
-        "400|{\"other\":[1,{\"a\":true,\"b\":null}],\"error\":\"\"}|400 Bad Request: {\\\"other\\\":[REDACTED,{\\\"a\\\":REDACTED,\\\"b\\\":null}],\\\"error\\\":REDACTED}|true",
+        "404|{\"data\":{\"key1\":\"value1\"}}|404 Not Found: {\"data\":{\"key1\":REDACTED}}|false",
+        "404|{\"errors\":[]}|404 Not Found: {\"errors\":[]}|true",
+        "400|{\"errors\":[1, \"x\"]}|400 Bad Request: {\"errors\":[REDACTED,REDACTED]}|true",
+        "400|{\"other\":[1,{\"a\":true,\"b\":null}],\"error\":\"\"}|400 Bad Request: {\"other\":[REDACTED,{\"a\":REDACTED,\"b\":null}],\"error\":REDACTED}|true",
         "400|[\"x\", 2]|400 Bad Request: [REDACTED,REDACTED]|true",
-        "400|{\"data\":null,\"warnings\":[\"w\"]}|400 Bad Request: {\\\"data\\\":null,\\\"warnings\\\":[REDACTED]}|true",
-        "400|{\"auth\":{}}|400 Bad Request: {\\\"auth\\\":{}}|false",
-        "400|{\"wrap_info\":{\"token\":\"t\"}}|400 Bad Request: {\\\"wrap_info\\\":{\\\"token\\\":REDACTED}}|false",
-        "400|{\"x\":{\"data\":\"d\"}}|400 Bad Request: {\\\"x\\\":{\\\"data\\\":REDACTED}}|true",
+        "400|{\"data\":null,\"warnings\":[\"w\"]}|400 Bad Request: {\"data\":null,\"warnings\":[REDACTED]}|true",
+        "400|{\"auth\":{}}|400 Bad Request: {\"auth\":{}}|false",
+        "400|{\"wrap_info\":{\"token\":\"t\"}}|400 Bad Request: {\"wrap_info\":{\"token\":REDACTED}}|false",
+        "400|{\"x\":{\"data\":\"d\"}}|400 Bad Request: {\"x\":{\"data\":REDACTED}}|true",
+        "400|{\"a\\\"\\n\":1}|400 Bad Request: {\"a??\":REDACTED}|true",
         "418|this is just a string|418: this is just a string|true"})
     void vaultsRefusals_WithSensitiveLogging_ShowTheBodyRedacted(int status, String body, String message, boolean kept) {
         HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
@@ -725,7 +726,7 @@ class VaultClientTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"secret/../sys/seal", "../sys", "a/./b", "..", "secret/a?list=true", "secret/a#x", "secret/%2e%2e/sys", "secret\\a",
-            "secret/a b", "secret/a\tb", "secret/a\u007f"})
+            "secret/a b", "secret/a\tb", "secret/a\u007f", "secret/a\u202eb", "secret/a\u200bb", "secret/a\u2066b"})
     void aGenericPathThatCouldReachElsewhere_IsRefused(String path) {
         try (var t = TestClient.create()) {
             assertThrows(IllegalArgumentException.class, () -> t.client().readAsync(path));
