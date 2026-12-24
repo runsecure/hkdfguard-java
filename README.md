@@ -552,7 +552,9 @@ hkdfguard:
   unreachable. Every encryption counts against the key's encryption budget, so a fresh
   probe is encrypted at most once a minute per current key (`PROBE_REENCRYPT_INTERVAL`), and other
   polls only decrypt: polling the endpoint, however often, can't exhaust the key. A key that can
-  no longer encrypt shows as `DOWN` within that minute. Its details are `currentVersion` (the key checked) and, when it is
+  no longer encrypt shows as `DOWN` within that minute. A failed encryption is tried again only after
+  `FAILED_PROBE_RETRY_INTERVAL` (5 seconds); polls in between report the same failure without
+  calling the key. Its details are `currentVersion` (the key checked) and, when it is
   `DOWN`, `error`: a fixed message when the probe doesn't decrypt to what was encrypted, or, when
   the check throws, the exception's class and message (added by Spring's
   `AbstractHealthIndicator`). No key material, probe or ciphertext is reported. Turn it off with

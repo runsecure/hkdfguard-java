@@ -51,6 +51,15 @@
       <scope>test</scope>
     </dependency>
 
+    <!-- NativeTestEnvironment, for the health check over the real native library. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-test-support</artifactId>
+      <!-- Versioned here: the parent POM is published, and this module never is. -->
+      <version>${project.version}</version>
+      <scope>test</scope>
+    </dependency>
+
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-autoconfigure</artifactId>

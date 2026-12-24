@@ -242,6 +242,30 @@ class VaultTlsOptionsTest {
         VaultTlsOptions.builder().clientCertificatePem(certificate).clientCertificateKeyPem(key).build().createSslContext();
     }
 
+    // A certificate block missing its END line is refused, not skipped: in a combined file it would
+    // run on into the key, and was copied before being checked.
+    @Test
+    void aCertificateBlockWithoutItsEnd_IsRefused() {
+        var key = TlsMaterials.pem("PRIVATE KEY", TLS.clientKey.getEncoded());
+        var truncated = new String(pem(TLS.client), StandardCharsets.US_ASCII).replace("-----END CERTIFICATE-----", "");
+        var combined = (truncated + key).getBytes(StandardCharsets.US_ASCII);
+
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultTlsOptions.builder().clientCertificatePem(combined)
+                .clientCertificateKeyPem(key.getBytes(StandardCharsets.US_ASCII)).build().createSslContext());
+
+        assertTrue(e.getMessage().contains("no END line"), e.getMessage());
+    }
+
+    // A key file that can't be read fails as the other reading failures do.
+    @Test
+    void aKeyFileThatCantBeRead_FailsTheClientCertificate(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var certificateFile = java.nio.file.Files.write(directory.resolve("client.pem"), pem(TLS.client));
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultTlsOptions.builder().clientCertificateFile(certificateFile)
+                .clientCertificateKeyFile(directory.resolve("missing.key")).build().createSslContext());
+
+        assertTrue(e.getMessage().startsWith("Could not read the client certificate and key"), e.getMessage());
+    }
+
     @Test
     void matchesHostname_IsGoVerifyHostname() {
         var cert = TLS.serverForHostAndIp;

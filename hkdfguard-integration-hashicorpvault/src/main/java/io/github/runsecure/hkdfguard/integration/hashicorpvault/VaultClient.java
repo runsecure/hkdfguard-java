@@ -432,8 +432,10 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(path, "path");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
+        // Checked here, so a path the client refuses throws, as for the other methods.
+        var v1Path = v1Path(path);
         return run(() -> {
-            var sent = sendCore("GET", v1Path(path), null, 0, query, modifiers, Long.MAX_VALUE, false);
+            var sent = sendCore("GET", v1Path, null, 0, query, modifiers, Long.MAX_VALUE, false);
             return new VaultRawResponse(sent.response().statusCode(), sent.response().headers(), sent.response().body());
         });
     }
@@ -464,7 +466,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(body, "body");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
-        return run(() -> send("POST", v1Path(path), body, body.length, query, modifiers, JsonValue::readJsonMap));
+        var v1Path = v1Path(path);
+        return run(() -> send("POST", v1Path, body, body.length, query, modifiers, JsonValue::readJsonMap));
     }
 
     /**
@@ -481,10 +484,12 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(body, "body");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
+        // Checked before the stream is read, so a path the client refuses throws at once.
+        var v1Path = v1Path(path);
         return run(() -> {
             try (var buffer = new SecureBuffer()) {
                 buffer.readFrom(body);
-                return send("POST", v1Path(path), buffer.array(), buffer.length(), query, modifiers, JsonValue::readJsonMap);
+                return send("POST", v1Path, buffer.array(), buffer.length(), query, modifiers, JsonValue::readJsonMap);
             }
         });
     }

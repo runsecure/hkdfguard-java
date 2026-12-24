@@ -129,9 +129,24 @@ record RequestModifiers(
             if (name.toLowerCase(Locale.ROOT).startsWith("x-vault-"))
                 throw new IllegalArgumentException("The custom header '" + LogText.quote(name) + "' isn't allowed: the 'X-Vault-' prefix is for the client's own use.");
             // Refused now rather than on every request: a restricted name (Host, Content-Length...)
-            // or a value java.net.http won't send.
-            for (var value : header.getValue())
-                probe.header(name, value);
+            // or a value java.net.http won't send. The name is tried alone first, so a refused value
+            // is reported without the JDK's message, which quotes it: a header can hold a
+            // credential, and one read from a file can end in a newline.
+            try {
+                probe.header(name, "x");
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("The custom header '" + LogText.quote(name) + "' can't be sent: java.net.http "
+                        + "refuses the name (a restricted header, or a character a name can't hold).");
+            }
+            for (var value : header.getValue()) {
+                try {
+                    probe.header(name, value);
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("A value of the custom header '" + LogText.quote(name) + "' can't be sent: "
+                            + "java.net.http refuses it, most often for a control character such as a trailing newline. The value "
+                            + "isn't repeated here.");
+                }
+            }
         }
     }
 

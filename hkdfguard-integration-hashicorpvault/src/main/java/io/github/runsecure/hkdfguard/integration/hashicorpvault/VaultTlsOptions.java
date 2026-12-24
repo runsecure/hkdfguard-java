@@ -391,10 +391,12 @@ public final class VaultTlsOptions {
         // A key read from its file is this call's own, zeroed once the key is made; the options'
         // copy is read again by the next client, so is left as it is.
         var keyFromFile = clientCertificateKeyFile != null;
-        var keyPem = keyFromFile ? read(clientCertificateKeyFile) : clientCertificateKeyPem;
+        byte[] keyPem = null;
         List<X509Certificate> chain;
         PrivateKey key;
         try {
+            // Read inside the try, so a key file that can't be read still zeroes the certificate's.
+            keyPem = keyFromFile ? read(clientCertificateKeyFile) : clientCertificateKeyPem;
             chain = certificates(certificatePem);
             key = privateKey(keyPem);
         } catch (GeneralSecurityException | IllegalArgumentException e) {
@@ -530,12 +532,14 @@ public final class VaultTlsOptions {
             var bodyStart = begin + BEGIN_CERTIFICATE.length;
             var end = indexOf(pem, END_CERTIFICATE, bodyStart);
             if (end < 0)
-                break;
-            var body = Arrays.copyOfRange(pem, bodyStart, end);
-            for (var b : body) {
-                if (!isBase64OrSpace(b))
+                throw new CertificateException("A CERTIFICATE block has no END line.");
+            // Checked in place, before anything is copied: a block missing its END line could
+            // run on into the key that follows it.
+            for (var i = bodyStart; i < end; i++) {
+                if (!isBase64OrSpace(pem[i]))
                     throw new CertificateException("A CERTIFICATE block holds something other than base64.");
             }
+            var body = Arrays.copyOfRange(pem, bodyStart, end);
             certificates.add((X509Certificate) factory.generateCertificate(new ByteArrayInputStream(Base64.getMimeDecoder().decode(body))));
             from = end + END_CERTIFICATE.length;
         }

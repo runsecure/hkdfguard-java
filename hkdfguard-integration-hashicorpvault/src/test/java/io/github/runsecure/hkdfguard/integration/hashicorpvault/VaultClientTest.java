@@ -284,6 +284,20 @@ class VaultClientTest {
         }
     }
 
+    // A value java.net.http won't send - a token read from a file with its newline - is refused
+    // naming the header, never repeating the value.
+    @ParameterizedTest
+    @ValueSource(strings = {"s.secret-token\n", "s.secret-token\r\nInjected: x", "s.secret\u0000token"})
+    void aCustomHeaderValueThatCantBeSent_IsRefused_WithoutEchoingIt(String value) {
+        try (var t = TestClient.create()) {
+            var e = assertThrows(IllegalArgumentException.class, () -> t.client().setCustomHeaders(Map.of("X-Api-Key", List.of(value))));
+            assertTrue(e.getMessage().contains("'X-Api-Key'"), e.getMessage());
+            assertFalse(e.getMessage().contains("secret"), e.getMessage());
+            assertNull(e.getCause());
+            assertTrue(t.vault().requests().isEmpty());
+        }
+    }
+
     @Test
     void aCustomContentType_ReplacesTheClients() {
         try (var t = TestClient.create()) {
@@ -718,6 +732,12 @@ class VaultClientTest {
             assertThrows(IllegalArgumentException.class, () -> t.client().writeAsync(path, Map.of()));
             assertThrows(IllegalArgumentException.class, () -> t.client().listAsync(path));
             assertThrows(IllegalArgumentException.class, () -> t.client().deleteAsync(path));
+            // The raw methods throw too, before reading a stream.
+            assertThrows(IllegalArgumentException.class, () -> t.client().readRawAsync(path));
+            assertThrows(IllegalArgumentException.class, () -> t.client().writeFromBytesAsync(path, new byte[] {'{', '}'}));
+            var stream = new ByteArrayInputStream(new byte[] {'{', '}'});
+            assertThrows(IllegalArgumentException.class, () -> t.client().writeFromStreamAsync(path, stream));
+            assertEquals(2, stream.available());
             assertTrue(t.vault().requests().isEmpty());
         }
     }

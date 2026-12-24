@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.springboot;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
@@ -27,7 +28,9 @@ import org.springframework.boot.health.contributor.Health;
  * encrypted at most once per {@link #PROBE_REENCRYPT_INTERVAL} for each current key, and every
  * other poll only decrypts the last one. A key that has failed closed fails that decrypt at once;
  * a key that can no longer encrypt (past its key file's age, or its encryption limit) is reported
- * within one interval.
+ * within one interval. A failed encryption is tried again only after
+ * {@link #FAILED_PROBE_RETRY_INTERVAL}; polls in between report the same failure without calling
+ * the key, so polling a failed key costs no provider call.
  *
  * <p>DOWN means new values can't be protected: most often the current key's provider has failed
  * closed after too many failed refreshes - its KEK was revoked or became unreachable - and has
@@ -44,6 +47,9 @@ import org.springframework.boot.health.contributor.Health;
 public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
     /** The longest a probe is reused before the current key encrypts a fresh one. */
     public static final Duration PROBE_REENCRYPT_INTERVAL = Duration.ofMinutes(1);
+
+    /** The least time between a failed probe encryption and the next try. */
+    public static final Duration FAILED_PROBE_RETRY_INTERVAL = Duration.ofSeconds(5);
 
     // Distinct from every protector and cache AAD, so a probe ciphertext could never pass as a value.
     private static final byte[] AAD = "HkdfGuard.Health".getBytes(StandardCharsets.US_ASCII);
@@ -81,6 +87,11 @@ public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
     private final LongSupplier nanoTime;
     private final SecureRandom random = new SecureRandom();
     private final AtomicReference<Probe> last = new AtomicReference<>();
+    // The last failed probe encryption: the version, the failure's types (never its message), when.
+    private record FailedProbe(int version, String description, long failedAt) {
+    }
+
+    private final AtomicReference<FailedProbe> lastFailedProbe = new AtomicReference<>();
     // When a failure was last logged, on nanoTime's clock; NEVER until the first.
     private static final long NEVER = Long.MIN_VALUE;
     private final AtomicLong lastFailureLogged = new AtomicLong(NEVER);
@@ -117,20 +128,38 @@ public final class HkdfGuardHealthIndicator extends AbstractHealthIndicator {
         var probe = last.get();
         // A rotation makes another key current: it gets a probe of its own at once.
         if (probe == null || probe.version() != current.version() || now - probe.encryptedAt() >= PROBE_REENCRYPT_INTERVAL.toNanos()) {
+            var failed = lastFailedProbe.get();
+            if (failed != null && failed.version() == current.version() && now - failed.failedAt() < FAILED_PROBE_RETRY_INTERVAL.toNanos()) {
+                builder.down().withDetail("error", "The current key could not be checked: " + failed.description());
+                return;
+            }
             var plaintext = new byte[PROBE_LENGTH];
             random.nextBytes(plaintext);
-            // Encrypting zeroes the plaintext it is given, so it gets a copy and the probe survives to compare.
-            probe = new Probe(current.version(), plaintext, key.encrypt(plaintext.clone(), AAD), now);
+            byte[] ciphertext;
+            try {
+                // Encrypting zeroes the plaintext it is given, so it gets a copy and the probe survives to compare.
+                ciphertext = key.encrypt(plaintext.clone(), AAD);
+            } catch (RuntimeException e) {
+                lastFailedProbe.set(new FailedProbe(current.version(), RedactedException.describe(e), now));
+                throw e;
+            }
+            lastFailedProbe.set(null);
+            probe = new Probe(current.version(), plaintext, ciphertext, now);
             last.set(probe);
         }
 
-        var result = new byte[PROBE_LENGTH];
-        var written = key.decrypt(probe.ciphertext(), AAD, result);
-
-        if (written == PROBE_LENGTH && MessageDigest.isEqual(probe.plaintext(), result))
-            builder.up();
-        else
-            builder.down().withDetail("error", "The current key did not decrypt what it encrypted.");
+        // Sized as DataEncryptionKey.decrypt requires: the bound the value's length gives, which can
+        // be over the plaintext's (the native library refuses a smaller buffer).
+        var result = new byte[AeadValue.getMaxPlaintextLength(probe.ciphertext().length)];
+        try {
+            var written = key.decrypt(probe.ciphertext(), AAD, result);
+            if (written == PROBE_LENGTH && MessageDigest.isEqual(probe.plaintext(), Arrays.copyOf(result, PROBE_LENGTH)))
+                builder.up();
+            else
+                builder.down().withDetail("error", "The current key did not decrypt what it encrypted.");
+        } finally {
+            Arrays.fill(result, (byte) 0);
+        }
     }
 
     // At most once per interval, however often the endpoint is polled.

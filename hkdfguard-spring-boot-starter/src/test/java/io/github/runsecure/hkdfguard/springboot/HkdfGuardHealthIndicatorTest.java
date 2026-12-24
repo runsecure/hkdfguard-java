@@ -3,6 +3,7 @@ package io.github.runsecure.hkdfguard.springboot;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
@@ -18,13 +19,21 @@ import org.springframework.boot.health.contributor.Status;
 /** How often the health probe spends an encryption: the key's AES-GCM budget is finite. */
 class HkdfGuardHealthIndicatorTest {
     private static final long INTERVAL = HkdfGuardHealthIndicator.PROBE_REENCRYPT_INTERVAL.toNanos();
+    private static final long RETRY = HkdfGuardHealthIndicator.FAILED_PROBE_RETRY_INTERVAL.toNanos();
 
-    /** A key that counts its operations; its "ciphertext" is the plaintext reversed, so it round-trips. */
+    /**
+     * A key that counts its operations; its "ciphertext" is a value of the real length
+     * ({@link AeadValue#getLength}) holding the plaintext reversed and, last, its length, so it
+     * round-trips. Like the native provider, it refuses a result buffer smaller than
+     * {@link AeadValue#getMaxPlaintextLength} of the value's length, as DataEncryptionKey.decrypt
+     * documents.
+     */
     private static class CountingKey implements DataEncryptionKey {
         final AtomicInteger encryptions = new AtomicInteger();
         final AtomicInteger decryptions = new AtomicInteger();
         volatile RuntimeException encryptFailure;
         volatile RuntimeException decryptFailure;
+        volatile Runnable onEncrypt = () -> { };
 
         @Override
         public AeadAlgorithm getAlgorithm() {
@@ -34,12 +43,15 @@ class HkdfGuardHealthIndicatorTest {
         @Override
         public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
             try {
+                onEncrypt.run();
                 if (encryptFailure != null)
                     throw encryptFailure;
                 encryptions.incrementAndGet();
+                var length = AeadValue.getLength(plaintext.length);
                 for (int i = 0; i < plaintext.length; i++)
                     value[i] = plaintext[plaintext.length - 1 - i];
-                return plaintext.length;
+                value[length - 1] = (byte) plaintext.length;
+                return length;
             } finally {
                 Arrays.fill(plaintext, (byte) 0);
             }
@@ -47,17 +59,20 @@ class HkdfGuardHealthIndicatorTest {
 
         @Override
         public int getValueBufferLength(int plaintextLength) {
-            return plaintextLength;
+            return AeadValue.getLength(plaintextLength);
         }
 
         @Override
         public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
             if (decryptFailure != null)
                 throw decryptFailure;
+            if (result.length < AeadValue.getMaxPlaintextLength(ciphertext.length))
+                throw new IllegalArgumentException("Result buffer too small.");
             decryptions.incrementAndGet();
-            for (int i = 0; i < ciphertext.length; i++)
-                result[i] = ciphertext[ciphertext.length - 1 - i];
-            return ciphertext.length;
+            var length = ciphertext[ciphertext.length - 1];
+            for (int i = 0; i < length; i++)
+                result[i] = ciphertext[length - 1 - i];
+            return length;
         }
     }
 
@@ -209,13 +224,48 @@ class HkdfGuardHealthIndicatorTest {
     }
 
     @Test
-    void aFailedEncrypt_IsRetriedOnTheNextPoll_NotCached() {
+    void aFailedEncrypt_IsRetriedAfterTheRetryInterval_NotOnEveryPoll() {
+        var attempts = new AtomicInteger();
+        key.encryptFailure = new IllegalStateException("Suspended.");
+        key.onEncrypt = attempts::incrementAndGet;
+        var first = indicator.health();
+        assertThat(first.getStatus()).isEqualTo(Status.DOWN);
+
+        // Polls within the retry interval report the same failure without calling the key.
+        for (int i = 0; i < 50; i++) {
+            clock.addAndGet(RETRY / 100);
+            var health = indicator.health();
+            assertThat(health.getStatus()).isEqualTo(Status.DOWN);
+            assertThat(health.getDetails().get("error")).isEqualTo(first.getDetails().get("error"));
+        }
+        assertThat(attempts).hasValue(1);
+        assertThat(key.decryptions).hasValue(0);
+
+        key.encryptFailure = null;
+        clock.addAndGet(RETRY);
+
+        assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
+        assertThat(attempts).hasValue(2);
+        assertThat(key.encryptions).hasValue(1);
+    }
+
+    @Test
+    void aFailedEncrypt_DoesntHoldBackAnotherCurrentKey() {
         key.encryptFailure = new IllegalStateException("Suspended.");
         assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
 
-        key.encryptFailure = null;
+        ring.current = new io.github.runsecure.hkdfguard.abstractions.VersionedKey(4, new CountingKey());
 
         assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
-        assertThat(key.encryptions).hasValue(1);
+    }
+
+    // The native provider refuses a result buffer smaller than the bound the value's length gives
+    // (17 bytes for a 16-byte probe's 60-byte value); the fake key does too.
+    @Test
+    void theProbe_IsDecryptedIntoABufferAsLargeAsTheValueAllows() {
+        assertThat(AeadValue.getMaxPlaintextLength(AeadValue.getLength(16))).isGreaterThan(16);
+
+        assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
+        assertThat(key.decryptions).hasValue(1);
     }
 }
