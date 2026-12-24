@@ -13,7 +13,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class JvmDebugChannelsTest {
     private static JvmDebugChannels.Jvm jvm(String disableAttach, String... arguments) {
-        return new JvmDebugChannels.Jvm(List.of(arguments), disableAttach, "false");
+        return new JvmDebugChannels.Jvm(List.of(arguments), disableAttach);
     }
 
     @Test
@@ -35,6 +35,36 @@ class JvmDebugChannelsTest {
     void open_ReportsBoth_WhenAttachIsOnAndJdwpIsLoaded() {
         assertEquals(List.of(JvmDebugChannels.ATTACH_API, JvmDebugChannels.JDWP),
                 JvmDebugChannels.open(jvm("false", "-agentlib:jdwp=transport=dt_socket,server=y,address=5005")));
+    }
+
+    @Test
+    void open_ReportsAJmxConnector_EvenWithAttachOff() {
+        var jvm = new JvmDebugChannels.Jvm(List.of("-Dcom.sun.management.jmxremote.port=9010"), "true", List.of(),
+                List.of("com.sun.management.jmxremote.port"));
+
+        assertEquals(List.of(JvmDebugChannels.JMX), JvmDebugChannels.open(jvm));
+    }
+
+    @Test
+    void open_ReportsAllThree_InOrder() {
+        var jvm = new JvmDebugChannels.Jvm(List.of("-agentlib:jdwp"), "false", List.of(), List.of("com.sun.management.jmxremote"));
+
+        assertEquals(List.of(JvmDebugChannels.ATTACH_API, JvmDebugChannels.JDWP, JvmDebugChannels.JMX), JvmDebugChannels.open(jvm));
+    }
+
+    @Test
+    void jmxProperties_AreTheManagementAgentsSettings_Sorted() {
+        var properties = new java.util.Properties();
+        properties.setProperty("com.sun.management.jmxremote.port", "9010");
+        properties.setProperty("com.sun.management.jmxremote.authenticate", "false");
+        properties.setProperty("com.sun.management.jmxremote", "");
+        properties.setProperty("com.sun.management.config.file", "/etc/jmx.properties");
+        properties.setProperty("com.sun.management.other", "x");
+        properties.setProperty("java.version", "25");
+
+        assertEquals(List.of("com.sun.management.config.file", "com.sun.management.jmxremote", "com.sun.management.jmxremote.authenticate",
+                "com.sun.management.jmxremote.port"), JvmDebugChannels.jmxProperties(properties));
+        assertEquals(List.of(), JvmDebugChannels.jmxProperties(new java.util.Properties()));
     }
 
     @Test
@@ -69,10 +99,22 @@ class JvmDebugChannelsTest {
     }
 
     @Test
-    void writesHeapDumps_OnlyWhenTheOptionIsTrue() {
-        assertTrue(JvmDebugChannels.writesHeapDumps(new JvmDebugChannels.Jvm(List.of(), "true", "true")));
-        assertFalse(JvmDebugChannels.writesHeapDumps(new JvmDebugChannels.Jvm(List.of(), "true", "false")));
-        assertFalse(JvmDebugChannels.writesHeapDumps(new JvmDebugChannels.Jvm(List.of(), "true", null)));
+    void heapDumpOptions_AreThoseReportedTrue_InOrder() {
+        var values = new java.util.HashMap<String, String>();
+        values.put("HeapDumpOnOutOfMemoryError", "false");
+        values.put("HeapDumpAfterFullGC", "true");
+        assertEquals(List.of("HeapDumpAfterFullGC"), JvmDebugChannels.heapDumpOptions(values::get));
+        values.put("HeapDumpBeforeFullGC", "true");
+        values.put("HeapDumpOnOutOfMemoryError", "true");
+        assertEquals(JvmDebugChannels.HEAP_DUMP_OPTIONS, JvmDebugChannels.heapDumpOptions(values::get));
+        assertEquals(List.of(), JvmDebugChannels.heapDumpOptions(name -> null));
+    }
+
+    @Test
+    void heapDumpFlags_AreTheCommandLineOptions() {
+        assertEquals(List.of("-XX:+HeapDumpOnOutOfMemoryError", "-XX:+HeapDumpBeforeFullGC"), JvmDebugChannels.heapDumpFlags(
+                new JvmDebugChannels.Jvm(List.of(), "true", List.of("HeapDumpOnOutOfMemoryError", "HeapDumpBeforeFullGC"), List.of())));
+        assertEquals(List.of(), JvmDebugChannels.heapDumpFlags(new JvmDebugChannels.Jvm(List.of(), "true")));
     }
 
     @Test
@@ -85,6 +127,6 @@ class JvmDebugChannelsTest {
     void current_ReadsThisJvmsOptions() {
         var current = JvmDebugChannels.current();
         assertTrue(List.of("true", "false").contains(current.disableAttachMechanism()), current.toString());
-        assertTrue(List.of("true", "false").contains(current.heapDumpOnOutOfMemoryError()), current.toString());
+        assertTrue(JvmDebugChannels.HEAP_DUMP_OPTIONS.containsAll(current.heapDumpOptions()), current.toString());
     }
 }

@@ -154,7 +154,7 @@ class NativeProcessHardeningTest {
     // ---- The JVM's own ways in ----
 
     private static JvmDebugChannels.Jvm jvm(String disableAttach, String... arguments) {
-        return new JvmDebugChannels.Jvm(List.of(arguments), disableAttach, "false");
+        return new JvmDebugChannels.Jvm(List.of(arguments), disableAttach);
     }
 
     @Test
@@ -177,6 +177,29 @@ class NativeProcessHardeningTest {
 
         assertTrue(exception.getMessage().contains("JDWP"), exception.getMessage());
         assertFalse(exception.getMessage().contains("10.1.2.3"), exception.getMessage());
+    }
+
+    @Test
+    void heapDumpWarning_NamesEveryOptionThatIsOn() {
+        assertEquals("Process hardening was applied, but the JVM runs with -XX:+HeapDumpOnOutOfMemoryError, which writes the whole "
+                + "heap, plaintexts included, to a file. Start it without it.",
+                NativeProcessHardening.heapDumpWarning(List.of("-XX:+HeapDumpOnOutOfMemoryError")));
+        assertEquals("Process hardening was applied, but the JVM runs with -XX:+HeapDumpBeforeFullGC, -XX:+HeapDumpAfterFullGC, "
+                + "which write the whole heap, plaintexts included, to a file. Start it without them.",
+                NativeProcessHardening.heapDumpWarning(List.of("-XX:+HeapDumpBeforeFullGC", "-XX:+HeapDumpAfterFullGC")));
+    }
+
+    @Test
+    void checkJvm_RefusesAJmxConnector_WithoutEchoingItsSettings_AndWarnsWithAllowDebugging() {
+        var jvm = new JvmDebugChannels.Jvm(List.of("-Dcom.sun.management.jmxremote.port=9010"), "true", List.of(),
+                List.of("com.sun.management.jmxremote.authenticate", "com.sun.management.jmxremote.port"));
+
+        var exception = assertThrows(IllegalStateException.class, () -> NativeProcessHardening.checkJvm(jvm, false));
+
+        assertTrue(exception.getMessage().contains("a JMX connector is configured"), exception.getMessage());
+        assertTrue(exception.getMessage().contains("ALLOW_DEBUGGING"), exception.getMessage());
+        assertFalse(exception.getMessage().contains("9010"), exception.getMessage());
+        NativeProcessHardening.checkJvm(jvm, true);
     }
 
     @Test

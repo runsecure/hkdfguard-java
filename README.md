@@ -536,6 +536,13 @@ hkdfguard:
   `my-service.api-key`. Spring would also find that value as `my-service.apikey`, but it would not
   decrypt under that spelling. An environment variable (`MY_SERVICE_API_KEY`) holding a value
   encrypted for `my-service.api-key` decrypts under that name.
+- **Heap dumps:** with Actuator, the application fails to start while the `heapdump` endpoint is
+  available (allowed and exposed, over the web or on Cloud Foundry), since anyone who can call it
+  gets every plaintext in the heap. Remove `heapdump` from
+  `management.endpoints.web.exposure.include`, or set `management.endpoint.heapdump.access=none`.
+  For development, `hkdfguard-hardening.allow-debugging=true` lets it start with a warning. This
+  property sits outside the `hkdfguard` prefix, which binds only `HkdfGuardOptions`. Jolokia, or
+  another endpoint that reaches MBeans, isn't checked; keep it off.
 - **Health:** with Actuator, `/actuator/health` gains an `hkdfguard` component that decrypts a
   random probe the current key encrypted. It reports `DOWN` when that key can't protect new
   values, most often because the native library suspended it after its KEK was revoked or became
@@ -785,22 +792,34 @@ public static void main(String[] args) {
 
 The native hardening doesn't close the JVM's own ways in, which use neither ptrace nor a crash
 dump: the **Attach API** (`jcmd`, `jstack`, `jmap`, VisualVM, profilers, dynamically loaded agents),
-which any process of the same user can use to dump the heap or load an agent, and a **JDWP debug
-agent**, which authenticates no one, so whoever reaches its socket can read the heap and run code.
-So `apply()` first checks the JVM, and throws `IllegalStateException` before changing anything
-unless it was started with these options:
+which any process of the same user can use to dump the heap or load an agent, a **JDWP debug
+agent**, which authenticates no one, so whoever reaches its socket can read the heap and run code,
+and a **JMX connector**, through which `HotSpotDiagnosticMXBean` writes the heap to a file and the
+`DiagnosticCommand` MBean loads an agent. So `apply()` first checks the JVM, and throws
+`IllegalStateException` before changing anything unless it was started with these options:
 
 ```bash
-java -XX:+DisableAttachMechanism -XX:-HeapDumpOnOutOfMemoryError \
+java -XX:+DisableAttachMechanism \
      --enable-native-access=io.github.runsecure.hkdfguard.nativelib.interop,io.github.runsecure.hkdfguard.platform \
      -jar my-service.jar
 ```
 
-and without `-agentlib:jdwp`, `-Xrunjdwp` or an `-agentpath:` to the JDWP library, including any
-that `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` add. On a JVM that doesn't report
-`DisableAttachMechanism` (one that isn't HotSpot), it can't confirm the Attach API is off and
-refuses. `-XX:+HeapDumpOnOutOfMemoryError` is no way in, but it writes the heap, plaintexts
-included, to a file, so `apply()` logs a warning when it is on.
+and without `-agentlib:jdwp`, `-Xrunjdwp` or an `-agentpath:` to the JDWP library, and without any
+`com.sun.management.jmxremote*` system property or a `com.sun.management.config.file`, including
+any that `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` add. Any JMX property counts, so
+`-Dcom.sun.management.jmxremote.authenticate=true` alone is refused too: the check fails closed,
+and doesn't echo the properties' values. On a JVM that doesn't report `DisableAttachMechanism`
+(one that isn't HotSpot), it can't confirm the Attach API is off and refuses.
+`-XX:+HeapDumpOnOutOfMemoryError`, `-XX:+HeapDumpBeforeFullGC` and `-XX:+HeapDumpAfterFullGC` are
+no way in, but they write the heap, plaintexts included, to a file, so `apply()` logs a warning
+naming any that is on.
+
+What the check can't see is a way in the application opens itself, inside the JVM: a JMX
+connector it starts with `JMXConnectorServerFactory`, or an HTTP endpoint that dumps the heap or
+reaches MBeans, such as Spring Boot Actuator's `heapdump` or Jolokia. Those are just as open, so
+keep them off. The Spring Boot starter refuses to start while Actuator's `heapdump` endpoint is
+available (see [Spring Boot](#spring-boot)). `-XX:-UsePerfData` also keeps the JVM's performance
+counters, which other processes of the same user can read, out of a shared file.
 
 **Debugging a hardened application.** Java debuggers (IntelliJ, VS Code, Eclipse) connect through
 JDWP, so for a development run pass `ProcessHardeningOption.ALLOW_DEBUGGING`: the attach and JDWP

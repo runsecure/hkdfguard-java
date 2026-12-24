@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Properties;
+import java.util.function.Function;
 
 /**
  * The JVM's own ways in for a debugger or diagnostic tool, which the native hardening can't close
@@ -17,9 +19,16 @@ import java.util.Objects;
  * heap dump or load an agent. {@code -XX:+DisableAttachMechanism} turns it off.</li>
  * <li><b>A JDWP agent</b> ({@code -agentlib:jdwp}, {@code -Xrunjdwp}), what Java debuggers connect
  * to. It authenticates no one: whoever reaches its socket can read the heap and run code.</li>
+ * <li><b>A JMX connector</b> the JVM's management agent starts from {@code com.sun.management.jmxremote*}
+ * system properties or a {@code com.sun.management.config.file}: remote with
+ * {@code jmxremote.port} (unauthenticated with {@code jmxremote.authenticate=false}), local to the
+ * same user with {@code jmxremote}. Through it, HotSpotDiagnosticMXBean.dumpHeap writes the heap to a
+ * file and the DiagnosticCommand MBean runs jcmd's commands - GC.heap_dump, and JVMTI.agent_load,
+ * which runs code. Any such property counts: the check fails closed. A connector the application
+ * starts itself (JMXConnectorServerFactory) can't be seen from here.</li>
  * </ul>
- * {@code -XX:+HeapDumpOnOutOfMemoryError} is reported apart from these: it is no way in, but writes
- * the heap to a file.
+ * The {@linkplain #HEAP_DUMP_OPTIONS heap-dump options} are reported apart from these: they are no
+ * way in, but write the heap to a file.
  */
 final class JvmDebugChannels {
     static final String ATTACH_API = "the Attach API (jcmd, jstack, jmap, profilers, dynamically loaded agents) is enabled: "
@@ -28,24 +37,64 @@ final class JvmDebugChannels {
             + "so it can't be confirmed off";
     static final String JDWP = "a JDWP debug agent is loaded (-agentlib:jdwp or -Xrunjdwp, perhaps through JAVA_TOOL_OPTIONS): "
             + "anyone who reaches its socket can read the heap and run code; remove it";
+    static final String JMX = "a JMX connector is configured (com.sun.management.jmxremote* or com.sun.management.config.file, "
+            + "perhaps through JAVA_TOOL_OPTIONS): through it HotSpotDiagnosticMXBean writes the heap to a file and the DiagnosticCommand "
+            + "MBean loads agents; remove those properties";
+
+    /**
+     * The HotSpot options that make the JVM write its whole heap to a file by itself: when memory
+     * runs out, or before or after each full collection.
+     */
+    static final List<String> HEAP_DUMP_OPTIONS = List.of("HeapDumpOnOutOfMemoryError", "HeapDumpBeforeFullGC", "HeapDumpAfterFullGC");
 
     private JvmDebugChannels() {
     }
 
     /**
-     * What the JVM was started with: its input arguments, and the values of two HotSpot options,
-     * each null where the JVM doesn't report it.
+     * What the JVM was started with: its input arguments, the value of DisableAttachMechanism (null
+     * where the JVM doesn't report it), those of the {@link #HEAP_DUMP_OPTIONS} that are on, and the
+     * names of the system properties that configure its JMX management agent ({@link #isJmxProperty}).
      */
-    record Jvm(List<String> inputArguments, String disableAttachMechanism, String heapDumpOnOutOfMemoryError) {
+    record Jvm(List<String> inputArguments, String disableAttachMechanism, List<String> heapDumpOptions, List<String> jmxProperties) {
         Jvm {
             inputArguments = List.copyOf(inputArguments);
+            heapDumpOptions = List.copyOf(heapDumpOptions);
+            jmxProperties = List.copyOf(jmxProperties);
+        }
+
+        /** A JVM with no heap-dump option on and no JMX connector. */
+        Jvm(List<String> inputArguments, String disableAttachMechanism) {
+            this(inputArguments, disableAttachMechanism, List.of(), List.of());
         }
     }
 
     /** This JVM. */
     static Jvm current() {
         return new Jvm(ManagementFactory.getRuntimeMXBean().getInputArguments(),
-                vmOption("DisableAttachMechanism"), vmOption("HeapDumpOnOutOfMemoryError"));
+                vmOption("DisableAttachMechanism"), heapDumpOptions(JvmDebugChannels::vmOption), jmxProperties(System.getProperties()));
+    }
+
+    /** Those of the {@link #HEAP_DUMP_OPTIONS} that {@code vmOption} reports as true, in that order. */
+    static List<String> heapDumpOptions(Function<String, String> vmOption) {
+        return HEAP_DUMP_OPTIONS.stream().filter(name -> "true".equals(vmOption.apply(name))).toList();
+    }
+
+    /**
+     * The names of the properties among {@code properties} that configure the JMX management agent
+     * ({@link #isJmxProperty}), sorted. The system properties hold every {@code -D} option, those
+     * from JAVA_TOOL_OPTIONS and JDK_JAVA_OPTIONS included.
+     */
+    static List<String> jmxProperties(Properties properties) {
+        return properties.stringPropertyNames().stream().filter(JvmDebugChannels::isJmxProperty).sorted().toList();
+    }
+
+    /**
+     * Whether a system property of this name configures the JMX management agent: any
+     * {@code com.sun.management.jmxremote} setting, or {@code com.sun.management.config.file}, which
+     * can hold them.
+     */
+    static boolean isJmxProperty(String name) {
+        return name.startsWith("com.sun.management.jmxremote") || name.equals("com.sun.management.config.file");
     }
 
     /**
@@ -54,19 +103,24 @@ final class JvmDebugChannels {
      */
     static List<String> open(Jvm jvm) {
         Objects.requireNonNull(jvm, "jvm");
-        var open = new ArrayList<String>(2);
+        var open = new ArrayList<String>(3);
         if (jvm.disableAttachMechanism() == null)
             open.add(ATTACH_API_UNKNOWN);
         else if (!"true".equals(jvm.disableAttachMechanism()))
             open.add(ATTACH_API);
         if (loadsJdwp(jvm.inputArguments()))
             open.add(JDWP);
+        if (!jvm.jmxProperties().isEmpty())
+            open.add(JMX);
         return open;
     }
 
-    /** Whether {@code jvm} writes the heap to a file when it runs out of memory. */
-    static boolean writesHeapDumps(Jvm jvm) {
-        return "true".equals(Objects.requireNonNull(jvm, "jvm").heapDumpOnOutOfMemoryError());
+    /**
+     * The options with which {@code jvm} writes its heap to a file by itself, as they are given on
+     * the command line ({@code -XX:+HeapDumpOnOutOfMemoryError}); empty when it doesn't.
+     */
+    static List<String> heapDumpFlags(Jvm jvm) {
+        return Objects.requireNonNull(jvm, "jvm").heapDumpOptions().stream().map(name -> "-XX:+" + name).toList();
     }
 
     /**

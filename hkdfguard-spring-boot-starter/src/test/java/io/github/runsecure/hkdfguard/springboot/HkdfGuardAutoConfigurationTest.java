@@ -173,6 +173,41 @@ class HkdfGuardAutoConfigurationTest {
         assertThat(HkdfGuardAutoConfiguration.buildFailure(runtime)).isNotSameAs(runtime).hasMessageNotContaining("dek-v3");
     }
 
+    // Actuator declares its heapdump endpoint bean only when the endpoint is available (allowed and
+    // exposed); web exposure needs a web application, which this module's tests don't have, so the
+    // bean is declared here directly, as Actuator would in a web application exposing it.
+    private ApplicationContextRunner withHeapDumpEndpoint() {
+        return configured.withBean(org.springframework.boot.actuate.management.HeapDumpWebEndpoint.class);
+    }
+
+    @Test
+    void anAvailableHeapDumpEndpoint_FailsStartup_NamingTheFixAndTheOptOut() {
+        withHeapDumpEndpoint().run(context -> assertThat(context.getStartupFailure()).rootCause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("heapdump endpoint is available")
+                .hasMessageContaining("management.endpoints.web.exposure.include")
+                .hasMessageContaining(HkdfGuardAutoConfiguration.ALLOW_DEBUGGING_PROPERTY + "=true"));
+        withHeapDumpEndpoint().withPropertyValues(HkdfGuardAutoConfiguration.ALLOW_DEBUGGING_PROPERTY + "=false")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void anAvailableHeapDumpEndpoint_WithAllowDebugging_OnlyWarns() {
+        withHeapDumpEndpoint().withPropertyValues(HkdfGuardAutoConfiguration.ALLOW_DEBUGGING_PROPERTY + "=true")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void aHeapDumpEndpointThatIsntAvailable_IsNoProblem() {
+        // Actuator's own auto-configuration, which declares no endpoint bean here (not exposed on the web).
+        configured.withConfiguration(AutoConfigurations.of(
+                        org.springframework.boot.actuate.autoconfigure.management.HeapDumpWebEndpointAutoConfiguration.class))
+                .withPropertyValues("management.endpoints.web.exposure.include=heapdump", "management.endpoint.heapdump.access=NONE")
+                .run(context -> assertThat(context).hasNotFailed());
+        // Without Actuator at all: the starter's own runner.
+        configured.run(context -> assertThat(context).hasNotFailed());
+    }
+
     @Test
     void aBlankServiceNameFailsStartupToo() {
         runner.withPropertyValues("hkdfguard.service-name=  ", "hkdfguard.disable-ephemeral-key-rotation=true")

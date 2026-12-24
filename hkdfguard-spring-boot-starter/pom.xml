@@ -80,6 +80,13 @@
       <version>${spring-boot.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- The heapdump endpoint check runs against Actuator's own auto-configuration. -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-actuator-autoconfigure</artifactId>
+      <version>${spring-boot.version}</version>
+      <scope>test</scope>
+    </dependency>
     <!-- The end-to-end tests load application.yml as Spring Boot does, and compose a cache collection. -->
     <dependency>
       <groupId>org.yaml</groupId>

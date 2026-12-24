@@ -1,5 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib.interop;
 
+import java.util.List;
+
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.AbstractHkdfGuardNativeLibrary;
 import java.util.Objects;
 
@@ -27,12 +29,16 @@ import java.util.Objects;
  * <p>
  * None of that closes the JVM's own ways in, which use none of ptrace, /proc/&lt;pid&gt;/mem or a
  * crash dump: the Attach API (jcmd, jstack, jmap, profilers, dynamically loaded agents), which any
- * process of the same user can use, and a JDWP debug agent, which anyone who reaches its socket can
- * use. So it first checks the JVM and throws, before changing anything, unless the JVM was started
- * with {@code -XX:+DisableAttachMechanism} and without {@code -agentlib:jdwp} or
- * {@code -Xrunjdwp} (JAVA_TOOL_OPTIONS included). {@link ProcessHardeningOption#ALLOW_DEBUGGING}
+ * process of the same user can use, a JDWP debug agent, which anyone who reaches its socket can
+ * use, and a JMX connector, through which a heap dump is written or an agent loaded. So it first
+ * checks the JVM and throws, before changing anything, unless the JVM was started with
+ * {@code -XX:+DisableAttachMechanism}, without {@code -agentlib:jdwp} or {@code -Xrunjdwp}, and
+ * without {@code com.sun.management.jmxremote*} or {@code com.sun.management.config.file} system
+ * properties (JAVA_TOOL_OPTIONS included). A JMX connector the application starts itself, or a
+ * framework's heap-dump endpoint (the Spring Boot starter refuses Actuator's), is beyond this check. {@link ProcessHardeningOption#ALLOW_DEBUGGING}
  * turns that refusal into a warning, for development. It also warns when
- * {@code -XX:+HeapDumpOnOutOfMemoryError} is on, since that writes the heap to a file.
+ * {@code -XX:+HeapDumpOnOutOfMemoryError}, {@code -XX:+HeapDumpBeforeFullGC} or
+ * {@code -XX:+HeapDumpAfterFullGC} is on, since those write the heap to a file.
  * <p>
  * It is opt-in because it is process-wide: native debuggers (lldb, gdb, Visual Studio), the
  * attach-based tools and crash dumps stop working for the application. Java debuggers keep working
@@ -54,7 +60,8 @@ public final class NativeProcessHardening {
      *
      * @param options how strict to be; none for the plain hardening
      * @throws NullPointerException           options, or one of them, is null
-     * @throws IllegalStateException          the JVM leaves the Attach API on or loads a JDWP agent
+     * @throws IllegalStateException          the JVM leaves the Attach API on, loads a JDWP agent or
+     *                                        configures a JMX connector
      *                                        (without {@link ProcessHardeningOption#ALLOW_DEBUGGING}),
      *                                        the hardening failed, or the process can't meet
      *                                        {@link ProcessHardeningOption#REQUIRE_PROTECTED_SIGNATURE};
@@ -70,16 +77,22 @@ public final class NativeProcessHardening {
         checkJvm(jvm, allowsDebugging(options));
         apply(NativeHost.library(), flags);
         var logger = System.getLogger(NativeProcessHardening.class.getName());
-        if (JvmDebugChannels.writesHeapDumps(jvm))
-            logger.log(System.Logger.Level.WARNING,
-                    "Process hardening was applied, but the JVM runs with -XX:+HeapDumpOnOutOfMemoryError, which writes the whole "
-                            + "heap, plaintexts included, to a file when memory runs out. Start it with -XX:-HeapDumpOnOutOfMemoryError.");
+        var heapDumpFlags = JvmDebugChannels.heapDumpFlags(jvm);
+        if (!heapDumpFlags.isEmpty())
+            logger.log(System.Logger.Level.WARNING, heapDumpWarning(heapDumpFlags));
         if (leavesLaterThreadsOpen(OsPlatform.current(), flags))
             logger.log(System.Logger.Level.WARNING,
                     "Process hardening was applied without REQUIRE_PROTECTED_SIGNATURE. On Windows that covers only the threads that "
                             + "exist now; the JVM starts more whenever it needs them, and other processes of this user can still read and "
                             + "change those. Pass ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE unless this process shares named "
                             + "objects with others.");
+    }
+
+    /** The warning for a JVM that writes its heap to a file by itself, with these options. */
+    static String heapDumpWarning(List<String> heapDumpFlags) {
+        return "Process hardening was applied, but the JVM runs with " + String.join(", ", heapDumpFlags) + ", which write"
+                + (heapDumpFlags.size() == 1 ? "s" : "") + " the whole heap, plaintexts included, to a file. Start it without "
+                + (heapDumpFlags.size() == 1 ? "it" : "them") + ".";
     }
 
     /** Whether {@code options} (already checked for nulls) include ALLOW_DEBUGGING. */

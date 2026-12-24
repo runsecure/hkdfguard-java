@@ -17,6 +17,8 @@ import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.CompletionException;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -129,6 +131,58 @@ public class HkdfGuardAutoConfiguration {
     /** Marks that {@link #hkdfGuardServiceNameCheck} passed; it holds nothing. */
     public static final class ServiceNameCheck {
         private ServiceNameCheck() {
+        }
+    }
+
+    /**
+     * The Spring counterpart of ProcessHardeningOption.ALLOW_DEBUGGING: true turns
+     * {@link #hkdfGuardHeapDumpEndpointCheck}'s refusal into a warning, for development. Outside the
+     * {@code hkdfguard} prefix, which binds {@link HkdfGuardOptions} alone.
+     */
+    public static final String ALLOW_DEBUGGING_PROPERTY = "hkdfguard-hardening.allow-debugging";
+
+    static final String HEAP_DUMP_ENDPOINT_CLASS = "org.springframework.boot.actuate.management.HeapDumpWebEndpoint";
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(HkdfGuardAutoConfiguration.class);
+
+    /**
+     * Fails startup when Spring Boot Actuator's {@code heapdump} endpoint is available - enabled and
+     * exposed, over the web or Cloud Foundry - unless {@value #ALLOW_DEBUGGING_PROPERTY} is true, which
+     * logs a warning instead. Whoever reaches the endpoint downloads the whole heap: plaintexts,
+     * decrypted secrets and managed keys' DEKs, which process hardening keeps from other processes.
+     * Actuator declares the endpoint's bean only when it is available, so its declaration is what is
+     * checked. Never lazy, so that it also runs under {@code spring.main.lazy-initialization}.
+     *
+     * @param environment the application's configuration
+     * @param beans       tells whether Actuator declared the endpoint
+     * @param context     the application's class loader
+     * @return a marker that the check passed
+     * @throws IllegalStateException the endpoint is available and debugging isn't allowed
+     */
+    @Bean
+    @Lazy(false)
+    public HeapDumpEndpointCheck hkdfGuardHeapDumpEndpointCheck(Environment environment, ListableBeanFactory beans, ApplicationContext context) {
+        Class<?> endpoint;
+        try {
+            endpoint = Class.forName(HEAP_DUMP_ENDPOINT_CLASS, false, context.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError e) {
+            return new HeapDumpEndpointCheck(); // no Actuator
+        }
+        if (beans.getBeanNamesForType(endpoint, true, false).length == 0)
+            return new HeapDumpEndpointCheck();
+
+        var problem = "Spring Boot Actuator's heapdump endpoint is available: whoever reaches it downloads the whole heap, plaintexts and"
+                + " decrypted secrets included";
+        if (!environment.getProperty(ALLOW_DEBUGGING_PROPERTY, Boolean.class, false))
+            throw new IllegalStateException(problem + ". Remove heapdump from management.endpoints.web.exposure.include, or set"
+                    + " management.endpoint.heapdump.access=none; or set " + ALLOW_DEBUGGING_PROPERTY + "=true to start anyway in development.");
+        LOGGER.warn("{}. Starting anyway, as {}=true; don't use it in production.", problem, ALLOW_DEBUGGING_PROPERTY);
+        return new HeapDumpEndpointCheck();
+    }
+
+    /** Marks that {@link #hkdfGuardHeapDumpEndpointCheck} passed; it holds nothing. */
+    public static final class HeapDumpEndpointCheck {
+        private HeapDumpEndpointCheck() {
         }
     }
 
