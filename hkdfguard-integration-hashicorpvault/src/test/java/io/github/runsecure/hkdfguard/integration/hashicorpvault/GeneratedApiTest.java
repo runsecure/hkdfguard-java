@@ -173,6 +173,38 @@ class GeneratedApiTest {
         }
     }
 
+    /**
+     * Security review L-09: a KV version 1 path goes straight after the mount path, and Vault
+     * decodes its escaped '/'; with the mount path "admin" a namespace, "sys/..." would be namespace
+     * admin's sys API. Only the first segment, only whole, and only where nothing follows the mount.
+     */
+    @Test
+    void aKvVersion1Path_StartingWithVaultsOwnApi_IsRefused_UnlessReservedSegmentsAreAllowed() {
+        try (var t = TestClient.create()) {
+            t.vault().respond = r -> new FakeVault.Answer(200, "{\"data\":{}}");
+            var admin = VaultRequestOptions.builder().mountPath("admin").build();
+            var secrets = t.client().secrets();
+
+            for (var path : List.of("sys/policies/acl/x", "/sys/policies/acl/x", "SYS/x", "auth/token/create", "identity", "identity/entity")) {
+                var e = assertThrows(IllegalArgumentException.class, () -> secrets.kvV1ReadAsync(path, admin), path);
+                assertTrue(e.getMessage().contains("Vault's own API"), e.getMessage());
+                assertThrows(IllegalArgumentException.class, () -> secrets.kvV1WriteAsync(path, Map.of("a", "b"), admin), path);
+                assertThrows(IllegalArgumentException.class, () -> secrets.kvV1DeleteAsync(path, admin), path);
+                assertThrows(IllegalArgumentException.class, () -> secrets.kvV1ListAsync(path, admin), path);
+            }
+            assertTrue(t.vault().requests().isEmpty());
+
+            await(secrets.kvV1ReadAsync("system/x", admin));
+            await(secrets.kvV1ReadAsync("app/sys", admin));
+            await(secrets.kvV1ReadAsync("sys/x", VaultRequestOptions.builder().mountPath("admin").allowReservedMountSegments(true).build()));
+            // KV version 2's path follows "data/": nothing to refuse.
+            await(secrets.kvV2ReadAsync("sys/x", VaultRequestOptions.builder().mountPath("admin").build()));
+
+            assertEquals(List.of("/v1/admin/system%2Fx", "/v1/admin/app%2Fsys", "/v1/admin/sys%2Fx", "/v1/admin/data/sys%2Fx"),
+                    t.vault().requests().stream().map(FakeVault.Received::pathAndQuery).toList());
+        }
+    }
+
     @Test
     void aMountPathThatOnlyStartsLikeAReservedOne_AndAnAuthMethodsMount_AreAllowed() {
         try (var t = TestClient.create()) {

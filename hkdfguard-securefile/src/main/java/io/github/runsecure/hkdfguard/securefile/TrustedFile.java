@@ -10,6 +10,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileSystemException;
 import java.nio.file.NoSuchFileException;
@@ -35,7 +36,8 @@ import java.util.function.UnaryOperator;
  * buffer is allocated at that size up front, so keep it close to the largest file expected.
  * <p>
  * A trusted file is expected to be small and on a local drive, so it is read on the calling thread,
- * and the future returned is already complete. Windows, Linux and Apple silicon Macs are supported;
+ * and the future returned is already complete. Windows, x86-64 and arm64 Linux, and Apple silicon
+ * Macs are supported;
  * the application grants this module native access. Never used for a key file, which only the
  * native library reads (hkdfguard-dotnet docs/specs/native-integration-v1.md D13).
  */
@@ -128,7 +130,28 @@ public final class TrustedFile {
         validateArguments(path, trust, 1);
 
         try (var file = openTrusted(path, trust)) {
-            return Path.of(file.location());
+            var location = file.location();
+            // On Linux and macOS the checks name each file by its UTF-8 bytes; a Path is opened by
+            // the bytes sun.jnu.encoding gives its name. Where those differ, a name that isn't ASCII
+            // would be opened as other bytes - another file, or none - than the one checked.
+            if (!isWindows() && !location.chars().allMatch(c -> c < 0x80) && !jnuEncodingIsUtf8())
+                throw new IOException("'" + quoted(path.toString()) + "' has a name that isn't ASCII, and file names here are encoded as "
+                        + quoted(System.getProperty("sun.jnu.encoding")) + ", not UTF-8, so the file checked can't be named for another open."
+                        + " Run with a UTF-8 locale.");
+            return Path.of(location);
+        }
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+    }
+
+    private static boolean jnuEncodingIsUtf8() {
+        var encoding = System.getProperty("sun.jnu.encoding");
+        try {
+            return encoding != null && java.nio.charset.Charset.forName(encoding).equals(StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -138,8 +161,10 @@ public final class TrustedFile {
      * Linux and macOS have no such exclusion: there the checks establish that only administrators and
      * {@code trust} can write the file or any folder above it, and the file is opened once, never
      * through a symbolic link, and refused unless its descriptor names the very file - device, inode,
-     * owner, group, permissions - the checks approved. A trusted writer rewriting it in place can
-     * still be read mid-write. Dispatches to one platform's wiring; each is exercised by the
+     * owner, group, permissions - the checks approved. A file put there between the checks and the
+     * open - a trusted deployer renaming a new file into place - is checked and opened again, up to
+     * {@link #UNIX_OPEN_ATTEMPTS} times in all. A trusted writer rewriting it in place can still be
+     * read mid-write. Dispatches to one platform's wiring; each is exercised by the
      * real-file tests on its own platform.
      *
      * @throws java.nio.file.NoSuchFileException   the file, or a folder in its path, doesn't exist
@@ -266,8 +291,27 @@ public final class TrustedFile {
         }
     }
 
+    // How many times the walk and open are made before a file that keeps changing in between is
+    // refused: a trusted deployer renaming a new file over the old one, as the README recommends,
+    // can land once between them; a file replaced on every attempt is refused.
+    static final int UNIX_OPEN_ATTEMPTS = 3;
+
+    // For tests only: run between each walk and its open, given the path the walk resolved, to
+    // put another file there as a deployer's rename might. Null otherwise.
+    static volatile java.util.function.Consumer<String> beforeUnixOpenForTesting;
+
     // Wires the UnixKeyFileChecks policy to real files; exercised by the Unix-only real-file tests.
     private static OpenedFile openUnix(Path path, KeyFileTrust trust) throws IOException {
+        for (var attempt = 1; ; attempt++) {
+            var opened = openUnixOnce(path, trust, attempt == UNIX_OPEN_ATTEMPTS);
+            if (opened != null)
+                return opened;
+        }
+    }
+
+    // One walk and open; null, the file closed, if the file opened isn't the one the walk approved
+    // and this isn't the last attempt.
+    private static OpenedFile openUnixOnce(Path path, KeyFileTrust trust, boolean last) throws IOException {
         // The working directory is already a resolved path; resolveTrusted handles ".." itself.
         var text = path.toString();
         String absolute;
@@ -303,6 +347,9 @@ public final class TrustedFile {
 
         // Opened once, by the path the walk resolved - never through a link, encoded as the walk
         // encoded it - and then shown, by its descriptor, to be the very file the walk approved.
+        var beforeOpen = beforeUnixOpenForTesting;
+        if (beforeOpen != null)
+            beforeOpen.accept(resolved);
         UnixFiles.OpenFile file;
         try {
             file = UnixFiles.open(resolved);
@@ -310,9 +357,14 @@ public final class TrustedFile {
             throw quotingPath(e, resolved);
         }
         try {
-            if (!file.status().isSameFileAs(approved))
-                throw new AccessDeniedException(quoted(text), null, "'" + quoted(text) + "' changed between its checks and its opening: the file "
-                        + "opened at '" + quoted(resolved) + "' is not the one that was checked.");
+            if (!file.status().isSameFileAs(approved)) {
+                if (!last) {
+                    file.close();
+                    return null;
+                }
+                throw new AccessDeniedException(quoted(text), null, "'" + quoted(text) + "' changed between its checks and its opening, "
+                        + UNIX_OPEN_ATTEMPTS + " times: the file opened at '" + quoted(resolved) + "' is not the one that was checked.");
+            }
             return new OpenedFile(text, resolved, file, new InputStream() {
                 @Override
                 public int read() throws IOException {
@@ -329,8 +381,13 @@ public final class TrustedFile {
                     }
                 }
             });
-        } catch (IOException | RuntimeException e) {
-            file.close();
+        } catch (Throwable e) {
+            // An Error too: the descriptor is never left open.
+            try {
+                file.close();
+            } catch (IOException | RuntimeException closing) {
+                e.addSuppressed(closing);
+            }
             throw e;
         }
     }

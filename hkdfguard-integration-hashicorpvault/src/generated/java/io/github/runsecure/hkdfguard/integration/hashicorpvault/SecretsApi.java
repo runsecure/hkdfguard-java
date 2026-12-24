@@ -191,7 +191,7 @@ public final class SecretsApi {
      */
     public CompletableFuture<VaultResponse<Map<String, JsonValue>>> kvV1ReadAsync(String path, VaultRequestOptions options) {
         Objects.requireNonNull(path, "path");
-        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapePathSegment(path);
+        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapeSecretPath(path, options);
         var query = VaultClient.queryParameters(options);
         return client.sendAsync("GET", requestPath, null, query, options, JsonValue::readJsonMap);
     }
@@ -223,7 +223,7 @@ public final class SecretsApi {
     public CompletableFuture<VaultResponse<Map<String, JsonValue>>> kvV1WriteAsync(String path, Map<String, ?> request, VaultRequestOptions options) {
         Objects.requireNonNull(path, "path");
         Objects.requireNonNull(request, "request");
-        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapePathSegment(path);
+        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapeSecretPath(path, options);
         var query = VaultClient.queryParameters(options);
         return client.sendAsync("POST", requestPath, request, query, options, JsonValue::readJsonMap);
     }
@@ -254,7 +254,7 @@ public final class SecretsApi {
      */
     public CompletableFuture<VaultResponse<Map<String, JsonValue>>> kvV1DeleteAsync(String path, VaultRequestOptions options) {
         Objects.requireNonNull(path, "path");
-        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapePathSegment(path);
+        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapeSecretPath(path, options);
         var query = VaultClient.queryParameters(options);
         return client.sendAsync("DELETE", requestPath, null, query, options, JsonValue::readJsonMap);
     }
@@ -284,7 +284,7 @@ public final class SecretsApi {
      */
     public CompletableFuture<VaultResponse<StandardListResponse>> kvV1ListAsync(String path, VaultRequestOptions options) {
         Objects.requireNonNull(path, "path");
-        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapePathSegmentOrEmpty(path) + "/";
+        var requestPath = "/v1/" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, "kv-v1")) + "/" + VaultClient.escapeSecretPathOrEmpty(path, options) + "/";
         var query = VaultClient.queryParameters(options);
         query.add(Map.entry("list", "true"));
         return client.sendAsync("GET", requestPath, null, query, options, StandardListResponse::fromJson);

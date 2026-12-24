@@ -8,7 +8,9 @@ import java.util.Map;
 /**
  * Just enough JSON for the generator: a document read into LinkedHashMap (members in document
  * order), ArrayList, String, {@link Number} (a number's text, as written), Boolean and null, and
- * written back compactly. The generator's only inputs are the spec and its settings.
+ * written back compactly. The generator's only inputs are the spec and its settings. An object
+ * that names a member twice is refused, not read as its last value (which member a reader takes
+ * differs between readers), and so is nesting deeper than {@link #MAX_DEPTH}.
  */
 final class Json {
     /** A number, kept as its JSON text so it's written back as it was read. */
@@ -19,8 +21,12 @@ final class Json {
         }
     }
 
+    /** How deeply objects and arrays may nest: far more than Vault's spec needs. */
+    static final int MAX_DEPTH = 128;
+
     private final String text;
     private int position;
+    private int depth;
 
     private Json(String text) {
         this.text = text;
@@ -130,15 +136,22 @@ final class Json {
             throw error("Unexpected end of text");
 
         var c = text.charAt(position);
+        if ((c == '{' || c == '[') && ++depth > MAX_DEPTH)
+            throw error("Nested more than " + MAX_DEPTH + " deep");
         return switch (c) {
-            case '{' -> object();
-            case '[' -> array();
+            case '{' -> exit(object());
+            case '[' -> exit(array());
             case '"' -> string();
             case 't' -> literal("true", Boolean.TRUE);
             case 'f' -> literal("false", Boolean.FALSE);
             case 'n' -> literal("null", null);
             default -> number();
         };
+    }
+
+    private <T> T exit(T container) {
+        depth--;
+        return container;
     }
 
     private Map<String, Object> object() {
@@ -153,7 +166,12 @@ final class Json {
             skipWhitespace();
             if (peek() != '"')
                 throw error("Expected a property name");
+            var at = position;
             var name = string();
+            if (map.containsKey(name)) {
+                position = at;
+                throw error("The member \"" + name + "\" is named twice");
+            }
             skipWhitespace();
             expect(':');
             skipWhitespace();

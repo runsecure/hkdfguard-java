@@ -240,10 +240,16 @@ Four things the generated methods do for you, each of which the .NET client does
   segment is refused regardless. The secret cache and pipeline writer apply the same check to
   their `mountPath`, with the same `allowReservedMountSegments` option. An auth method's mount path
   goes under `/v1/auth/` and is not restricted.
-- **Mount paths are still trusted configuration.** The check keeps a mount path from reaching
-  Vault's own APIs, not from sending one engine's method to another engine: a KV read against a
-  `database` mount is a request the token's policy decides on. Don't take a mount path from
-  untrusted input.
+- **A KV version 1 path can't start with `sys`, `auth` or `identity` either.** It goes straight
+  after the mount path, and Vault decodes the escaped `/` in it: if the mount path `admin` is really
+  a namespace, the path `sys/policies/acl/x` reaches namespace `admin`'s `sys` API. The `kvV1*`
+  methods throw `IllegalArgumentException`; the secret cache treats such a name as missing, without
+  a request, and the pipeline writer refuses it when constructed. `allowReservedMountSegments`
+  allows such a path too, for a KV version 1 engine whose secrets really are named that way.
+- **Mount paths are still trusted configuration.** The checks keep a mount path, and a KV
+  version 1 path after it, from reaching Vault's own APIs, not from sending one engine's method to
+  another engine: a KV read against a `database` mount is a request the token's policy decides on.
+  Don't take a mount path from untrusted input.
 - **An empty path parameter is refused** with `IllegalArgumentException`: an empty key name would
   turn reading a key into listing every key. The one exception is the folder a list method lists,
   where `""` is the engine's root.

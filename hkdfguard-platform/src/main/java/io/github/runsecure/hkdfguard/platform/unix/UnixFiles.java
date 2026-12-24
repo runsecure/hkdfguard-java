@@ -83,6 +83,8 @@ public final class UnixFiles {
     // waiting (a FIFO put where the file was checked).
     private static final int LINUX_O_NONBLOCK = 0x800;
     private static final int LINUX_O_CLOEXEC = 0x80000;
+    // O_NOFOLLOW differs by architecture: 0400000 octal in asm-generic/fcntl.h (x86-64), 0100000
+    // octal in arch/arm64/include/uapi/asm/fcntl.h.
     private static final int LINUX_X64_O_NOFOLLOW = 0x20000;
     private static final int LINUX_ARM64_O_NOFOLLOW = 0x8000;
     private static final int MAC_OS_O_NONBLOCK = 0x4;
@@ -145,12 +147,19 @@ public final class UnixFiles {
         return NativeCalls.bind(library, "C library", name, descriptor, CAPTURE_ERRNO);
     }
 
+    // open(const char *path, int flags, ...) is variadic: bound as such, passing no mode, so the
+    // call follows the variadic convention on every ABI (Apple's arm64 one differs for variadics).
+    private static MethodHandle bindOpen(SymbolLookup library) {
+        return NativeCalls.bind(library, "C library", "open", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT), CAPTURE_ERRNO,
+                Linker.Option.firstVariadicArg(2));
+    }
+
     private static final class Linux {
         static final SymbolLookup LIBRARY = LINKER.defaultLookup();
         static final MethodHandle STATX = bind(LIBRARY, "statx", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
         static final MethodHandle LGETXATTR = bind(LIBRARY, "lgetxattr", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG));
-        static final MethodHandle OPEN = bind(LIBRARY, "open", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        static final MethodHandle OPEN = bindOpen(LIBRARY);
         static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
         static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
     }
@@ -160,7 +169,7 @@ public final class UnixFiles {
         static final SymbolLookup LIBRARY = SymbolLookup.libraryLookup(MAC_OS_LIB_SYSTEM, Arena.global());
         static final MethodHandle LSTAT = bind(LIBRARY, "lstat", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
-        static final MethodHandle OPEN = bind(LIBRARY, "open", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+        static final MethodHandle OPEN = bindOpen(LIBRARY);
         static final MethodHandle FSTAT = bind(LIBRARY, "fstat", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
         static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
@@ -543,7 +552,24 @@ public final class UnixFiles {
                 throw new AccessDeniedException(path, null, "'" + path + "' was a symbolic link when opened, not the file that was checked.");
             throw new IOException("Could not open '" + path + "' (errno " + errno + ").");
         }
-        return new OpenFile(fd, path);
+        try {
+            return new OpenFile(fd, path);
+        } catch (Throwable t) {
+            // Its read buffer couldn't be allocated: the descriptor isn't left open.
+            closeDescriptor(fd);
+            throw t;
+        }
+    }
+
+    // close(2), its result unchecked: a failed close of a file only read loses nothing, and the
+    // descriptor is released either way.
+    private static void closeDescriptor(int fd) {
+        try (var local = Arena.ofConfined()) {
+            var capture = local.allocate(CAPTURE_LAYOUT);
+            var ignored = (int) (isLinux() ? Linux.CLOSE : MacOs.CLOSE).invokeExact(capture, fd);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     private static int linuxNoFollow() {
@@ -562,14 +588,21 @@ public final class UnixFiles {
     public static final class OpenFile implements java.io.Closeable {
         private final int fd;
         private final String path;
-        private final Arena arena = Arena.ofShared();
+        private final Arena arena;
         private final MemorySegment buffer;
         private boolean closed;
 
         private OpenFile(int fd, String path) {
             this.fd = fd;
             this.path = path;
-            this.buffer = arena.allocate(READ_BUFFER_SIZE);
+            var arena = Arena.ofShared();
+            try {
+                this.buffer = arena.allocate(READ_BUFFER_SIZE);
+            } catch (Throwable t) {
+                arena.close();
+                throw t;
+            }
+            this.arena = arena;
         }
 
         /**
@@ -647,15 +680,12 @@ public final class UnixFiles {
             if (closed)
                 return;
             closed = true;
-            buffer.fill((byte) 0);
-            arena.close();
-            // A failed close of a file only read loses nothing, and the descriptor is released either
-            // way, so its result isn't checked.
-            try (var local = Arena.ofConfined()) {
-                var capture = local.allocate(CAPTURE_LAYOUT);
-                var ignored = (int) (isLinux() ? Linux.CLOSE : MacOs.CLOSE).invokeExact(capture, fd);
-            } catch (Throwable t) {
-                throw rethrow(t);
+            try {
+                buffer.fill((byte) 0);
+                arena.close();
+            } finally {
+                // Whatever happened to the buffer, the descriptor is closed.
+                closeDescriptor(fd);
             }
         }
 

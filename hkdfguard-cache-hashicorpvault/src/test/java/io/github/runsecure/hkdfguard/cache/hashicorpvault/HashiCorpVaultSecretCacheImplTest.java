@@ -291,6 +291,34 @@ class HashiCorpVaultSecretCacheImplTest {
         assertEquals(List.of(), v1.unexpectedRequests());
     }
 
+    /**
+     * Security review L-09: a KV version 1 name goes straight after the mount path, so with a mount
+     * path that is really a namespace ("admin"), "sys/..." would read namespace admin's sys API.
+     */
+    @Test
+    void kvVersion1_ANameStartingWithVaultsOwnApi_IsMissing_UnlessReservedSegmentsAreAllowed() {
+        var v1 = track(new FakeVault("admin", VaultKvVersion.V1, ""));
+        var cache = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("admin"), null, null);
+        v1.setData("sys/policies/acl/root", Map.of("value", "policy"));
+        v1.setData("system/db", Map.of("value", "fine"));
+
+        for (var name : List.of("sys/policies/acl/root", "SYS/policies/acl/root", "auth/token/lookup-self", "identity/entity#value"))
+            assertEquals(0, cache.decrypt(name, new byte[16]), name);
+        assertEquals(List.of(), v1.reads());
+        // Only the first segment, and only the whole segment.
+        assertEquals("fine", decryptString(cache, "system/db"));
+
+        var allowed = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("admin").allowReservedMountSegments(true), null, null);
+        assertEquals("policy", decryptString(allowed, "sys/policies/acl/root"));
+        assertEquals(List.of(), v1.unexpectedRequests());
+
+        // KV version 2 reads go to {mount}/data/{name}: nothing to refuse.
+        var v2 = track(new FakeVault("kv", VaultKvVersion.V2, ""));
+        var versioned = create(v2, v2.address(), options -> options.mountPath("kv"), null, null);
+        v2.set("sys/x", "versioned");
+        assertEquals("versioned", decryptString(versioned, "sys/x"));
+    }
+
     @Test
     void aNestedMountPath_AndAnAddressPrefix_AreKept() {
         var prefixed = track(new FakeVault("kv/team-a", VaultKvVersion.V2, "/vault"));

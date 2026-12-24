@@ -92,6 +92,50 @@ class VaultClientGeneratorTest {
                 "TransitRestoreKeyRequest", "TransitRestoreAndRenameKeyRequest")), held.toString());
     }
 
+    // Request members of the published API whose names suggest a credential but that aren't one -
+    // each reviewed: public values, identifiers and algorithm names. Widening generator.json can
+    // add a member like these; this list makes someone decide whether it is secret.
+    private static final List<String> REVIEWED_NOT_SECRET = List.of(
+            "CloudFoundryLoginRequest.cfInstanceCert", "OktaLoginRequest.nonce",
+            "TransitCreateKeyRequest.managedKeyId", "TransitCreateKeyRequest.managedKeyName",
+            "TransitDecryptRequest.nonce", "TransitEncryptRequest.nonce", "TransitGenerateDataKeyRequest.nonce",
+            "TransitImportKeyRequest.publicKey", "TransitImportKeyVersionRequest.publicKey", "TransitRewrapRequest.nonce",
+            "TransitRotateKeyRequest.managedKeyId", "TransitRotateKeyRequest.managedKeyName",
+            "TransitSetCertificateForKeyRequest.certificateChain",
+            "TransitSignRequest.signatureAlgorithm", "TransitSignWithAlgorithmRequest.signatureAlgorithm",
+            "TransitVerifyRequest.signature", "TransitVerifyRequest.signatureAlgorithm",
+            "TransitVerifyWithAlgorithmRequest.signature", "TransitVerifyWithAlgorithmRequest.signatureAlgorithm");
+
+    /**
+     * Security review I-20: the check above knows four names. Every String member of a published
+     * request whose name looks like a credential's must be on {@link #REVIEWED_NOT_SECRET}, or be
+     * added to VaultClientGenerator's SECRET_MEMBER.
+     */
+    @Test
+    void everyPublishedRequestMemberThatLooksLikeACredential_IsCharactersOrReviewed() throws IOException {
+        var library = library();
+        var files = VaultClientGenerator.generate(Files.readString(library.resolve("openapi.json")),
+                Files.readString(library.resolve("generator.json")));
+        var member = Pattern.compile("private String (\\w+);");
+        var credentialLike = Pattern.compile("(?i).*(pass|secret|token|jwt|nonce|otp|private|credential|signature|plaintext|backup|key|cert|code|pin|seed|auth).*");
+
+        var unreviewed = new TreeSet<String>();
+        for (var file : files.entrySet()) {
+            if (!file.getKey().startsWith(P + "schema/") || !file.getKey().endsWith("Request.java"))
+                continue;
+            var schema = file.getKey().substring((P + "schema/").length(), file.getKey().length() - ".java".length());
+            var matcher = member.matcher(file.getValue());
+            while (matcher.find()) {
+                var name = schema + "." + matcher.group(1);
+                if (credentialLike.matcher(matcher.group(1)).matches() && !REVIEWED_NOT_SECRET.contains(name))
+                    unreviewed.add(name);
+            }
+        }
+
+        assertEquals(new TreeSet<String>(), unreviewed,
+                "Hold these as char[] (VaultClientGenerator's SECRET_MEMBER), or add them to REVIEWED_NOT_SECRET once checked.");
+    }
+
     @Test
     void theGeneratedApi_IsTheSubsetGeneratorJsonNames() throws IOException {
         var library = library();
@@ -460,6 +504,19 @@ class VaultClientGeneratorTest {
             assertThrows(IllegalArgumentException.class, () -> Json.parse(bad), bad);
     }
 
+    // Readers differ on which of a twice-named member they take, so the generator takes neither.
+    @Test
+    void json_RefusesAMemberNamedTwice_AndNestingPastItsLimit() {
+        var twice = assertThrows(IllegalArgumentException.class, () -> Json.parse("{\"a\": {\"x\": 1, \"x\": 2}}"));
+        assertContains("\"x\" is named twice", twice.getMessage());
+
+        var deepest = "[".repeat(Json.MAX_DEPTH) + "]".repeat(Json.MAX_DEPTH);
+        Json.parse(deepest);
+        var tooDeep = assertThrows(IllegalArgumentException.class, () -> Json.parse("[" + deepest + "]"));
+        assertContains("Nested more than " + Json.MAX_DEPTH, tooDeep.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> Json.parse("{\"a\":".repeat(Json.MAX_DEPTH + 1) + "1" + "}".repeat(Json.MAX_DEPTH + 1)));
+    }
+
     // --- The command ----------------------------------------------------------------------------
 
     @Test
@@ -486,17 +543,21 @@ class VaultClientGeneratorTest {
         var output = directory.resolve("out").toAbsolutePath().normalize();
         Files.writeString(spec, spec("\"/sys/x\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""));
         Files.createDirectories(output.resolve(P + "schema"));
-        Files.writeString(output.resolve(P + "schema/Stale.java"), "stale");
+        Files.writeString(output.resolve(P + "schema/Stale.java"), VaultClientGenerator.GENERATED_MARKER + " from openapi.json\nstale");
+        // A .java file the generator didn't write is left, whatever the output directory holds.
+        Files.writeString(output.resolve(P + "Handwritten.java"), "class Handwritten {}");
         Files.writeString(output.resolve("keep.txt"), "not generated");
 
-        assertEquals(new Result(0, "2 files from " + spec + ": 2 written, 0 unchanged, 1 stale deleted, in " + output + "."),
+        var left = "Left " + output.resolve(P + "Handwritten.java") + ": not one the generator wrote.\n";
+        assertEquals(new Result(0, left + "2 files from " + spec + ": 2 written, 0 unchanged, 1 stale deleted, in " + output + "."),
                 run(directory, "--spec", spec.toString(), "--output", output.toString()));
         var written = Files.getLastModifiedTime(output.resolve(P + "SystemApi.java"));
-        assertEquals(new Result(0, "2 files from " + spec + ": 0 written, 2 unchanged, 0 stale deleted, in " + output + "."),
+        assertEquals(new Result(0, left + "2 files from " + spec + ": 0 written, 2 unchanged, 0 stale deleted, in " + output + "."),
                 run(directory, "--spec", spec.toString(), "--output", output.toString()));
         assertEquals(written, Files.getLastModifiedTime(output.resolve(P + "SystemApi.java")));
         assertFalse(Files.exists(output.resolve(P + "schema/Stale.java")));
         assertTrue(Files.exists(output.resolve("keep.txt")));
+        assertEquals("class Handwritten {}", Files.readString(output.resolve(P + "Handwritten.java")));
     }
 
     @Test
@@ -555,11 +616,12 @@ class VaultClientGeneratorTest {
                 }
                 """, ""), null).get(P + "SecretsApi.java");
 
-        // Straight under /v1, where sys, auth and identity are: the mount path is checked.
+        // Straight under /v1, where sys, auth and identity are: the mount path is checked, and so is
+        // the first segment of a path straight after it (a namespace "admin", then "sys/...").
         assertContains("\"/v1/\" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" "
-                + "+ VaultClient.escapePathSegment(path);", secrets);
+                + "+ VaultClient.escapeSecretPath(path, options);", secrets);
         // What a list lists may be "", the root.
-        assertContains("VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" + VaultClient.escapePathSegmentOrEmpty(path) + \"/\";", secrets);
+        assertContains("VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" + VaultClient.escapeSecretPathOrEmpty(path, options) + \"/\";", secrets);
         // Under /v1/auth/ it can reach nothing else; and a trailing '/' alone doesn't make a list.
         assertContains("\"/v1/auth/\" + VaultClient.escapePathSegment(VaultClient.mountPathOr(options, \"c\")) + \"/role/\" "
                 + "+ VaultClient.escapePathSegment(name) + \"/\";", secrets);

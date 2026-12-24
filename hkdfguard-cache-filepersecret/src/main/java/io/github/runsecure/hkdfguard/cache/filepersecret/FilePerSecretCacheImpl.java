@@ -85,7 +85,9 @@ import org.slf4j.LoggerFactory;
  * the synchronous members and return a completed future.
  * <p>
  * A cached value is kept for the life of the instance: a file changed after its secret was loaded
- * is picked up by a new cache instance. Each value decrypts with the key version it names, so it
+ * is picked up by a new cache instance. At most {@link #MAX_CACHED_VALUES} values are kept; a value
+ * loaded once the cache holds that many is returned but not kept, so its file is read again on the
+ * next lookup. Each value decrypts with the key version it names, so it
  * keeps decrypting after a key rotation for as long as the ring holds that version.
  * <p>
  * Telemetry: each file load is a {@link SpanNames.Cache#POPULATE} span on
@@ -99,6 +101,13 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     /** The longest file, in bytes, that is read: room for a formatted secret of about 48 KB. */
     public static final int MAX_FILE_LENGTH = 64 * 1024;
 
+    /**
+     * The most values the cache keeps: far more than a folder of secrets holds, so reached only by
+     * looking names up in many spellings where each spelling gets its own entry (see
+     * {@link #getValue}). A value loaded past it is returned but not kept.
+     */
+    public static final int MAX_CACHED_VALUES = 4096;
+
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
     private static final AttributeKey<String> OPERATION_NAME = AttributeKey.stringKey(AttributeNames.OPERATION_NAME);
     private static final AttributeKey<String> RESULT = AttributeKey.stringKey(AttributeNames.RESULT);
@@ -110,12 +119,15 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     private final Logger logger;
 
     // Each loaded secret's value as its file held it: encrypted, bound to its name. Keyed by the
-    // file's own name as the directory holds it (see fileName): exactly the spelling looked up on
-    // Linux, where each spelling may be its own file, but one entry for every spelling of a file on
-    // a filesystem that ignores case - so looking a name up in each of its 2^n spellings can't grow
-    // the cache, or read and decrypt the file, once per spelling. Spellings that differ only in
-    // ASCII case share a binding, so each is authenticated against the same AAD.
+    // file's own name as the directory holds it (see fileName), so on Windows and macOS one entry
+    // serves every spelling of a file. Not everywhere: on Linux the JDK returns the name as spelled,
+    // so a case-insensitive Linux mount (casefold ext4 or tmpfs, vfat, CIFS, WSL's drvfs) gets an
+    // entry - and a read and decryption - per spelling, as does macOS when an ancestor folder can't
+    // be listed and the name can't be resolved. MAX_CACHED_VALUES bounds what looking a name up in
+    // each of its 2^n spellings can store. Spellings that differ only in ASCII case share a binding,
+    // so each is authenticated against the same AAD.
     private final ConcurrentHashMap<String, KeyTrackingValue> values = new ConcurrentHashMap<>();
+    private final int maxCachedValues;
 
     /**
      * A cache logging through this class's SLF4J logger.
@@ -145,6 +157,12 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
      */
     public FilePerSecretCacheImpl(Path folderPath, KeyFileTrust trust, KeyRing keyRing, EncryptedFormatProvider formatProvider, Logger logger)
             throws NoSuchFileException {
+        this(folderPath, trust, keyRing, formatProvider, logger, MAX_CACHED_VALUES);
+    }
+
+    // As above, keeping at most maxCachedValues values: for tests, which can't write 4,096 files quickly.
+    FilePerSecretCacheImpl(Path folderPath, KeyFileTrust trust, KeyRing keyRing, EncryptedFormatProvider formatProvider, Logger logger,
+            int maxCachedValues) throws NoSuchFileException {
         Objects.requireNonNull(folderPath, "folderPath");
         Objects.requireNonNull(trust, "trust");
         Objects.requireNonNull(keyRing, "keyRing");
@@ -160,6 +178,7 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         this.keyRing = keyRing;
         this.formatProvider = formatProvider;
         this.logger = logger != null ? logger : LoggerFactory.getLogger(FilePerSecretCacheImpl.class);
+        this.maxCachedValues = maxCachedValues;
     }
 
     /** The absolute, normalized path of the folder the secrets' files are read from. */
@@ -304,6 +323,10 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
                 var value = formatProvider.parse(encrypted);
                 authenticate(name, value);
                 recordOperation("success");
+                // Past the cap the value is returned, not kept (the size is a snapshot, so a few
+                // concurrent loads may pass it by as many entries).
+                if (values.size() >= maxCachedValues)
+                    return values.getOrDefault(key, value);
                 var stored = values.putIfAbsent(key, value);
                 return stored != null ? stored : value;
             } catch (RuntimeException e) {

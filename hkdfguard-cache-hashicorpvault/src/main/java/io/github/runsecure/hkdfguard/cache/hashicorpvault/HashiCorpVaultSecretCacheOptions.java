@@ -52,7 +52,10 @@ public final class HashiCorpVaultSecretCacheOptions extends VaultConnectionOptio
      * Whether {@link #mountPath()} may hold sys, auth or identity as a segment after the first, as
      * in "team/sys": for an engine really mounted there. Off by default, since under Vault
      * Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first segment is
-     * refused regardless (see VaultHttp.checkSecretsMountPath).
+     * refused regardless (see VaultHttp.checkSecretsMountPath). With KV version 1 it also lets a
+     * secret name start with sys, auth or identity, which otherwise is refused: the name goes
+     * straight after the mount path, and "admin" then "sys/..." is namespace admin's sys API too
+     * (see VaultHttp.checkSecretPathAfterMount).
      */
     public boolean allowReservedMountSegments() {
         return allowReservedMountSegments;

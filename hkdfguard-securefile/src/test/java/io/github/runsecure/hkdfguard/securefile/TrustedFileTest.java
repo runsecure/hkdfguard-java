@@ -14,6 +14,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -264,6 +265,85 @@ class TrustedFileTest {
     void readAsync_Unix_AMissingFile_IsNotFound() {
         failure(NoSuchFileException.class,
                 TrustedFile.readAsync(Path.of("/hkdfguard-missing-" + UUID.randomUUID() + ".enc"), KeyFileTrust.ADMINISTRATORS_ONLY, LIMIT));
+    }
+
+    /**
+     * Security review L-18: a trusted deployer renaming a new file over the old one, between the
+     * walk and the open, gets the new file - checked and opened again - not a refusal. A file
+     * replaced before every open is refused after UNIX_OPEN_ATTEMPTS.
+     */
+    @Test
+    @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
+    void readAsync_Unix_AFileRenamedIntoPlaceMidCheck_IsCheckedAgain_UnlessItKeepsChanging() throws Exception {
+        var dir = Files.createDirectory(Path.of("target", "trusted-" + UUID.randomUUID()).toAbsolutePath(),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+        var trust = KeyFileTrust.ADMINISTRATORS_ONLY
+                .withUnixUserIds(((Number) Files.getAttribute(dir, "unix:uid")).longValue())
+                .withUnixGroupIds(((Number) Files.getAttribute(dir, "unix:gid")).longValue());
+        var path = Files.write(dir.resolve("secret.enc"), "old".getBytes(StandardCharsets.US_ASCII));
+        var renames = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            TrustedFile.beforeUnixOpenForTesting = resolved -> {
+                if (renames.getAndIncrement() == 0)
+                    renameOver(dir, path, "new");
+            };
+            assertArrayEquals("new".getBytes(StandardCharsets.US_ASCII), await(TrustedFile.readAsync(path, trust, LIMIT)));
+            assertEquals(2, renames.get());
+
+            renames.set(0);
+            TrustedFile.beforeUnixOpenForTesting = resolved -> renameOver(dir, path, "again " + renames.getAndIncrement());
+            var ex = failure(AccessDeniedException.class, TrustedFile.readAsync(path, trust, LIMIT));
+            assertTrue(ex.getMessage().contains(TrustedFile.UNIX_OPEN_ATTEMPTS + " times"), ex.getMessage());
+            assertEquals(TrustedFile.UNIX_OPEN_ATTEMPTS, renames.get());
+        } finally {
+            TrustedFile.beforeUnixOpenForTesting = null;
+            try (var paths = Files.walk(dir)) {
+                for (var item : paths.sorted(java.util.Comparator.reverseOrder()).toList())
+                    Files.deleteIfExists(item);
+            }
+        }
+    }
+
+    /**
+     * Security review I-05: requireTrustedLocation's Path is opened by the bytes sun.jnu.encoding
+     * gives it, the checks by UTF-8. Where those differ, a name that isn't ASCII is refused.
+     */
+    @Test
+    @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
+    void requireTrustedLocation_Unix_ANonAsciiName_IsRefused_UnlessFileNamesAreUtf8() throws Exception {
+        var dir = Files.createDirectory(Path.of("target", "trusted-" + UUID.randomUUID()).toAbsolutePath(),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")));
+        var trust = KeyFileTrust.ADMINISTRATORS_ONLY
+                .withUnixUserIds(((Number) Files.getAttribute(dir, "unix:uid")).longValue())
+                .withUnixGroupIds(((Number) Files.getAttribute(dir, "unix:gid")).longValue());
+        var saved = System.getProperty("sun.jnu.encoding");
+        try {
+            var accented = Files.write(dir.resolve("caf\u00e9.enc"), random(8));
+            var plain = Files.write(dir.resolve("cafe.enc"), random(8));
+            org.junit.jupiter.api.Assumptions.assumeTrue("UTF-8".equalsIgnoreCase(saved), "File names aren't UTF-8 here.");
+            assertEquals(accented.toRealPath(), TrustedFile.requireTrustedLocation(accented, trust));
+
+            System.setProperty("sun.jnu.encoding", "ISO-8859-1");
+            var ex = assertThrows(IOException.class, () -> TrustedFile.requireTrustedLocation(accented, trust));
+            assertTrue(ex.getMessage().contains("isn't ASCII"), ex.getMessage());
+            assertEquals(plain.toRealPath(), TrustedFile.requireTrustedLocation(plain, trust));
+        } finally {
+            System.setProperty("sun.jnu.encoding", saved);
+            try (var paths = Files.walk(dir)) {
+                for (var item : paths.sorted(java.util.Comparator.reverseOrder()).toList())
+                    Files.deleteIfExists(item);
+            }
+        }
+    }
+
+    // Writes contents beside path and renames it over path: another inode at the same name.
+    private static void renameOver(Path dir, Path path, String contents) {
+        try {
+            var next = Files.write(dir.resolve("next.tmp"), contents.getBytes(StandardCharsets.US_ASCII));
+            Files.move(next, path, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     /** Counts what is read from it, as .NET's MemoryStream.Position would. */

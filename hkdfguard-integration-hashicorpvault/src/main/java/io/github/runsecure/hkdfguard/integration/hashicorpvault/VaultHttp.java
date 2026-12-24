@@ -358,6 +358,44 @@ public final class VaultHttp {
         }
     }
 
+    /**
+     * Whether path - a secret's path that goes straight after a secrets engine's mount path, as a
+     * KV version 1 path does - may be sent. Not if its first '/'-separated segment is sys, auth or
+     * identity (compared ignoring ASCII case), unless allowReservedNestedMountSegments: when the
+     * mount path is really a namespace (Vault Enterprise and HCP take one as a path prefix), the
+     * mount path "admin" and the path "sys/policies/acl/x" call namespace admin's sys API, whatever
+     * the mount guard ({@link #checkSecretsMountPath}) made of "admin". Vault decodes an escaped '/'
+     * first, so escaping the path doesn't help.
+     *
+     * @param path                             the secret's path; leading '/' are ignored
+     * @param allowReservedNestedMountSegments as for {@link #checkSecretsMountPath}: the mount path
+     *                                         really is a secrets engine, whose secrets may be
+     *                                         named sys/..., auth/... or identity/...
+     */
+    public static boolean isAllowedSecretPathAfterMount(String path, boolean allowReservedNestedMountSegments) {
+        Objects.requireNonNull(path, "path");
+        if (allowReservedNestedMountSegments)
+            return true;
+        var start = 0;
+        while (start < path.length() && path.charAt(start) == '/')
+            start++;
+        var end = path.indexOf('/', start);
+        var first = path.substring(start, end < 0 ? path.length() : end);
+        return !(RESERVED_MOUNT_SEGMENTS.contains(first.toLowerCase(java.util.Locale.ROOT)) && first.chars().allMatch(c -> c < 0x80));
+    }
+
+    /**
+     * Refuses path unless {@link #isAllowedSecretPathAfterMount} allows it.
+     *
+     * @throws IllegalArgumentException path starts with sys, auth or identity, and that isn't allowed
+     */
+    public static void checkSecretPathAfterMount(String path, boolean allowReservedNestedMountSegments) {
+        if (!isAllowedSecretPathAfterMount(path, allowReservedNestedMountSegments))
+            throw new IllegalArgumentException("The path " + VaultResponseException.quote(path, 256) + " starts with a segment that is Vault's own API"
+                    + " (sys, auth or identity), which it calls if the mount path before it is a namespace; allow reserved nested mount segments"
+                    + " if the mount path really is a secrets engine.");
+    }
+
     /** Whether http follows redirects itself, which would send the token wherever they point. */
     public static boolean followsRedirects(HttpClient http) {
         return Objects.requireNonNull(http, "http").followRedirects() != HttpClient.Redirect.NEVER;

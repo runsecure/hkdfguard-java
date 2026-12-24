@@ -548,4 +548,27 @@ class FilePerSecretCacheImplTest {
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new char[16]));
         assertThrows(NullPointerException.class, () -> cache.findMaxDecryptedLength(null));
     }
+
+    /**
+     * Security review L-17: where each spelling of a name gets its own entry (a case-insensitive
+     * Linux mount), looking a name up in its 2^n spellings could grow the cache without bound. It
+     * keeps at most MAX_CACHED_VALUES values; one loaded past that is returned, not kept.
+     */
+    @Test
+    void theCache_KeepsAtMostMaxCachedValues_AndReadsTheRestAgainEachTime() throws IOException {
+        var ring = newRing();
+        var count = 9;
+        for (var i = 0; i < count; i++)
+            write(ring, "s" + i, "v");
+        var cache = new FilePerSecretCacheImpl(folder(), dir.trust(), ring, new DefaultFormatProviderImpl(), null, count - 1);
+        assertTrue(FilePerSecretCacheImpl.MAX_CACHED_VALUES >= 1024);
+
+        for (var i = 0; i < count; i++)
+            assertEquals("v", decryptString(cache, "s" + i));
+        write(ring, "s0", "changed");
+        write(ring, "s" + (count - 1), "changed");
+
+        assertEquals("v", decryptString(cache, "s0"));
+        assertEquals("changed", decryptString(cache, "s" + (count - 1)));
+    }
 }

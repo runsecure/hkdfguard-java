@@ -115,7 +115,10 @@ public final class VaultRequestOptions {
      * Whether a secrets engine's {@link #mountPath()} may hold sys, auth or identity as a segment
      * after the first, as in "team/sys": for an engine really mounted there. Off by default, since
      * under Vault Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first
-     * segment is refused regardless. See {@link VaultHttp#checkSecretsMountPath}.
+     * segment is refused regardless. It also lets a path parameter that goes straight after the
+     * mount path (a KV version 1 path) start with sys, auth or identity, which otherwise is refused:
+     * "admin" then "sys/..." is namespace admin's sys API too. See
+     * {@link VaultHttp#checkSecretsMountPath} and {@link VaultHttp#checkSecretPathAfterMount}.
      */
     public boolean allowReservedMountSegments() {
         return allowReservedMountSegments;

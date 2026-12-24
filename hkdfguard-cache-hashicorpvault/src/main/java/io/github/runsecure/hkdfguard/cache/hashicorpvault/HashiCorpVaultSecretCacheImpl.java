@@ -118,6 +118,9 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
     private final String readBase;
     private final List<String> dataPath;
     private final String defaultKey;
+    // Whether a secret's name may start with sys, auth or identity: always for KV version 2, whose
+    // reads go to {mount}/data/{name}; for version 1, only with allowReservedMountSegments.
+    private final boolean allowReservedFirstSegment;
     private volatile boolean closed;
 
     /**
@@ -172,6 +175,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
         }
+        this.allowReservedFirstSegment = options.kvVersion() == VaultKvVersion.V2 || options.allowReservedMountSegments();
 
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
         this.ownsHttp = supplied == null;
@@ -207,7 +211,9 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
     @Override
     protected boolean isValidName(String name) {
-        return isValidSecretName(name);
+        // A KV version 1 name straight after a mount path that is really a namespace would read
+        // that namespace's sys, auth or identity API (VaultHttp.isAllowedSecretPathAfterMount).
+        return isValidSecretName(name) && VaultHttp.isAllowedSecretPathAfterMount(name, allowReservedFirstSegment);
     }
 
     @Override

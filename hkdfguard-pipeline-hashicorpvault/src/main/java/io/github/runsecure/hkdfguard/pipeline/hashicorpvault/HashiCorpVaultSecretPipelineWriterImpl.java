@@ -119,7 +119,9 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name that isn't a
      *                                  path (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
-     *                                  name, in any case; or the options are invalid: a mount path,
+     *                                  name, in any case, or (KV version 1, without
+     *                                  allowReservedMountSegments) one starting sys, auth or
+     *                                  identity; or the options are invalid: a mount path,
      *                                  default key or namespace that isn't one, a timeout that isn't
      *                                  positive, a retry count or delay out of range, an HttpClient
      *                                  that follows redirects without allowRedirects, or TLS options
@@ -149,6 +151,15 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         } else {
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
+        }
+        // A KV version 1 name goes straight after the mount path; if that is really a namespace, a
+        // name starting sys, auth or identity reads the namespace's own API.
+        if (options.kvVersion() != VaultKvVersion.V2) {
+            for (var secretName : secretNames) {
+                var separator = secretName.indexOf(KEY_SEPARATOR);
+                VaultHttp.checkSecretPathAfterMount(separator < 0 ? secretName : secretName.substring(0, separator),
+                        options.allowReservedMountSegments());
+            }
         }
 
         // Follows no redirects: one would carry X-Vault-Token wherever it points.

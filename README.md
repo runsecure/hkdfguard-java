@@ -958,7 +958,10 @@ isn't remembered, so a file added later is found. Names match exactly. A file ov
 `InvalidSecretDataException`; any other read failure throws the `IOException` wrapped in an
 `UncheckedIOException`. A file is read on the thread that looks it up, as key files are, so
 `decryptAsync` reads it there too and returns a completed future. A cached value isn't refreshed:
-a changed file is picked up by a new cache instance.
+a changed file is picked up by a new cache instance. At most 4,096 values are kept
+(`FilePerSecretCacheImpl.MAX_CACHED_VALUES`); past that a value is returned but read again on its
+next lookup. Replace a file by writing a new one beside it and renaming it over the old one: a
+rename that lands while the file is being checked is checked again, not refused.
 
 ## Reading secrets from one JSON file
 
