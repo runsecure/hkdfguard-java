@@ -245,18 +245,19 @@ public final class NativeCryptoProvider implements CryptoProvider {
 
     private void onSuccess() {
         if (suspended.get() && suspended.compareAndSet(true, false))
-            quietly(() -> HkdfGuardLog.nativeKeyAccessResumed(logger, identity.toString()));
+            quietly(() -> HkdfGuardLog.nativeKeyAccessResumed(logger, identity.loggedInSentence()));
     }
 
     private void logQuietly(NativeStatus status) {
         if (logger == null)
             return;
 
-        var key = identity.toString();
+        // The file and service only while sensitive logging is on; else the kind of key.
+        var key = identity.logged();
         switch (status) {
             case SESSION_SUSPENDED -> {
                 if (suspended.compareAndSet(false, true))
-                    quietly(() -> HkdfGuardLog.nativeKeyAccessSuspended(logger, key));
+                    quietly(() -> HkdfGuardLog.nativeKeyAccessSuspended(logger, identity.loggedInSentence()));
             }
             case ENCRYPTION_LIMIT_REACHED -> {
                 if (loggedEncryptionLimit.compareAndSet(false, true))

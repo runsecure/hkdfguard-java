@@ -11,6 +11,7 @@ import com.azure.core.http.policy.HttpPipelinePolicy;
 import com.azure.core.util.BinaryData;
 import com.azure.core.util.Context;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.pipeline.ResponseBody;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
@@ -32,8 +33,9 @@ import reactor.core.publisher.Mono;
  * and SecretClient is given an empty object in its place - nothing the writer needs is in the
  * response, as with the .NET pipeline writer. An HTTP client that buffers the body regardless hands
  * it over as an array this policy can reach, and that array is zeroed once the capture has it. Any
- * other status is buffered as azure-core would have buffered it, for SecretClient's error handling. A
- * 404 is also looked at, to tell the read whether it is Key Vault's own (see
+ * other status's body is read up to {@link ErrorResponseBody#MAX_BODY_LENGTH} bytes, the rest left
+ * unread, and handed to SecretClient for its error handling - which quotes it whole in the
+ * exception's message, so azure-core's own buffering, which has no limit, isn't used. A 404 is also looked at, to tell the read whether it is Key Vault's own (see
  * {@link KeyVaultResponses#isSecretNotFound}). The asynchronous pipeline, which the writer's own
  * client never takes, collects the body under the same size limit.
  */
@@ -104,10 +106,9 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
         if (capture == null)
             return response;
         if (response.getStatusCode() != 200) {
-            var buffered = response.buffer();
-            capture.secretNotFound = buffered.getStatusCode() == 404
-                    && KeyVaultResponses.isSecretNotFound(buffered.getBodyAsBinaryData().toBytes());
-            return buffered;
+            var error = errorResponse(response);
+            capture.secretNotFound = error.status == 404 && KeyVaultResponses.isSecretNotFound(error.body);
+            return error;
         }
 
         capture.secretNotFound = false;
@@ -142,15 +143,12 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
 
         return next.process().flatMap(response -> {
             if (response.getStatusCode() != 200) {
-                var buffered = response.buffer();
-                if (buffered.getStatusCode() != 404) {
-                    capture.secretNotFound = false;
-                    return Mono.just(buffered);
-                }
-                return buffered.getBodyAsByteArray().defaultIfEmpty(new byte[0]).map(bytes -> {
-                    capture.secretNotFound = KeyVaultResponses.isSecretNotFound(bytes);
-                    return buffered;
-                });
+                var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
+                return response.getBody().takeUntil(chunk -> !body.add(chunk)).then(Mono.fromSupplier(() -> {
+                    var error = new CapturedResponse(response, body.toArray());
+                    capture.secretNotFound = error.status == 404 && KeyVaultResponses.isSecretNotFound(error.body);
+                    return (HttpResponse) error;
+                })).doFinally(signal -> response.close());
             }
 
             capture.secretNotFound = false;
@@ -169,6 +167,19 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
         });
     }
 
+    // An error response with its body read up to ErrorResponseBody.MAX_BODY_LENGTH and the rest left
+    // unread, for SecretClient's error handling: azure-core's buffer() would keep a body of any
+    // length, and SecretClient quotes the whole of it in the exception's message.
+    private static CapturedResponse errorResponse(HttpResponse response) {
+        try (response) {
+            var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
+            var data = response.getBodyAsBinaryData();
+            if (data != null)
+                data.toFluxByteBuffer().takeUntil(chunk -> !body.add(chunk)).blockLast();
+            return new CapturedResponse(response, body.toArray());
+        }
+    }
+
     // The request's capture, if it has one, its response then left unbuffered.
     private static Capture streamed(HttpPipelineCallContext context) {
         if (!(context.getData(CAPTURE_KEY).orElse(null) instanceof Capture capture))
@@ -178,17 +189,23 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
         return capture;
     }
 
-    /** A response as received, with the body SecretClient may see: an empty object. */
+    /** A response as received, with the body SecretClient may see: an empty object, or an error body cut at its limit. */
     private static final class CapturedResponse extends HttpResponse {
         private final int status;
         private final HttpHeaders headers;
+        private final byte[] body;
 
         CapturedResponse(HttpResponse response) {
+            this(response, EMPTY_OBJECT);
+        }
+
+        CapturedResponse(HttpResponse response, byte[] body) {
             super(response.getRequest());
             this.status = response.getStatusCode();
             this.headers = new HttpHeaders(response.getHeaders());
             if (headers.get(HttpHeaderName.CONTENT_LENGTH) != null)
-                headers.set(HttpHeaderName.CONTENT_LENGTH, Integer.toString(EMPTY_OBJECT.length));
+                headers.set(HttpHeaderName.CONTENT_LENGTH, Integer.toString(body.length));
+            this.body = body;
         }
 
         @Override
@@ -209,12 +226,12 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
 
         @Override
         public Flux<ByteBuffer> getBody() {
-            return Flux.defer(() -> Flux.just(ByteBuffer.wrap(EMPTY_OBJECT).asReadOnlyBuffer()));
+            return Flux.defer(() -> Flux.just(ByteBuffer.wrap(body).asReadOnlyBuffer()));
         }
 
         @Override
         public Mono<byte[]> getBodyAsByteArray() {
-            return Mono.fromSupplier(EMPTY_OBJECT::clone);
+            return Mono.fromSupplier(body::clone);
         }
 
         @Override
@@ -224,12 +241,12 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
 
         @Override
         public Mono<String> getBodyAsString(Charset charset) {
-            return Mono.fromSupplier(() -> new String(EMPTY_OBJECT, charset));
+            return Mono.fromSupplier(() -> new String(body, charset));
         }
 
         @Override
         public BinaryData getBodyAsBinaryData() {
-            return BinaryData.fromBytes(EMPTY_OBJECT.clone());
+            return BinaryData.fromBytes(body.clone());
         }
     }
 }

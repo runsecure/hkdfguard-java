@@ -19,7 +19,8 @@ public final class VaultRedirectException extends VaultRequestException {
     private final URI requestUri;
 
     VaultRedirectException(int statusCode, String reason, URI redirectLocation, String requestMethod, URI requestUri) {
-        super(statusCode + ": redirect error: " + reason, statusCode);
+        // The reason is the client's own, never Vault's text: logged as it is.
+        super(statusCode + ": redirect error: " + reason, statusCode + ": redirect error: " + reason, statusCode);
         this.reason = reason;
         this.redirectLocation = redirectLocation;
         this.requestMethod = requestMethod;

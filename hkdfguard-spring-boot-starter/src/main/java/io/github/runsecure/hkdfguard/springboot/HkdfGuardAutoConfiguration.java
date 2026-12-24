@@ -7,6 +7,8 @@ import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.lang.reflect.InvocationTargetException;
@@ -201,9 +203,26 @@ public class HkdfGuardAutoConfiguration {
         try {
             return builder.buildAsync().join();
         } catch (CompletionException e) {
-            if (e.getCause() instanceof RuntimeException cause)
-                throw cause;
-            throw new IllegalStateException("The HkdfGuard key ring could not be built: " + e.getCause().getMessage(), e.getCause());
+            throw buildFailure(e.getCause());
         }
+    }
+
+    /**
+     * What startup fails with when the ring can't be built. Spring Boot logs a failed startup itself,
+     * every message in the chain included - and these name key files, services, and what a remote
+     * service answered. So only while sensitive logging is on is it the failure itself (a checked
+     * one wrapped); else an IllegalStateException naming the failure's types, its cause a
+     * {@link RedactedException}.
+     */
+    static RuntimeException buildFailure(Throwable cause) {
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()) {
+            if (cause instanceof RuntimeException runtime)
+                return runtime;
+            return new IllegalStateException("The HkdfGuard key ring could not be built: " + cause.getMessage(), cause);
+        }
+        return new IllegalStateException("The HkdfGuard key ring could not be built (" + RedactedException.describe(cause)
+                + "). Its message names key files, services and what a remote service answered, so it is shown only while sensitive"
+                + " logging is on: call HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true) before the application starts.",
+                RedactedException.of(cause));
     }
 }

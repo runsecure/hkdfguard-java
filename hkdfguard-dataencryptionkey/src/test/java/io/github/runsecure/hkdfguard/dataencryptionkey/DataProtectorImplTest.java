@@ -12,8 +12,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
+import io.github.runsecure.hkdfguard.abstractions.CryptoProvider;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import java.util.Base64;
 import java.util.NoSuchElementException;
@@ -86,6 +88,40 @@ class DataProtectorImplTest {
     void decrypt_WithMalformedInput_ThrowsTheFormatException() {
         try (var ring = ringWithOneKey()) {
             assertThrows(EncryptedFormatException.class, () -> ring.createProtector("purpose").decrypt("not-a-valid-format", new char[16]));
+        }
+    }
+
+    // A managed key whose decrypt fails as the native library's does: a tag mismatch whose message
+    // says more than the fixed one.
+    private static final class DescriptiveMismatchProvider implements CryptoProvider {
+        static final String MESSAGE = "A key file: the value was altered, its AAD differs, or it was encrypted under another algorithm"
+                + " or DEK than this key's (Aes256Gcm).";
+        private final CryptoProvider inner = InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM);
+
+        @Override public AeadAlgorithm getAlgorithm() { return inner.getAlgorithm(); }
+        @Override public int encrypt(byte[] plaintext, byte[] aad, byte[] value) { return inner.encrypt(plaintext, aad, value); }
+        @Override public int decrypt(byte[] value, byte[] aad, byte[] result) { throw new AuthenticationTagMismatchException(MESSAGE, null); }
+        @Override public int getValueBufferLength(int plaintextLength) { return inner.getValueBufferLength(plaintextLength); }
+        @Override public int getMaxPlaintextLength(int valueLength) { return inner.getMaxPlaintextLength(valueLength); }
+        @Override public void close() { inner.close(); }
+    }
+
+    @Test
+    void decrypt_AProvidersOwnMismatch_FailsWithTheFixedMessage_UnlessSensitiveLoggingIsOn() {
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, new DataEncryptionKeyImpl(new DescriptiveMismatchProvider()));
+            var protector = ring.createProtector("purpose");
+            var token = protector.encrypt("hello");
+            var unknown = assertThrows(AuthenticationTagMismatchException.class,
+                    () -> protector.decrypt(token.replace("::v1::", "::v99::"), new char[16]));
+
+            // A held version fails as one the ring doesn't hold: its message tells no one which.
+            var held = assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(token, new char[16]));
+            assertEquals(unknown.getMessage(), held.getMessage());
+            assertEquals(DescriptiveMismatchProvider.MESSAGE, held.getCause().getMessage());
+
+            TestKeys.withSensitiveLogging(() -> assertEquals(DescriptiveMismatchProvider.MESSAGE,
+                    assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(token, new char[16])).getMessage()));
         }
     }
 

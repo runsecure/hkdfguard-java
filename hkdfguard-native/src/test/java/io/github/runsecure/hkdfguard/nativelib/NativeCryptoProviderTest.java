@@ -13,6 +13,7 @@ import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchExcep
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.nativelib.interop.HkdfGuardNative;
 import io.github.runsecure.hkdfguard.nativelib.interop.NativeStatus;
 import java.nio.charset.StandardCharsets;
@@ -304,8 +305,29 @@ class NativeCryptoProviderTest {
         var suspended = logger.entries().getFirst();
         assertEquals(Level.ERROR, suspended.level());
         assertTrue(suspended.markers().contains(HkdfGuardLog.CRITICAL));
-        assertTrue(suspended.message().contains("Key file '" + PATH + "'"), suspended.message());
+        // The kind of key alone: its file and service only while sensitive logging is on.
+        assertTrue(suspended.message().startsWith("Key access suspended for a key file:"), suspended.message());
+        assertFalse(suspended.message().contains(PATH) || suspended.message().contains(SERVICE), suspended.message());
         assertEquals(Level.INFO, logger.entries().get(1).level());
+        assertEquals("Key access resumed for a key file.", logger.entries().get(1).message());
+    }
+
+    @Test
+    void withSensitiveLogging_TheKeyStateEvents_NameTheFileAndService() {
+        var provider = keyFile(AeadAlgorithm.AES_256_GCM);
+
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            nativeAead.status = NativeStatus.SESSION_SUSPENDED;
+            assertThrows(CryptographicException.class, () -> provider.decrypt(new byte[40], AAD, new byte[12]));
+            nativeAead.status = NativeStatus.ENCRYPTION_LIMIT_REACHED;
+            assertThrows(CryptographicException.class, () -> provider.encrypt(new byte[1], AAD, new byte[100]));
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+
+        for (var entry : logger.entries())
+            assertTrue(entry.message().contains("Key file '" + PATH + "' of service '" + SERVICE + "'"), entry.message());
     }
 
     @Test
@@ -331,7 +353,8 @@ class NativeCryptoProviderTest {
         assertThrows(EncryptionLimitReachedException.class, () -> provider.encrypt(new byte[1], AAD, new byte[100]));
 
         var entry = logger.entries().getFirst();
-        assertTrue(entry.message().startsWith("The native ephemeral key of service 'com.example.orders'"), entry.message());
+        assertTrue(entry.message().startsWith("The native ephemeral key has passed"), entry.message());
+        assertFalse(entry.message().contains(SERVICE), entry.message());
         assertTrue(entry.message().endsWith("The ring rotates to a new ephemeral key."), entry.message());
     }
 

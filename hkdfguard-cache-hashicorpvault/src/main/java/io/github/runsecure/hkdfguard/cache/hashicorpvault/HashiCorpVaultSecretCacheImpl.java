@@ -154,7 +154,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
         VaultHttp.checkSettings(options.mountPath(), options.allowReservedMountSegments(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         if (!isValidKey(options.defaultKey()))
-            throw new IllegalArgumentException("The default key '" + options.defaultKey() + "' isn't a key: 1-" + MAX_KEY_LENGTH
+            throw new IllegalArgumentException("The default key '" + LogText.quote(options.defaultKey()) + "' isn't a key: 1-" + MAX_KEY_LENGTH
                     + " printable ASCII characters other than space, '!' and '#'.");
         var supplied = options.httpClient();
         VaultHttp.checkRedirects(supplied, options.allowRedirects());
@@ -271,14 +271,18 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         // version 1, and every secret would otherwise read as missing.
         if (status == 404 && errors != null && errors.isEmpty()) {
             var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
-            if (mismatch != null)
-                throw new VaultRequestException("Vault refused to read '" + path + "': HTTP 404: the engine is KV version 2, but this cache"
-                        + " reads it as version 1; set the options' kvVersion to V2. Vault warned: " + LogText.quote(mismatch, 512), status);
+            if (mismatch != null) {
+                var mismatched = "Vault refused to read '" + path + "': HTTP 404: the engine is KV version 2, but this cache"
+                        + " reads it as version 1; set the options' kvVersion to V2.";
+                throw new VaultRequestException(mismatched + " Vault warned: " + LogText.quote(mismatch, 512), mismatched, status);
+            }
             return;
         }
 
+        // Vault's errors are its own text: in the message, never in what HkdfGuard logs.
+        var refused = "Vault refused to read '" + path + "': HTTP " + status;
         var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
-        throw new VaultRequestException("Vault refused to read '" + path + "': HTTP " + status + detail, status);
+        throw new VaultRequestException(refused + detail, refused + ".", status);
     }
 
     // The warning Vault gives for a KV version 1 read of a KV version 2 engine, or null.

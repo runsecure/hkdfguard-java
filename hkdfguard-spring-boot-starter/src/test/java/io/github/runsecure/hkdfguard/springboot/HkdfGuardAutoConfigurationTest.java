@@ -12,6 +12,8 @@ import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
 import io.github.runsecure.hkdfguard.cryptoprovider.managed.ManagedCryptoProviderFactory;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.options.HkdfGuardOptions;
 import io.github.runsecure.hkdfguard.options.KeyFileOptions;
 import io.github.runsecure.hkdfguard.options.OptionsValidationException;
@@ -145,6 +147,30 @@ class HkdfGuardAutoConfigurationTest {
                             // The properties' names, never their values.
                             .hasMessageNotContaining("dek-v3");
                 });
+    }
+
+    @Test
+    void aRingThatCantBeBuilt_FailsStartupNamingTypesOnly_UnlessSensitiveLoggingIsOn() {
+        var cause = new java.nio.file.NoSuchFileException("/etc/hkdfguard/dek-v3.bin", null,
+                "Key file '/etc/hkdfguard/dek-v3.bin' of service 'com.example.orders': the key file was not found.");
+
+        var redacted = HkdfGuardAutoConfiguration.buildFailure(cause);
+        var printed = new java.io.StringWriter();
+        redacted.printStackTrace(new java.io.PrintWriter(printed));
+        assertThat(redacted).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("java.nio.file.NoSuchFileException")
+                .hasMessageContaining("setSensitiveLoggingEnabled(true)");
+        assertThat(printed.toString()).doesNotContain("dek-v3").doesNotContain("com.example.orders");
+
+        var runtime = new IllegalStateException("Key file '/etc/hkdfguard/dek-v3.bin' was refused.");
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            assertThat(HkdfGuardAutoConfiguration.buildFailure(cause)).hasMessageContaining("dek-v3").hasCause(cause);
+            assertThat(HkdfGuardAutoConfiguration.buildFailure(runtime)).isSameAs(runtime);
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+        assertThat(HkdfGuardAutoConfiguration.buildFailure(runtime)).isNotSameAs(runtime).hasMessageNotContaining("dek-v3");
     }
 
     @Test
@@ -340,7 +366,9 @@ class HkdfGuardAutoConfigurationTest {
                     }
                 })
                 .withPropertyValues("hkdfguard.service-name=com.example.orders", "hkdfguard.ephemeral-keys[0]=1")
-                .run(context -> assertThat(context.getStartupFailure()).rootCause().hasMessage("The KEK is not provisioned."));
+                // The failure's type: its message only while sensitive logging is on (buildFailure).
+                .run(context -> assertThat(context.getStartupFailure()).rootCause()
+                        .isInstanceOf(RedactedException.class).hasMessage("java.lang.SecurityException"));
     }
 
     @Test

@@ -878,7 +878,7 @@ class HashiCorpVaultSecretCacheImplTest {
     }
 
     @Test
-    void withSensitiveLogging_AFetchLogsTheNameOnly_AndAFailureLogsAnError() {
+    void withSensitiveLogging_AFetchLogsTheNameOnly_AndAFailureLogsAnError_WithoutVaultsOwnText() {
         var logger = new RecordingLogger();
         var cache = create(vault, vault.address(), options -> {
         }, null, logger);
@@ -887,14 +887,24 @@ class HashiCorpVaultSecretCacheImplTest {
         TestRings.withSensitiveLogging(() -> {
             assertEquals("never-logged", decryptString(cache, "myapp/Item"));
             vault.answer = new Answer(503, "{\"errors\":[\"Vault is sealed\"]}");
-            assertThrows(VaultRequestException.class, () -> cache.decrypt("other", new byte[16]));
+            // The caller is given Vault's errors...
+            var thrown = assertThrows(VaultRequestException.class, () -> cache.decrypt("other", new byte[16]));
+            assertTrue(thrown.getMessage().contains("Vault is sealed"), thrown.getMessage());
         });
+
+        // ...but they are never logged, even with sensitive logging on: the error names the
+        // exception's type, the path and the status in their place.
+        var error = logger.entries().stream().filter(e -> e.level() == Level.ERROR).findFirst().orElseThrow();
+        var logged = new java.io.StringWriter();
+        error.exception().printStackTrace(new java.io.PrintWriter(logged));
+        assertTrue(logged.toString().contains(VaultRequestException.class.getName() + ": Vault refused to read"), logged.toString());
+        assertTrue(logged.toString().contains("HTTP 503"), logged.toString());
+        assertFalse(logged.toString().contains("Vault is sealed"), logged.toString());
 
         // The secret's own name, not its escaped entry name.
         var entries = logger.entries();
         assertTrue(entries.stream().anyMatch(e -> e.level() == Level.DEBUG
                 && Integer.valueOf(HkdfGuardLog.SENSITIVE_OPERATION_LOGGED).equals(e.eventId()) && e.message().contains("myapp/Item")));
-        assertTrue(entries.stream().anyMatch(e -> e.level() == Level.ERROR && e.exception() instanceof VaultRequestException));
         assertTrue(entries.stream().noneMatch(e -> e.message().contains("never-logged") || e.message().contains(FakeVault.TOKEN)));
     }
 
@@ -1020,6 +1030,8 @@ class HashiCorpVaultSecretCacheImplTest {
         assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey("")));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey("a b")));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey(null)));
+        // The refused key is quoted (LogText), so it can't forge a log line.
+        assertFalse(assertThrows(IllegalArgumentException.class, () -> newCache(options().defaultKey("a\nforged"))).getMessage().contains("\n"));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().namespace("team a")));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().timeout(Duration.ZERO)));
         assertThrows(IllegalArgumentException.class, () -> newCache(options().timeout(Duration.ofMillis(-1))));

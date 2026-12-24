@@ -179,8 +179,21 @@ the build with an `AccessDeniedException` for status -40, `FILE_OUTSIDE_ROOTS`, 
   logging is off (the default): the logged exception is a `RedactedException` naming the type and
   its causes' types, and a span gets only `exception.type`. Messages can quote secret names, file
   paths and what a remote service answered. `setSensitiveLoggingEnabled(true)` on any
-  `HkdfGuardTelemetry` component logs exceptions whole. Exceptions thrown to your code are
-  unchanged. Names, paths, configuration values, certificate subjects and server text quoted in
+  `HkdfGuardTelemetry` component logs exceptions whole - except HashiCorp Vault's own error text,
+  which is never logged or recorded: an exception that quotes it (`VaultRequestException` and its
+  subclasses implement `RemoteErrorText`) is logged with its `redactedMessage()` - the status and
+  the request - in its place. Exceptions thrown to your code are unchanged, apart from a native
+  failed authentication (below). Azure Key Vault error bodies are read up to 64 KiB before
+  `SecretClient` quotes them in its `HttpResponseException`.
+  While sensitive logging is off, these leave out what they otherwise name: native key-state
+  events (suspended, resumed, limits) and failed authentications name only the kind of key, not
+  its file or service; an early ephemeral rotation gives its reason, not the provider's message;
+  the unprotected-private-key warning omits the file; the Vault client's retry and redirect
+  events omit request paths (a redirect names only its target's origin); a pipeline protector's
+  wrong-version failure omits the versions; every tag mismatch from `DataProtector.decrypt` has the
+  one fixed message (a provider's own is its cause); and a Spring Boot startup that can't build the
+  ring fails naming only the failure's types - Spring logs a failed startup whole - with a
+  `RedactedException` as its cause. Names, paths, configuration values, certificate subjects and server text quoted in
   messages go through `LogText.quote`: cut to a fixed length (128 characters for a name; 1,024 for a
   file path, certificate subject or configuration value; Vault's error list, which `errors()`
   keeps whole, up to 2,048), with control, formatting,
@@ -692,12 +705,19 @@ Other failures of a native key, at any call:
 | -113 `SESSION_LIMIT_REACHED` | `CryptographicException` naming `max_sessions` or `max_wrapped_sessions` | The process holds the policy's maximum of sessions |
 | -114 `ENCRYPTION_LIMIT_REACHED` | `EncryptionLimitReachedException` | The key's encryption budget is spent; decryption still works |
 | -115 `ALGORITHM_UNSUPPORTED` | `UnsupportedOperationException` (opening), `CryptographicException` (later) | This library build can't use the algorithm |
-| -117 `CIPHERTEXT_AUTH_FAILED` | `AuthenticationTagMismatchException` naming the version and algorithm | The value was altered, its AAD differs, or the key is configured with the wrong algorithm |
+| -117 `CIPHERTEXT_AUTH_FAILED` | `AuthenticationTagMismatchException` naming the algorithm | The value was altered, its AAD differs, or the key is configured with the wrong algorithm |
 | -118 `MEMORY_PROTECTION_FAILED` | `CryptographicException` | The policy requires locked or isolated key memory, and it couldn't be had |
 | -119 `KEY_ROTATION_REQUIRED` | `EncryptionLimitReachedException` | Past the policy's `encrypt_max_age_seconds`; deploy a new key file. Decryption still works |
 | -120 `PAYLOAD_EXPIRED` | `CryptographicException` | Past the policy's `max_age_seconds`; the key can't be used |
 | -17 / -18 `KEK_NOT_FOUND` / `KEK_ACCESS_DENIED` | `CryptographicException` | No KEK for the service, or this account may not use it |
 | `NOT_SUPPORTED` | `UnsupportedOperationException` | The installed library is older than 0.9.4, or lacks this function group (`HkdfGuardNative.getCapabilities()`) |
+
+A failed authentication - `CIPHERTEXT_AUTH_FAILED`, `PAYLOAD_AUTH_FAILED` (a key file, wrapped key
+or protected secret that doesn't unwrap under the service's KEK) or `ENVELOPE_AUTH_FAILED` - names
+only the kind of key ("A key file", "The native ephemeral key", "A protected-secret file"), not its
+path, service or secret name, unless sensitive logging is on when it is thrown: whoever hands in
+values and reads how they fail learns nothing of what they were tried against. Every other failure
+names the key in full, so that it can be fixed.
 
 **Status codes.** The Windows, Linux and macOS native libraries share one `HKDFGUARD_ERR_*` table,
 number for number, and every failure message names the status and what it means

@@ -300,7 +300,7 @@ JVM.
 
 - **One DEK, one algorithm.** Every consumer of a key file configures the algorithm that came with
   it. A key configured with the wrong one decrypts nothing: every value fails with an
-  `AuthenticationTagMismatchException` that names the key version and the algorithm configured.
+  `AuthenticationTagMismatchException` that names the algorithm configured.
 - **Rotate by adding a version.** Deploy each run's key file at a new key version. If you replace a
   version's key file in place instead, replace every value under that version in the same
   deployment: the library switches to the new DEK at its next refresh, and values the old DEK wrote

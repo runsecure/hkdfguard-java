@@ -25,6 +25,7 @@ public final class ComponentTelemetry {
     // OpenTelemetry's own names for a recorded exception, so a redacted one is found the same way.
     private static final String EXCEPTION_EVENT = "exception";
     private static final AttributeKey<String> EXCEPTION_TYPE = AttributeKey.stringKey("exception.type");
+    private static final AttributeKey<String> EXCEPTION_MESSAGE = AttributeKey.stringKey("exception.message");
     private static final Logger LOGGER = LoggerFactory.getLogger(ComponentTelemetry.class);
 
     private final String sourceName;
@@ -106,15 +107,27 @@ public final class ComponentTelemetry {
      * its causes' types are recorded - as the {@code exception} event's {@code exception.type} and
      * as the status description - never its message or stack trace: messages name secrets, key
      * files and Vault paths, and can quote text a remote service sent. While it is on, the exception
-     * is recorded whole.
+     * is recorded whole, except for a remote service's error text, which is never recorded
+     * ({@link RedactedException#withoutRemoteErrorText}); {@code exception.type} still names the
+     * exception's own class.
      */
     public static void recordException(Span span, Throwable exception) {
         if (span == null)
             return;
 
         if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()) {
-            span.recordException(exception);
-            span.setStatus(StatusCode.ERROR, String.valueOf(exception.getMessage()));
+            var shown = RedactedException.withoutRemoteErrorText(exception);
+            if (shown == exception) {
+                span.recordException(exception);
+                span.setStatus(StatusCode.ERROR, String.valueOf(exception.getMessage()));
+            } else {
+                // The copy's message is "type: message"; recorded as the original's would be, the
+                // type and the message apart.
+                var prefix = exception.getClass().getName() + ": ";
+                var message = shown.getMessage().startsWith(prefix) ? shown.getMessage().substring(prefix.length()) : "null";
+                span.recordException(shown, Attributes.of(EXCEPTION_TYPE, exception.getClass().getName(), EXCEPTION_MESSAGE, message));
+                span.setStatus(StatusCode.ERROR, message);
+            }
             return;
         }
 

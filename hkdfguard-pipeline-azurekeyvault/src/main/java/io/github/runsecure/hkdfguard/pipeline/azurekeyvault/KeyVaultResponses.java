@@ -179,4 +179,39 @@ final class KeyVaultResponses {
             ArrayUtility.zeroMemory(buffer);
         }
     }
+
+    /**
+     * The first maxLength bytes of an error response's body, collected from the pieces a response
+     * delivers; once it holds that many, no more is asked for. azure-core's own buffering
+     * (HttpResponse.buffer) keeps a body of any length, and SecretClient quotes the whole of it in
+     * its HttpResponseException's message - a proxy's page, say, logged with every failure. An error
+     * body holds no secret, so it isn't zeroed.
+     */
+    static final class ErrorBody {
+        private static final int INITIAL_BUFFER_LENGTH = 4 * 1024;
+
+        private final int maxLength;
+        private byte[] buffer;
+        private int length;
+
+        ErrorBody(int maxLength) {
+            this.maxLength = maxLength;
+            buffer = new byte[Math.min(INITIAL_BUFFER_LENGTH, maxLength)];
+        }
+
+        /** Appends what fits of chunk; false once the body is maxLength bytes, so nothing more need be read. */
+        boolean add(ByteBuffer chunk) {
+            var count = Math.min(chunk.remaining(), maxLength - length);
+            if (count > buffer.length - length)
+                buffer = Arrays.copyOf(buffer, Math.min(Math.max(buffer.length * 2, length + count), maxLength));
+            chunk.get(buffer, length, count);
+            length += count;
+            return length < maxLength;
+        }
+
+        /** The body collected, cut at maxLength. */
+        byte[] toArray() {
+            return Arrays.copyOf(buffer, length);
+        }
+    }
 }

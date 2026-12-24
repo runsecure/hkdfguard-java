@@ -3,6 +3,7 @@ package io.github.runsecure.hkdfguard.diagnostics;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,7 +14,7 @@ import java.io.StringWriter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-/** What is logged of an exception while sensitive logging is off. */
+/** What is logged of an exception: while sensitive logging is off, and a remote service's error text always. */
 class RedactedExceptionTest {
     @AfterEach
     void sensitiveLoggingOff() {
@@ -72,5 +73,71 @@ class RedactedExceptionTest {
             component.setSensitiveLoggingEnabled(false);
             assertTrue(HkdfGuardLog.loggable(failure) instanceof RedactedException);
         }
+    }
+
+    // As VaultRequestException is: a message quoting what the service said.
+    private static final class RemoteFailure extends RuntimeException implements RemoteErrorText {
+        RemoteFailure(String message) {
+            super(message);
+        }
+
+        @Override
+        public String redactedMessage() {
+            return "Vault answered 403 Forbidden.";
+        }
+    }
+
+    private static String printed(Throwable exception) {
+        var printed = new StringWriter();
+        exception.printStackTrace(new PrintWriter(printed));
+        return printed.toString();
+    }
+
+    @Test
+    void withoutRemoteErrorText_LeavesAnExceptionThatQuotesNoService_AsItIs() {
+        var failure = failure();
+
+        assertSame(failure, RedactedException.withoutRemoteErrorText(failure));
+        assertNull(RedactedException.withoutRemoteErrorText(null));
+    }
+
+    @Test
+    void withoutRemoteErrorText_ReplacesOnlyTheServicesText_AndKeepsTheChainAndItsStackTraces() {
+        var remote = new RemoteFailure("403: permission denied on policy 'payments-admin'");
+        var failure = new IllegalStateException("Couldn't unwrap the key 'payments'", remote);
+
+        var shown = RedactedException.withoutRemoteErrorText(failure);
+
+        assertNotSame(failure, shown);
+        assertEquals("java.lang.IllegalStateException: Couldn't unwrap the key 'payments'", shown.getMessage());
+        assertArrayEquals(failure.getStackTrace(), shown.getStackTrace());
+        assertEquals(RemoteFailure.class.getName() + ": Vault answered 403 Forbidden.", shown.getCause().getMessage());
+        assertArrayEquals(remote.getStackTrace(), shown.getCause().getStackTrace());
+        assertNull(shown.getCause().getCause());
+        assertFalse(printed(shown).contains("payments-admin"), printed(shown));
+    }
+
+    @Test
+    void withoutRemoteErrorText_DropsWhatTheChainSuppressed_WhenThatQuotesAService() {
+        var failure = new IllegalStateException("The pipeline write failed.");
+        failure.addSuppressed(new RuntimeException("An earlier attempt", new RemoteFailure("permission denied on 'payments-admin'")));
+
+        var shown = RedactedException.withoutRemoteErrorText(failure);
+
+        assertEquals("java.lang.IllegalStateException: The pipeline write failed.", shown.getMessage());
+        assertEquals(0, shown.getSuppressed().length);
+        assertFalse(printed(shown).contains("payments-admin"), printed(shown));
+    }
+
+    @Test
+    void loggable_LeavesAServicesErrorTextOut_EvenWhileSensitiveLoggingIsOn() {
+        var failure = new IllegalStateException("Couldn't read 'prod/db'", new RemoteFailure("permission denied on 'payments-admin'"));
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+
+        var logged = HkdfGuardLog.loggable(failure);
+
+        assertTrue(printed(logged).contains("prod/db"), printed(logged));
+        assertTrue(printed(logged).contains("Vault answered 403 Forbidden."), printed(logged));
+        assertFalse(printed(logged).contains("payments-admin"), printed(logged));
     }
 }

@@ -19,6 +19,7 @@ import com.azure.core.util.Context;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.SecretPipelineWriter;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.pipeline.ResponseBody;
 import io.github.runsecure.hkdfguard.pipeline.contract.SecretPipelineWriterContractTest;
@@ -183,6 +184,30 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
             var e = assertPullFails(HttpResponseException.class, writer);
 
             assertEquals(404, e.getResponse().getStatusCode());
+        }
+    }
+
+    @Test
+    void anOversizedErrorBody_IsCutAtTheLimit_InBothPipelines_AndBeforeSecretClientQuotesIt() {
+        vault.set("Item", "s3cret");
+        vault.notFoundBody = "<html>" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
+        try (var writer = createWriter("Item")) {
+            var e = assertPullFails(HttpResponseException.class, writer);
+
+            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, e.getResponse().getBodyAsBinaryData().toBytes().length);
+            assertTrue(e.getMessage().length() < ErrorResponseBody.MAX_BODY_LENGTH + 256, "message length " + e.getMessage().length());
+            assertFalse(e.getMessage().contains("</html>"));
+        }
+
+        var pipeline = pipeline();
+        var context = PipelineSecretCapturePolicy.context(new PipelineSecretCapturePolicy.Capture((body, length) -> {
+            throw new AssertionError("An error body is never handed over.");
+        }));
+        try (var response = pipeline.send(getSecret("Item"), context).block()) {
+            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, response.getBodyAsBinaryData().toBytes().length);
+        }
+        try (var response = pipeline.sendSync(getSecret("Item"), context)) {
+            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, response.getBodyAsBinaryData().toBytes().length);
         }
     }
 

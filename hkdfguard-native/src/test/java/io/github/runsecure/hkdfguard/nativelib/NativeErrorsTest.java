@@ -12,6 +12,7 @@ import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchExcep
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptionLimitReachedException;
 import io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.nativelib.NativeErrors.Phase;
 import io.github.runsecure.hkdfguard.nativelib.NativeErrors.Platform;
 import io.github.runsecure.hkdfguard.nativelib.interop.NativeStatus;
@@ -78,7 +79,7 @@ class NativeErrorsTest {
         var e = NativeErrors.CURRENT.map(status, Phase.OPEN, KEY_FILE, nativeAead);
 
         assertEquals(onOpen, e.getClass());
-        assertTrue(e.getMessage().contains(KEY_FILE.toString()), e.getMessage());
+        assertNamesTheKey(status, e.getMessage());
         if (status != NativeStatus.CIPHERTEXT_AUTH_FAILED)
             assertTrue(e.getMessage().contains("(native status " + status.name() + ", " + status.code() + ")"), e.getMessage());
     }
@@ -91,11 +92,53 @@ class NativeErrorsTest {
             var e = NativeErrors.CURRENT.mapOperation(status, phase, KEY_FILE, nativeAead);
 
             assertEquals(duringOperation, e.getClass());
-            assertTrue(e.getMessage().contains(KEY_FILE.toString()), e.getMessage());
+            assertNamesTheKey(status, e.getMessage());
             if (status.name().startsWith("FILE_")) {
                 assertEquals(onOpen, e.getCause().getClass());
                 assertTrue(e.getMessage().contains("could not be reopened"), e.getMessage());
             }
+        }
+    }
+
+    // The key in full - unless the status is a failed authentication, which names only its kind.
+    private static void assertNamesTheKey(NativeStatus status, String message) {
+        if (NativeErrors.isAuthenticationFailure(status)) {
+            assertTrue(message.startsWith("A key file: "), message);
+            assertFalse(message.contains(PATH) || message.contains(SERVICE), message);
+        } else {
+            assertTrue(message.contains(KEY_FILE.toString()), message);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = NativeStatus.class, names = {"CIPHERTEXT_AUTH_FAILED", "PAYLOAD_AUTH_FAILED", "ENVELOPE_AUTH_FAILED"})
+    void aFailedAuthentication_NamesOnlyTheKindOfKey_UnlessSensitiveLoggingIsOn(NativeStatus status) {
+        var ephemeral = NativeKeyIdentity.forWrappedKey(SERVICE, AeadAlgorithm.AES_256_GCM);
+        var secret = NativeKeyIdentity.forSecret(SERVICE, PATH, "tls-private-key");
+
+        for (var phase : new Phase[] {Phase.OPEN, Phase.DECRYPT}) {
+            for (var message : new String[] {
+                    NativeErrors.CURRENT.map(status, phase, KEY_FILE, nativeAead).getMessage(),
+                    NativeErrors.CURRENT.map(status, phase, ephemeral, nativeAead).getMessage()})
+                assertFalse(message.contains(PATH) || message.contains(SERVICE), message);
+        }
+        // A protected-secret file's only authentication is its unwrap.
+        if (status == NativeStatus.PAYLOAD_AUTH_FAILED) {
+            var message = NativeErrors.CURRENT.mapSecret(status, secret, nativeAead).getMessage();
+            assertFalse(message.contains(PATH) || message.contains(SERVICE) || message.contains("tls-private-key"), message);
+        }
+        assertTrue(NativeErrors.CURRENT.map(status, Phase.DECRYPT, ephemeral, nativeAead).getMessage().startsWith("The native ephemeral key: "));
+        if (status == NativeStatus.PAYLOAD_AUTH_FAILED)
+            assertTrue(NativeErrors.CURRENT.mapSecret(status, secret, nativeAead).getMessage().startsWith("A protected-secret file: "));
+
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            assertTrue(NativeErrors.CURRENT.map(status, Phase.DECRYPT, KEY_FILE, nativeAead).getMessage().startsWith(KEY_FILE + ": "));
+            assertTrue(NativeErrors.CURRENT.map(status, Phase.DECRYPT, ephemeral, nativeAead).getMessage().startsWith(ephemeral + ": "));
+            if (status == NativeStatus.PAYLOAD_AUTH_FAILED)
+                assertTrue(NativeErrors.CURRENT.mapSecret(status, secret, nativeAead).getMessage().startsWith(secret + ": "));
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
         }
     }
 

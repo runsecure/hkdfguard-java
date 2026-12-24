@@ -282,6 +282,9 @@ class GoogleSecretManagerSecretPipelineWriterImplTest extends SecretPipelineWrit
                         FakeSecretManager.PROJECT_ID, protector, List.of("item")));
         assertThrows(NullPointerException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), null, protector, List.of("item")));
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "", protector, List.of("item")));
+        // The refused ID is quoted (LogText), so it can't forge a log line.
+        assertFalse(assertThrows(IllegalArgumentException.class,
+                () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "p\nforged", protector, List.of("item"))).getMessage().contains("\n"));
         assertThrows(IllegalArgumentException.class,
                 () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "projects/x", protector, List.of("item")));
     }

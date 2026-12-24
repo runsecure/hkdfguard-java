@@ -262,15 +262,18 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         // 2, read as version 1, and every secret would otherwise be missing.
         if (status == 404 && errors != null && errors.isEmpty()) {
             var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
-            if (mismatch != null)
-                throw new VaultRequestException("Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
-                        + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2."
-                        + " Vault warned: " + LogText.quote(mismatch, 512), status);
+            if (mismatch != null) {
+                var mismatched = "Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
+                        + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2.";
+                throw new VaultRequestException(mismatched + " Vault warned: " + LogText.quote(mismatch, 512), mismatched, status);
+            }
             return Map.of();
         }
 
+        // Vault's errors are its own text: in the message, never in what HkdfGuard logs.
+        var refused = "Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status);
         var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
-        throw new VaultRequestException("Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status) + detail, status);
+        throw new VaultRequestException(refused + detail, refused + ".", status);
     }
 
     // The warning Vault gives for a KV version 1 read of a KV version 2 engine, or null.

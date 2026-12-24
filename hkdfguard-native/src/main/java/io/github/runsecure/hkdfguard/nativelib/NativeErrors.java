@@ -13,8 +13,9 @@ import java.util.Locale;
 /**
  * Turns a native status into the exception spec §11 gives it, in the Java types of
  * docs/specs/native-integration-v1-java.md §3. Every message names the service and the key (its
- * file, or "native ephemeral key"), and adds the library's own description. No message carries
- * plaintext, AAD, a value, a payload or a secret.
+ * file, or "native ephemeral key"), and adds the library's own description - except a failed
+ * authentication's (a tag that didn't match), which names only the kind of key unless sensitive
+ * logging is on ({@link #named}). No message carries plaintext, AAD, a value, a payload or a secret.
  */
 final class NativeErrors {
     enum Phase {
@@ -97,6 +98,7 @@ final class NativeErrors {
         var open = phase == Phase.OPEN;
         var detail = detail(status, nativeAead);
         var file = key.secretName() == null ? "key file" : "protected-secret file";
+        var named = named(status, key);
 
         return switch (status) {
             case FILE_NOT_FOUND -> fileError(open, key,
@@ -129,11 +131,12 @@ final class NativeErrors {
                     ? new UnsupportedOperationException(key + ": the native library can't use " + key.algorithm().portableName() + ". " + detail)
                     : new CryptographicException(key + ": the native library can't use " + key.algorithm().portableName() + ". " + detail);
             case CIPHERTEXT_MALFORMED -> new CryptographicException(key + ": the native library refused a value as malformed; this is a bug. " + detail);
-            case CIPHERTEXT_AUTH_FAILED -> new AuthenticationTagMismatchException(key
+            case CIPHERTEXT_AUTH_FAILED -> new AuthenticationTagMismatchException(named
                     + ": the value was altered, its AAD differs, or it was encrypted under another algorithm or DEK than this key's ("
                     + key.algorithm().portableName() + ").", null);
 
-            case PAYLOAD_AUTH_FAILED -> new CryptographicException(key + ": the wrapped DEK failed authentication under the service's KEK. " + detail);
+            case PAYLOAD_AUTH_FAILED -> new CryptographicException(named + ": the wrapped DEK failed authentication under the service's KEK. " + detail);
+            case ENVELOPE_AUTH_FAILED -> new CryptographicException(named + ": the native library failed. " + detail);
             case PAYLOAD_MALFORMED, PAYLOAD_UNSUPPORTED, KEK_FINGERPRINT_MISMATCH ->
                     new CryptographicException(key + ": the native library refused the wrapped DEK. " + detail);
             case KEK_NOT_FOUND -> new CryptographicException(
@@ -167,9 +170,27 @@ final class NativeErrors {
      */
     Exception mapSecret(NativeStatus status, NativeKeyIdentity secret, NativeAead nativeAead) {
         return status == NativeStatus.PAYLOAD_AUTH_FAILED
-                ? new CryptographicException(secret + ": the secret could not be unwrapped - wrong service or secret name, or the file was altered. "
-                        + detail(status, nativeAead))
+                ? new CryptographicException(named(status, secret)
+                        + ": the secret could not be unwrapped - wrong service or secret name, or the file was altered. " + detail(status, nativeAead))
                 : map(status, Phase.OPEN, secret, nativeAead);
+    }
+
+    /** Whether status is a failed authentication: a tag that didn't match. */
+    static boolean isAuthenticationFailure(NativeStatus status) {
+        return status == NativeStatus.CIPHERTEXT_AUTH_FAILED || status == NativeStatus.PAYLOAD_AUTH_FAILED
+                || status == NativeStatus.ENVELOPE_AUTH_FAILED;
+    }
+
+    /**
+     * How a message for status names key. A failed authentication names only the kind of key - "A
+     * key file", "The native ephemeral key", "A protected-secret file" - unless sensitive logging is
+     * on ({@link NativeKeyIdentity#logged()}): whoever hands in values and
+     * reads how they fail learns nothing of which file, service or secret they were tried against.
+     * Every other failure names the key in full, so that it can be fixed (a missing file, a refused
+     * policy).
+     */
+    static String named(NativeStatus status, NativeKeyIdentity key) {
+        return isAuthenticationFailure(status) ? key.logged() : key.toString();
     }
 
     private static Exception fileError(boolean open, NativeKeyIdentity key, IOException fileException) {

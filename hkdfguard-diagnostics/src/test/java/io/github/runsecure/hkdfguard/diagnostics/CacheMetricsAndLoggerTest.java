@@ -188,15 +188,29 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.INFO, single(off).level());
     }
 
-    /** Security review I-5: a plaintext key is a warning at every load. */
+    /**
+     * Security review I-5: a plaintext key is a warning at every load - naming its file, quoted,
+     * only while sensitive logging is on.
+     */
     @Test
-    void unprotectedPrivateKeyLoaded_IsAWarning_QuotingThePath() {
+    void unprotectedPrivateKeyLoaded_IsAWarning_QuotingThePathOnlyWithSensitiveLogging() {
         var logger = new RecordingLogger();
-        HkdfGuardLog.unprotectedPrivateKeyLoaded(logger, "/etc/tls/key.pem\nforged");
+        HkdfGuardLog.unprotectedPrivateKeyLoaded(logger, "/etc/tls/key.pem");
         var entry = single(logger);
         assertEquals(Level.WARN, entry.level());
         assertEquals(HkdfGuardLog.UNPROTECTED_PRIVATE_KEY_LOADED, entry.eventId());
-        assertTrue(entry.message().contains("'/etc/tls/key.pem?forged'"), entry.message());
+        assertFalse(entry.message().contains("key.pem"), entry.message());
+
+        var sensitive = new RecordingLogger();
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            HkdfGuardLog.unprotectedPrivateKeyLoaded(sensitive, "/etc/tls/key.pem\nforged");
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+        var named = single(sensitive);
+        assertEquals(HkdfGuardLog.UNPROTECTED_PRIVATE_KEY_LOADED, named.eventId());
+        assertTrue(named.message().contains("'/etc/tls/key.pem?forged'"), named.message());
     }
 
     @Test

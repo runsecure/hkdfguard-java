@@ -9,6 +9,7 @@ import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.CryptoProviderFactory;
 import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.TestKekFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -179,8 +180,25 @@ class YamlConfigurationEndToEndTest {
     void theKeyFile_UnwrapsOnlyUnderTheDeploymentsKek() {
         var deployment = runPipeline(7, new TestKekFactory());
 
+        // Why, only while sensitive logging is on: Spring logs a failed startup whole.
         runner(deployment, new TestKekFactory()).run(context -> assertThat(context.getStartupFailure())
-                .hasStackTraceContaining("The key file did not unwrap under this KEK."));
+                .hasStackTraceContaining("The HkdfGuard key ring could not be built")
+                .hasStackTraceContaining("only while sensitive logging is on")
+                .satisfies(e -> assertThat(stackTrace(e)).doesNotContain("did not unwrap under this KEK")));
+
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            runner(deployment, new TestKekFactory()).run(context -> assertThat(context.getStartupFailure())
+                    .hasStackTraceContaining("The key file did not unwrap under this KEK."));
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    private static String stackTrace(Throwable e) {
+        var printed = new java.io.StringWriter();
+        e.printStackTrace(new java.io.PrintWriter(printed));
+        return printed.toString();
     }
 
     @Test

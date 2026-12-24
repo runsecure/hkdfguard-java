@@ -324,7 +324,11 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
             quietly(() -> op.span().setAttribute(TRIGGER, earlyReason != null ? LIMIT_TRIGGER : SCHEDULE_TRIGGER));
             var current = getCurrentVersion();
             if (earlyReason != null)
-                quietly(() -> HkdfGuardLog.ephemeralKeyRotationStarted(logger, current, earlyReason.getMessage()));
+                // The provider's own message names the key (a native key's service) - only while
+                // sensitive logging is on; else what the refusal means.
+                quietly(() -> HkdfGuardLog.ephemeralKeyRotationStarted(logger, current, HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()
+                        ? earlyReason.getMessage()
+                        : "its encryption budget, or the native policy's encrypt_max_age_seconds, ran out"));
             if (current == Integer.MAX_VALUE) {
                 var exhausted = new IllegalStateException(
                         "Version " + Integer.MAX_VALUE + " is current, so there is no higher version to rotate to; the current key stays in use.");

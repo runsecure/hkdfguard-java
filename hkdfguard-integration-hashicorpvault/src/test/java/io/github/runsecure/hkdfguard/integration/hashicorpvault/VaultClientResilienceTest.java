@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -165,21 +166,28 @@ class VaultClientResilienceTest {
     }
 
     @Test
-    void retries_AreLogged_WithoutTheQuery() {
-        var logger = new RecordingLogger();
-        try (var t = TestClient.create(null, true, logger)) {
-            t.vault().then(503, "");
+    void retries_AreLogged_WithoutThePath_OrWithItButNeverTheQuery_WithSensitiveLogging() {
+        for (var sensitive : new boolean[] {false, true}) {
+            var logger = new RecordingLogger();
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+            try (var t = TestClient.create(null, true, logger)) {
+                t.vault().then(503, "");
 
-            await(t.client().readAsync("auth/x/login", VaultRequestOptions.builder().queryParameter("secret_id", "hush").build()));
+                await(t.client().readAsync("auth/x/login", VaultRequestOptions.builder().queryParameter("secret_id", "hush").build()));
 
-            var entry = logger.entries().getFirst();
-            assertEquals(Level.WARN, entry.level());
-            assertEquals(1, entry.eventId());
-            assertTrue(entry.message().contains("GET /v1/auth/x/login"), entry.message());
-            assertTrue(entry.message().contains("503 Service Unavailable"), entry.message());
-            assertTrue(entry.message().contains("retry 1 of 2"), entry.message());
-            assertFalse(entry.message().contains("hush"));
-            assertFalse(entry.message().contains(FakeVault.TOKEN));
+                var entry = logger.entries().getFirst();
+                assertEquals(Level.WARN, entry.level());
+                assertEquals(1, entry.eventId());
+                assertEquals(sensitive, entry.message().contains("GET /v1/auth/x/login"), entry.message());
+                assertEquals(sensitive, entry.message().contains("auth/x"), entry.message());
+                assertTrue(entry.message().contains("Vault request GET"), entry.message());
+                assertTrue(entry.message().contains("503 Service Unavailable"), entry.message());
+                assertTrue(entry.message().contains("retry 1 of 2"), entry.message());
+                assertFalse(entry.message().contains("hush"));
+                assertFalse(entry.message().contains(FakeVault.TOKEN));
+            } finally {
+                HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            }
         }
     }
 
@@ -255,6 +263,27 @@ class VaultClientResilienceTest {
             assertEquals("POST", requests.get(1).method());
             assertEquals("{\"k\":\"v\"}", requests.get(1).bodyText());
             assertEquals(FakeVault.TOKEN, requests.get(1).header("X-Vault-Token"));
+        }
+    }
+
+    @Test
+    void aFollowedRedirect_IsLogged_WithItsPathsOnlyWithSensitiveLogging() {
+        for (var sensitive : new boolean[] {false, true}) {
+            var logger = new RecordingLogger();
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+            try (var t = TestClient.create(o -> o.followRedirects(true), true, logger)) {
+                t.vault().then(307, "", "Location", "payments-db");
+
+                await(t.client().readAsync("secret/data/orders-db"));
+
+                var entry = logger.entries().stream().filter(e -> Integer.valueOf(2).equals(e.eventId())).findFirst().orElseThrow();
+                assertTrue(entry.message().startsWith("Vault redirected GET "), entry.message());
+                assertTrue(entry.message().contains("http://127.0.0.1:"), entry.message());
+                assertEquals(sensitive, entry.message().contains("orders-db"), entry.message());
+                assertEquals(sensitive, entry.message().contains("payments-db"), entry.message());
+            } finally {
+                HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib;
 
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 
 /**
  * What every message names: the service, and the key file, "native ephemeral key", or the
@@ -31,5 +32,29 @@ record NativeKeyIdentity(String serviceName, String keyFilePath, AeadAlgorithm a
         if (keyFilePath == null)
             return "The native ephemeral key of service '" + serviceName + "'";
         return "Key file '" + keyFilePath + "' of service '" + serviceName + "'";
+    }
+
+    /**
+     * The kind of key alone - "A key file", "The native ephemeral key", "A protected-secret file" -
+     * naming no file, service or secret.
+     */
+    String kind() {
+        if (secretName != null)
+            return "A protected-secret file";
+        return keyFilePath == null ? "The native ephemeral key" : "A key file";
+    }
+
+    /**
+     * How a log entry names this key: in full ({@link #toString()}) while sensitive logging is on
+     * ({@link HkdfGuardTelemetry#isAnySensitiveLoggingEnabled()}), else only its {@link #kind()}.
+     */
+    String logged() {
+        return HkdfGuardTelemetry.isAnySensitiveLoggingEnabled() ? toString() : kind();
+    }
+
+    /** {@link #logged()} for the middle of a sentence: the kind in lower case ("a key file"). */
+    String loggedInSentence() {
+        var logged = logged();
+        return HkdfGuardTelemetry.isAnySensitiveLoggingEnabled() ? logged : Character.toLowerCase(logged.charAt(0)) + logged.substring(1);
     }
 }

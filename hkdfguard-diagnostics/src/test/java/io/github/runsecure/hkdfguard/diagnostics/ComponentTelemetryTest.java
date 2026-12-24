@@ -94,6 +94,36 @@ class ComponentTelemetryTest {
         assertTrue(event.getAttributes().get(AttributeKey.stringKey("exception.stacktrace")).contains("inner"));
     }
 
+    // As VaultRequestException is: a message quoting what the service said.
+    private static final class RemoteFailure extends RuntimeException implements RemoteErrorText {
+        RemoteFailure(String message) {
+            super(message);
+        }
+
+        @Override
+        public String redactedMessage() {
+            return "Vault answered 403 Forbidden.";
+        }
+    }
+
+    @Test
+    void recordException_WithSensitiveLoggingOn_LeavesAServicesErrorTextOut_ButNamesTheType() {
+        HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(true);
+        try (var scope = HkdfGuardTelemetry.CACHE.startSpan("test-span")) {
+            scope.recordException(new RemoteFailure("permission denied on policy 'payments-admin'"));
+        } finally {
+            HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(false);
+        }
+
+        var span = single();
+        assertEquals("Vault answered 403 Forbidden.", span.getStatus().getDescription());
+        var event = span.getEvents().stream().filter(e -> e.getName().equals("exception")).findFirst().orElseThrow();
+        assertEquals(RemoteFailure.class.getName(), event.getAttributes().get(AttributeKey.stringKey("exception.type")));
+        assertEquals("Vault answered 403 Forbidden.", event.getAttributes().get(AttributeKey.stringKey("exception.message")));
+        var recorded = span.getStatus().getDescription() + span.getEvents() + span.getAttributes();
+        assertFalse(recorded.contains("payments-admin"), recorded);
+    }
+
     @Test
     void recordException_NamesTheCausesByType_AndKeepsEveryMessageOut() {
         try (var scope = HkdfGuardTelemetry.CACHE.startSpan("test-span")) {

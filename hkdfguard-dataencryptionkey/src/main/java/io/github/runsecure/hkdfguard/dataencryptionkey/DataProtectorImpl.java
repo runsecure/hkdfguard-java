@@ -96,8 +96,9 @@ final class DataProtectorImpl implements DataProtector {
                 return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(value.value().length),
                         bytes -> key.decrypt(value.value(), aad, bytes), result);
             } catch (RuntimeException e) {
-                op.recordException(e);
-                throw e;
+                var thrown = alike(e);
+                op.recordException(thrown);
+                throw thrown;
             }
         }
     }
@@ -106,6 +107,19 @@ final class DataProtectorImpl implements DataProtector {
     public int getMaxDecryptedLength(CharSequence encrypted) {
         return formatProvider.getMaxDecryptedLength(encrypted);
     }
+
+    // Every tag mismatch with the one fixed message while sensitive logging is off. A provider's own
+    // says more - the native library's names the key's kind and algorithm - and differs from the
+    // one keyFor gives a version the ring doesn't hold, so it would tell whoever hands in values
+    // which versions are held. Its own message stays with the failure, as its cause.
+    private static RuntimeException alike(RuntimeException e) {
+        if (!(e instanceof AuthenticationTagMismatchException) || HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()
+                || TAG_MISMATCH_MESSAGE.equals(e.getMessage()))
+            return e;
+        return new AuthenticationTagMismatchException(e);
+    }
+
+    private static final String TAG_MISMATCH_MESSAGE = new AuthenticationTagMismatchException().getMessage();
 
     // The key a value names - or, when the ring holds none for that version, the failure a value
     // under the wrong key gives. Whoever hands in values and sees how they fail would otherwise

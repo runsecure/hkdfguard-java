@@ -107,6 +107,9 @@ class EarlyRotationTest {
             assertEquals(1, started.size());
             assertTrue(started.getFirst().message().startsWith("Early ephemeral key rotation started: version 1 can no longer encrypt ("),
                     started.getFirst().message());
+            // What the refusal means, not the provider's message, which can name a service.
+            assertTrue(started.getFirst().message().endsWith("(its encryption budget, or the native policy's encrypt_max_age_seconds, ran out)."),
+                    started.getFirst().message());
             var rotations = capture.spans(SpanNames.DataProtection.KEY_RING_ROTATE_EPHEMERAL);
             assertEquals(1, rotations.size());
             assertEquals(KeyRingImpl.LIMIT_TRIGGER, rotations.getFirst().getAttributes().get(AttributeKey.stringKey(AttributeNames.TRIGGER)));

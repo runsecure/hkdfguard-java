@@ -271,7 +271,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
         for (var i = 0; i < projectId.length(); i++) {
             var c = projectId.charAt(i);
             if (!isAsciiLetterOrDigit(c) && c != '-' && c != '.' && c != ':')
-                throw new IllegalArgumentException("'" + projectId + "' isn't a Google Cloud project ID or number.");
+                throw new IllegalArgumentException("'" + LogText.quote(projectId) + "' isn't a Google Cloud project ID or number.");
         }
         return projectId;
     }

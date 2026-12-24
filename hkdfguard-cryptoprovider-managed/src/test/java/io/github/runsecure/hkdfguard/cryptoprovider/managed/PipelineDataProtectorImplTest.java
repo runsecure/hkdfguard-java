@@ -172,7 +172,17 @@ class PipelineDataProtectorImplTest {
         try (var protector = create()) {
             var formatted = protector.encrypt("hello", ID).replace("::v" + VERSION + "::", "::v99::");
 
-            assertThrows(NoSuchElementException.class, () -> protector.decrypt(formatted, ID, new char[16]));
+            // The version it names only while sensitive logging is on.
+            var e = assertThrows(NoSuchElementException.class, () -> protector.decrypt(formatted, ID, new char[16]));
+            assertFalse(e.getMessage().contains("99") || e.getMessage().contains(Integer.toString(VERSION)), e.getMessage());
+
+            HkdfGuardTelemetry.DATA_PROTECTION.setSensitiveLoggingEnabled(true);
+            try {
+                var named = assertThrows(NoSuchElementException.class, () -> protector.decrypt(formatted, ID, new char[16]));
+                assertTrue(named.getMessage().contains("version 99"), named.getMessage());
+            } finally {
+                HkdfGuardTelemetry.DATA_PROTECTION.setSensitiveLoggingEnabled(false);
+            }
         }
     }
 

@@ -463,6 +463,9 @@ class GoogleSecretManagerSecretCacheImplTest {
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "p/secrets/other", ring, null));
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "my project", ring, null));
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "projé", ring, null));
+        // The refused ID is quoted (LogText), so it can't forge a log line.
+        assertFalse(assertThrows(IllegalArgumentException.class,
+                () -> new GoogleSecretManagerSecretCacheImpl(client, "p\nforged", ring, null)).getMessage().contains("\n"));
 
         // A project number, and a legacy domain-scoped ID, are both fine.
         new GoogleSecretManagerSecretCacheImpl(client, "123456789012", ring, null);

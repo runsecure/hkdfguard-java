@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,6 +13,7 @@ import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingBuilder;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeKeyFileDirectories;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeTestEnvironment;
 import java.nio.file.Files;
@@ -64,8 +66,19 @@ class NativeEndToEndTest {
 
         var e = buildFailure(builder(service).withKeyFile(1, path));
 
+        // A failed authentication names neither the file nor the service...
         assertInstanceOf(CryptographicException.class, e);
-        assertTrue(e.getMessage().contains(path.toString()), e.getMessage());
+        assertTrue(e.getMessage().startsWith("A key file: "), e.getMessage());
+        assertFalse(e.getMessage().contains(path.toString()) || e.getMessage().contains(service), e.getMessage());
+
+        // ...unless sensitive logging is on.
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            var named = buildFailure(builder(service).withKeyFile(1, path));
+            assertTrue(named.getMessage().contains(path.toString()), named.getMessage());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
     }
 
     @Test

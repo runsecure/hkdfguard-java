@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.InvalidKeyFileException;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.nativelib.NativeErrors.Platform;
 import io.github.runsecure.hkdfguard.nativelib.interop.HkdfGuardNative;
 import io.github.runsecure.hkdfguard.nativelib.interop.NativeCapability;
@@ -258,7 +259,19 @@ class NativeSecretSourceTest {
         var e = assertThrows(CryptographicException.class, () -> source().decrypt(NAME, new char[256]));
 
         assertTrue(e.getMessage().contains("wrong service or secret name, or the file was altered"), e.getMessage());
-        assertTrue(e.getMessage().contains(SERVICE), e.getMessage());
+        // A failed authentication names neither the service, the file nor the secret unless
+        // sensitive logging is on.
+        assertFalse(e.getMessage().contains(SERVICE) || e.getMessage().contains(NAME), e.getMessage());
+
+        fake.statuses.add(NativeStatus.OK);
+        fake.statuses.add(NativeStatus.PAYLOAD_AUTH_FAILED);
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            var named = assertThrows(CryptographicException.class, () -> source().decrypt(NAME, new char[256]));
+            assertTrue(named.getMessage().contains(SERVICE), named.getMessage());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
     }
 
     @Test

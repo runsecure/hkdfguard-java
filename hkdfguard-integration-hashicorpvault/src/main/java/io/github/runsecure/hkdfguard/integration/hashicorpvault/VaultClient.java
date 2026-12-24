@@ -775,9 +775,11 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             var expired = new AtomicBoolean();
             var watchdog = hasDeadline ? VaultHttp.watchDeadline(deadline, stream, expired) : null;
             try {
-                if (!content.readFrom(stream, MAX_RESPONSE_LENGTH))
-                    throw new VaultRequestException("Vault's response to " + method + " " + path + " is over " + MAX_RESPONSE_LENGTH
-                            + " bytes, so it wasn't read.", response.statusCode());
+                if (!content.readFrom(stream, MAX_RESPONSE_LENGTH)) {
+                    // The client's own words, nothing Vault sent: logged as they are.
+                    var tooLong = "Vault's response to " + method + " " + path + " is over " + MAX_RESPONSE_LENGTH + " bytes, so it wasn't read.";
+                    throw new VaultRequestException(tooLong, tooLong, response.statusCode());
+                }
             } catch (IOException e) {
                 if (expired.get())
                     throw new DeadlineExceeded(timedOut);
@@ -858,8 +860,14 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             }
 
             redirects--;
-            logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
-                    .log("Vault redirected {} {} to {}; following it.", method, path, withoutQuery(target));
+            // Paths, which can name secrets, only while sensitive logging is on; else the method
+            // and where the redirect goes.
+            if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+                logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
+                        .log("Vault redirected {} {} to {}; following it.", method, path, withoutQuery(target));
+            else
+                logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
+                        .log("Vault redirected {} to {}; following it.", method, origin(target));
             VaultHttp.closeQuietly(response.body());
             uri = target;
         }
@@ -967,14 +975,28 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             if (hasDeadline && VaultHttp.saturatedNanos(delay) >= deadline - System.nanoTime())
                 throw new DeadlineExceeded(timedOut);
 
-            logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} {} failed ({}); retry {} of {} in {}.", method, path,
-                    failure == null ? status + VaultHttp.reasonPhrase(status)
-                            // A transport failure's message can name hosts, addresses and proxies: only
-                            // with sensitive logging on, as for every other logged exception.
-                            : HkdfGuardTelemetry.isAnySensitiveLoggingEnabled() ? failure.toString() : RedactedException.describe(failure),
-                    attempt + 1, retry.retryMax(), delay);
+            var sensitive = HkdfGuardTelemetry.isAnySensitiveLoggingEnabled();
+            var reason = failure == null ? status + VaultHttp.reasonPhrase(status)
+                    // A transport failure's message can name hosts, addresses and proxies: only
+                    // with sensitive logging on, as for every other logged exception.
+                    // Vault's own text, in any exception, never: withoutRemoteErrorText.
+                    : sensitive ? shownWithSensitiveLogging(failure) : RedactedException.describe(failure);
+            // The path, which can name a secret, only while sensitive logging is on.
+            if (sensitive)
+                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} {} failed ({}); retry {} of {} in {}.", method, path,
+                        reason, attempt + 1, retry.retryMax(), delay);
+            else
+                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} failed ({}); retry {} of {} in {}.", method,
+                        reason, attempt + 1, retry.retryMax(), delay);
             Thread.sleep(delay);
         }
+    }
+
+    // failure as the retry warning shows it while sensitive logging is on: "type: message", with any
+    // text Vault sent left out.
+    private static String shownWithSensitiveLogging(Throwable failure) {
+        var shown = RedactedException.withoutRemoteErrorText(failure);
+        return shown == failure ? failure.toString() : shown.getMessage();
     }
 
     // Whether a request that failed with e may be sent again. GET, HEAD, DELETE and LIST change
@@ -1114,6 +1136,11 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             // Not a URI once rewritten (it was one before): show no query at all.
             return URI.create(text.substring(0, start));
         }
+    }
+
+    // uri's scheme, host and port: where it goes, without the path.
+    private static String origin(URI uri) {
+        return uri.getScheme() + "://" + uri.getRawAuthority();
     }
 
     private static String withoutQuery(URI uri) {

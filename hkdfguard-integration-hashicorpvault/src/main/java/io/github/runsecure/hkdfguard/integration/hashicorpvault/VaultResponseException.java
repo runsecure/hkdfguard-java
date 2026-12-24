@@ -28,7 +28,10 @@ public final class VaultResponseException extends VaultRequestException {
     private final URI requestUri;
 
     VaultResponseException(String message, int statusCode, List<String> errors, byte[] rawResponseBytes, String requestMethod, URI requestUri) {
-        super(message, statusCode);
+        // Logged in place of the message: the request and the status, without Vault's errors or
+        // the body (a proxy's page, say).
+        super(message, statusCode + VaultHttp.reasonPhrase(statusCode) + " for " + requestMethod + " " + requestUri
+                + " (the response's text isn't logged).", statusCode);
         this.errors = errors.toArray(String[]::new);
         this.rawResponseBytes = rawResponseBytes;
         this.requestMethod = requestMethod;

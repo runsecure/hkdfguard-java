@@ -28,6 +28,7 @@ import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheCollectionImpl;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
@@ -307,6 +308,19 @@ class AzureKeyVaultSecretCacheImplTest {
         vault.failWith = null;
         assertEquals("value", decryptString(cache, "item"));
         assertEquals(2, vault.gets.size());
+    }
+
+    @Test
+    void anOversizedErrorBody_IsCutAtTheLimit_BeforeSecretClientQuotesIt() {
+        var cache = create();
+        vault.notFoundBody = "<html>" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
+
+        var thrown = assertThrows(HttpResponseException.class, () -> cache.decrypt("item", new byte[16]));
+
+        assertEquals(404, thrown.getResponse().getStatusCode());
+        assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, thrown.getResponse().getBodyAsBinaryData().toBytes().length);
+        assertTrue(thrown.getMessage().length() < ErrorResponseBody.MAX_BODY_LENGTH + 256, "message length " + thrown.getMessage().length());
+        assertFalse(thrown.getMessage().contains("</html>"));
     }
 
     @ParameterizedTest

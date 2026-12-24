@@ -557,6 +557,15 @@ class VaultClientTest {
             assertNull(e.requestUri().getQuery());
             assertTrue(VaultClient.isErrorStatus(new CompletionException(e), status));
             assertFalse(VaultClient.isErrorStatus(e, status + 1));
+
+            // What HkdfGuard logs in the message's place, even with sensitive logging on: the
+            // status and the request, none of what Vault sent.
+            assertTrue(e.redactedMessage().startsWith(status + VaultHttp.reasonPhrase(status) + " for GET "), e.redactedMessage());
+            assertTrue(e.redactedMessage().contains("/v1/a"), e.redactedMessage());
+            if (!body.isEmpty())
+                assertFalse(e.redactedMessage().contains(body), e.redactedMessage());
+            for (var error : e.errors())
+                assertFalse(e.redactedMessage().contains(error), e.redactedMessage());
         }
     }
 

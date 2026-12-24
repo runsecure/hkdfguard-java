@@ -56,12 +56,16 @@ public final class HkdfGuardLog {
     }
 
     /**
-     * exception as it may be logged: itself while sensitive logging is on for any component, else a
-     * {@link RedactedException} carrying its types and stack trace but no message. Null for null.
+     * exception as it may be logged: while sensitive logging is on for any component, itself - but
+     * with a remote service's error text left out ({@link RedactedException#withoutRemoteErrorText}),
+     * which is never logged; else a {@link RedactedException} carrying its types and stack trace but
+     * no message. Null for null.
      */
     public static Throwable loggable(Throwable exception) {
-        if (exception == null || HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
-            return exception;
+        if (exception == null)
+            return null;
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            return RedactedException.withoutRemoteErrorText(exception);
         return RedactedException.of(exception);
     }
 
@@ -185,10 +189,16 @@ public final class HkdfGuardLog {
         if (logger == null)
             return;
 
-        logger.atWarn()
-                .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
-                .log("The private key in '{}' was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.",
-                        LogText.quote(keyPath));
+        // The file's path only while sensitive logging is on.
+        if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            logger.atWarn()
+                    .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
+                    .log("The private key in '{}' was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.",
+                            LogText.quote(keyPath, LogText.MAX_QUOTED_PATH_LENGTH));
+        else
+            logger.atWarn()
+                    .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
+                    .log("A private key was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.");
     }
 
     /**

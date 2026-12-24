@@ -279,8 +279,12 @@ public final class PipelineDataProtectorImpl implements PipelineDataProtector {
                 var current = session();
                 var aad = ProtectedConfigurationPurpose.aadFor(secretIdentifier);
                 var value = formatProvider.parse(encrypted);
+                // The version only while sensitive logging is on: it would tell whoever hands in
+                // values which version this protector holds.
                 if (value.keyVersion() != keyVersion)
-                    throw new NoSuchElementException("No key is registered for version " + value.keyVersion() + ".");
+                    throw new NoSuchElementException(HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()
+                            ? "No key is registered for version " + value.keyVersion() + "."
+                            : "No key is registered for the value's version.");
 
                 // The value's length bounds the plaintext it encloses (AeadValue.getMaxPlaintextLength).
                 return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(value.value().length), bytes -> {

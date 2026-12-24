@@ -15,6 +15,7 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import com.azure.core.util.Context;
 import com.azure.security.keyvault.secrets.models.KeyVaultSecret;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
@@ -148,6 +149,26 @@ class SecretCapturePolicyTest {
 
         // An upper bound, so at least the value's length: the whole value was captured.
         assertTrue(cache.findMaxDecryptedLength("item").getAsInt() >= value.length());
+    }
+
+    @Test
+    void bothPipelines_CutAnErrorBodyAtTheLimit() {
+        var pipeline = pipeline();
+        vault.notFoundBody = "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH);
+        var lengths = new ArrayList<Integer>();
+        var cache = new SinkProbeCache(ring, (name, sink) -> {
+            var context = SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink));
+            try (var response = pipeline.send(getSecret(name), context).block()) {
+                lengths.add(response.getBodyAsBinaryData().toBytes().length);
+            }
+            try (var response = pipeline.sendSync(getSecret(name), context)) {
+                lengths.add(response.getBodyAsBinaryData().toBytes().length);
+            }
+        });
+
+        assertEquals(0, cache.decrypt("item", new byte[16]));
+
+        assertEquals(List.of(ErrorResponseBody.MAX_BODY_LENGTH, ErrorResponseBody.MAX_BODY_LENGTH), lengths);
     }
 
     @Test
