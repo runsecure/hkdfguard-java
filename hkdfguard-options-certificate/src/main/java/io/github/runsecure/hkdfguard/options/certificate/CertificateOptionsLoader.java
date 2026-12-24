@@ -491,6 +491,10 @@ public final class CertificateOptionsLoader {
             var leaf = (X509Certificate) keyStore.getCertificate(chosen);
             if (key != null && !PemKeys.matches(key, leaf.getPublicKey()))
                 throw new CryptographicException("The private key in the PKCS#12 file '" + quoted(path) + "' isn't the key of the certificate stored with it.");
+            // An empty password - none configured (File.AllowUnprotectedPrivateKey), or an empty
+            // secret - protects the key no better than a plaintext PEM key, so it is warned of alike.
+            if (key != null && pfxPassword.length == 0)
+                HkdfGuardLog.unprotectedPrivateKeyLoaded(LOGGER, path);
             return new LoadedCertificate(leaf, chain(keyStore.getCertificateChain(chosen)), key);
         } catch (IOException | GeneralSecurityException e) {
             throw new CryptographicException("The PKCS#12 file '" + quoted(path) + "' couldn't be opened: its password is wrong, or it isn't PKCS#12.", e);

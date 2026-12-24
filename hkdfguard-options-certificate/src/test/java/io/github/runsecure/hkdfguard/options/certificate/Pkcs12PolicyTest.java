@@ -123,4 +123,163 @@ class Pkcs12PolicyTest {
             assertTrue(e.getMessage().contains("can be checked"), e.getMessage());
         }
     }
+
+    // A PKCS#12 file built by hand, for structures no tool writes: one shrouded key bag whose
+    // PBKDF2-params are keyKdf, under macData.
+    private static final class Built {
+        static byte[] tlv(int tag, byte[]... parts) {
+            var body = new ByteArrayOutputStream();
+            for (var part : parts)
+                body.writeBytes(part);
+            var out = new ByteArrayOutputStream();
+            out.write(tag);
+            var length = body.size();
+            if (length < 0x80) {
+                out.write(length);
+            } else {
+                var bytes = java.math.BigInteger.valueOf(length).toByteArray();
+                var start = bytes[0] == 0 ? 1 : 0;
+                out.write(0x80 | (bytes.length - start));
+                out.write(bytes, start, bytes.length - start);
+            }
+            out.writeBytes(body.toByteArray());
+            return out.toByteArray();
+        }
+
+        static byte[] seq(byte[]... parts) {
+            return tlv(0x30, parts);
+        }
+
+        static byte[] integer(long value) {
+            return tlv(0x02, java.math.BigInteger.valueOf(value).toByteArray());
+        }
+
+        static byte[] octets(int length) {
+            return tlv(0x04, new byte[length]);
+        }
+
+        static byte[] octets(byte[] contents) {
+            return tlv(0x04, contents);
+        }
+
+        static byte[] explicit(byte[] inner) {
+            return tlv(0xA0, inner);
+        }
+
+        static byte[] oid(String dotted) {
+            var arcs = dotted.split("\\.");
+            var out = new ByteArrayOutputStream();
+            base128(out, Long.parseLong(arcs[0]) * 40 + Long.parseLong(arcs[1]));
+            for (var i = 2; i < arcs.length; i++)
+                base128(out, Long.parseLong(arcs[i]));
+            return tlv(0x06, out.toByteArray());
+        }
+
+        private static void base128(ByteArrayOutputStream out, long value) {
+            var groups = new java.util.ArrayDeque<Integer>();
+            do {
+                groups.push((int) (value & 0x7F));
+                value >>>= 7;
+            } while (value != 0);
+            while (!groups.isEmpty()) {
+                var group = groups.pop();
+                out.write(groups.isEmpty() ? group : group | 0x80);
+            }
+        }
+
+        static byte[] algorithm(String oid, byte[] parameters) {
+            return seq(oid(oid), parameters);
+        }
+
+        static byte[] pbkdf2(byte[]... parameters) {
+            return algorithm("1.2.840.113549.1.5.12", seq(parameters));
+        }
+
+        static byte[] hmacSha1() {
+            return algorithm("1.2.840.113549.2.7", tlv(0x05));
+        }
+
+        static byte[] hmacSha256() {
+            return algorithm("1.2.840.113549.2.9", tlv(0x05));
+        }
+
+        static byte[] shaMac() {
+            return seq(seq(algorithm("2.16.840.1.101.3.4.2.1", tlv(0x05)), octets(32)), octets(16), integer(10000));
+        }
+
+        static byte[] pbmac1(byte[] kdf) {
+            var pbmac1 = algorithm("1.2.840.113549.1.5.14", seq(kdf, hmacSha256()));
+            return seq(seq(pbmac1, octets(32)), octets(16), integer(1));
+        }
+
+        static byte[] pfx(byte[] keyKdf, byte[] macData) {
+            var pbes2 = algorithm("1.2.840.113549.1.5.13", seq(keyKdf, algorithm("2.16.840.1.101.3.4.1.42", octets(16))));
+            var bag = seq(oid("1.2.840.113549.1.12.10.1.2"), explicit(seq(pbes2, octets(48))));
+            var data = seq(oid("1.2.840.113549.1.7.1"), explicit(octets(seq(bag))));
+            var authSafe = seq(oid("1.2.840.113549.1.7.1"), explicit(octets(seq(data))));
+            return seq(integer(3), authSafe, macData);
+        }
+
+        static byte[] goodKdf() {
+            return pbkdf2(octets(16), integer(10000), integer(32), hmacSha256());
+        }
+    }
+
+    @Test
+    void aHandBuiltFile_IsAccepted_SoTheRefusalsBelowAreForWhatTheyChange() {
+        assertDoesNotThrow(() -> Pkcs12Policy.requireProtected(Built.pfx(Built.goodKdf(), Built.shaMac()), "tls.pfx"));
+        assertDoesNotThrow(() -> Pkcs12Policy.requireProtected(Built.pfx(Built.goodKdf(), Built.pbmac1(Built.goodKdf())), "tls.pfx"));
+        // The PRF may follow the salt and count directly, with no key length.
+        var noKeyLength = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha256());
+        assertDoesNotThrow(() -> Pkcs12Policy.requireProtected(Built.pfx(noKeyLength, Built.shaMac()), "tls.pfx"));
+    }
+
+    // The PRF is read where it stands, not from the end: an HMAC-SHA1 followed by an HMAC-SHA256
+    // isn't taken for the second.
+    @Test
+    void pbkdf2Parameters_OutOfPlace_OrWithMoreAfterThePrf_CantBeChecked() {
+        var sha1ThenSha256 = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha1(), Built.hmacSha256());
+        var twoLengths = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.integer(32), Built.integer(32));
+        var prfThenLength = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha256(), Built.integer(32));
+        var five = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.integer(32), Built.hmacSha256(), Built.hmacSha256());
+        var negativeLength = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.integer(-1), Built.hmacSha256());
+
+        for (var kdf : new byte[][] {sha1ThenSha256, twoLengths, prfThenLength, five, negativeLength}) {
+            for (var pfx : new byte[][] {Built.pfx(kdf, Built.shaMac()), Built.pfx(Built.goodKdf(), Built.pbmac1(kdf))}) {
+                var e = refused(pfx);
+                assertTrue(e.getMessage().contains("can be checked"), e.getMessage());
+            }
+        }
+    }
+
+    @Test
+    void anHmacSha1Prf_IsRefused_WithOrWithoutAKeyLength() {
+        for (var kdf : new byte[][] {
+                Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.integer(32), Built.hmacSha1()),
+                Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha1()),
+                // No PRF at all: HMAC-SHA1 by default.
+                Built.pbkdf2(Built.octets(16), Built.integer(10000))}) {
+            var e = refused(Built.pfx(kdf, Built.shaMac()));
+            assertTrue(e.getMessage().contains("PBKDF2 for a private key uses HMAC-SHA1"), e.getMessage());
+        }
+    }
+
+    // RFC 9579 requires PBMAC1's key length; one shorter than the HMAC's output would let whoever can
+    // write the file find a passing MAC by trying every key.
+    @ParameterizedTest
+    @CsvSource({
+            "-1,don't say how long its key is",
+            "1,its MAC's key is 1 byte(s); 32-64 are accepted for HMAC-SHA256",
+            "31,its MAC's key is 31 byte(s); 32-64 are accepted for HMAC-SHA256",
+            "65,its MAC's key is 65 byte(s); 32-64 are accepted for HMAC-SHA256",
+            "999999999999999,its MAC's key is more than 2147483647 byte(s)"})
+    void aPbmac1Key_WithNoLength_OrOneOutsideItsHmacsOutputTo64Bytes_IsRefused(long keyLength, String why) {
+        var kdf = keyLength < 0
+                ? Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha256())
+                : Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.integer(keyLength), Built.hmacSha256());
+
+        var e = refused(Built.pfx(Built.goodKdf(), Built.pbmac1(kdf)));
+
+        assertTrue(e.getMessage().contains(why), e.getMessage());
+    }
 }

@@ -355,4 +355,51 @@ class RemoteSecretCacheTest {
             throw new IllegalStateException(e);
         }
     }
+
+    // 2026-12-23 L-10: a lookup in another spelling joins the fetch already running for the secret,
+    // rather than starting a second one that could finish first and be overwritten by the older.
+    @Test
+    void ignoreAsciiCase_ALookupInAnotherSpelling_JoinsTheRunningFetch() throws Exception {
+        var cache = create(SecretNameMatching.IGNORE_ASCII_CASE);
+        cache.set("Db-Password", "value");
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        cache.onFetch = (name, sink) -> {
+            started.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            sink.setText("value");
+        };
+
+        var first = java.util.concurrent.CompletableFuture.supplyAsync(() -> decryptString(cache, "db-password"));
+        started.await();
+        var second = java.util.concurrent.CompletableFuture.supplyAsync(() -> decryptString(cache, "DB-PASSWORD"));
+        Thread.sleep(50);
+        release.countDown();
+
+        assertEquals("value", first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("value", second.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(1, cache.fetches.size(), String.valueOf(cache.fetches));
+    }
+
+    // 2026-12-23 L-11: a fetch that an invalidation overtook remembers no miss: what it didn't find
+    // may exist now, and invalidate promises the next lookup fetches.
+    @Test
+    void anInvalidationDuringAFetch_KeepsItsMissFromBeingRemembered() {
+        var cache = create();
+        cache.onFetch = (name, sink) -> {
+            // The secret is created while the fetch that didn't find it is still running.
+            cache.set("item", "value");
+            cache.invalidate("item");
+            cache.onFetch = null;
+        };
+
+        assertTrue(cache.findMaxDecryptedLength("item").isEmpty());
+
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(2, cache.fetches.size(), String.valueOf(cache.fetches));
+    }
 }

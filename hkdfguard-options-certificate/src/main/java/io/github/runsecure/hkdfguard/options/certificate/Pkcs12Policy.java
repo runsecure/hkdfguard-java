@@ -17,6 +17,9 @@ import java.util.Set;
  * <li>Every private key, and every encrypted set of certificates, must be encrypted under PBES2:
  * PBKDF2 with HMAC-SHA224/256/384/512, then AES-128 or AES-256 in CBC mode. Certificates that
  * aren't encrypted are accepted: they are public, and the MAC covers them.</li>
+ * <li>A PBMAC1 MAC must say how long its key is (RFC 9579 requires it), and that must be from its
+ * HMAC's output length to 64 bytes: a shorter key would let whoever can write the file find a MAC
+ * that passes by trying every key, without the password.</li>
  * <li>Every iteration count must be from {@link PemKeys#MIN_ITERATIONS} to
  * {@link PemKeys#MAX_ITERATIONS}, and every salt at least {@link PemKeys#MIN_SALT_LENGTH} bytes.</li>
  * </ul>
@@ -38,24 +41,33 @@ final class Pkcs12Policy {
     private static final String PBKDF2 = "1.2.840.113549.1.5.12";
     private static final String PBMAC1 = "1.2.840.113549.1.5.14";
 
-    private static final Set<String> HMAC_SHA2 = Set.of(
-            "1.2.840.113549.2.8", "1.2.840.113549.2.9", "1.2.840.113549.2.10", "1.2.840.113549.2.11");
+    private static final String HMAC_SHA1 = "1.2.840.113549.2.7";
+    // Each HMAC-SHA2 and its output length in bytes: SHA-224, 256, 384, 512.
+    private static final Map<String, Integer> HMAC_SHA2 = Map.of(
+            "1.2.840.113549.2.8", 28, "1.2.840.113549.2.9", 32, "1.2.840.113549.2.10", 48, "1.2.840.113549.2.11", 64);
+    // The longest PBMAC1 key accepted: an HMAC-SHA512's output. Anything longer only makes PBKDF2
+    // run longer for every attempt to open the file.
+    private static final int MAX_MAC_KEY_LENGTH = 64;
     private static final Set<String> AES_CBC = Set.of("2.16.840.1.101.3.4.1.2", "2.16.840.1.101.3.4.1.42");
     private static final Set<String> SHA2 = Set.of(
             "2.16.840.1.101.3.4.2.4", "2.16.840.1.101.3.4.2.1", "2.16.840.1.101.3.4.2.2", "2.16.840.1.101.3.4.2.3");
 
     // What the schemes most often refused are called, for the message.
-    private static final Map<String, String> NAMES = Map.of(
-            "1.2.840.113549.1.12.1.1", "RC4 (128-bit) with SHA-1",
-            "1.2.840.113549.1.12.1.2", "RC4 (40-bit) with SHA-1",
-            "1.2.840.113549.1.12.1.3", "triple DES with SHA-1",
-            "1.2.840.113549.1.12.1.4", "two-key triple DES with SHA-1",
-            "1.2.840.113549.1.12.1.5", "RC2 (128-bit) with SHA-1",
-            "1.2.840.113549.1.12.1.6", "RC2 (40-bit) with SHA-1",
-            "1.3.14.3.2.26", "SHA-1",
-            "1.2.840.113549.2.7", "HMAC-SHA1",
-            "1.2.840.113549.3.7", "triple DES",
-            "2.16.840.1.101.3.4.1.22", "AES-192");
+    private static final Map<String, String> NAMES = Map.ofEntries(
+            Map.entry("1.2.840.113549.1.12.1.1", "RC4 (128-bit) with SHA-1"),
+            Map.entry("1.2.840.113549.1.12.1.2", "RC4 (40-bit) with SHA-1"),
+            Map.entry("1.2.840.113549.1.12.1.3", "triple DES with SHA-1"),
+            Map.entry("1.2.840.113549.1.12.1.4", "two-key triple DES with SHA-1"),
+            Map.entry("1.2.840.113549.1.12.1.5", "RC2 (128-bit) with SHA-1"),
+            Map.entry("1.2.840.113549.1.12.1.6", "RC2 (40-bit) with SHA-1"),
+            Map.entry("1.3.14.3.2.26", "SHA-1"),
+            Map.entry("1.2.840.113549.2.7", "HMAC-SHA1"),
+            Map.entry("1.2.840.113549.3.7", "triple DES"),
+            Map.entry("2.16.840.1.101.3.4.1.22", "AES-192"),
+            Map.entry("1.2.840.113549.2.8", "HMAC-SHA224"),
+            Map.entry("1.2.840.113549.2.9", "HMAC-SHA256"),
+            Map.entry("1.2.840.113549.2.10", "HMAC-SHA384"),
+            Map.entry("1.2.840.113549.2.11", "HMAC-SHA512"));
 
     static final String REEXPORT = "export it again with openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg SHA256"
             + " (OpenSSL 3's defaults), with keytool, or from Windows with the AES256-SHA256 encryption option";
@@ -124,10 +136,16 @@ final class Pkcs12Policy {
             var derivation = sequence(parameters.get(0));
             if (!oid(derivation.get(0)).equals(PBKDF2))
                 throw refused(path, "its MAC's key is derived with " + name(oid(derivation.get(0))) + ", not PBKDF2");
-            checkPbkdf2(sequence(derivation.get(1)), "its MAC", path);
+            var keyLength = checkPbkdf2(sequence(derivation.get(1)), "its MAC", path);
             var scheme = oid(sequence(parameters.get(1)).get(0));
-            if (!HMAC_SHA2.contains(scheme))
+            var outputLength = HMAC_SHA2.get(scheme);
+            if (outputLength == null)
                 throw refused(path, "its MAC is " + name(scheme) + ", not an HMAC-SHA2");
+            if (keyLength < 0)
+                throw refused(path, "its MAC's PBKDF2 parameters don't say how long its key is, as RFC 9579 requires");
+            if (keyLength < outputLength || keyLength > MAX_MAC_KEY_LENGTH)
+                throw refused(path, "its MAC's key is " + (keyLength == Long.MAX_VALUE ? "more than " + Integer.MAX_VALUE : Long.toString(keyLength))
+                        + " byte(s); " + outputLength + "-" + MAX_MAC_KEY_LENGTH + " are accepted for " + name(scheme));
             return;
         }
 
@@ -152,14 +170,32 @@ final class Pkcs12Policy {
             throw refused(path, what + " is encrypted with " + name(cipher) + ", not AES-128 or AES-256 in CBC mode");
     }
 
-    // PBKDF2-params ::= SEQUENCE { salt, iterationCount, keyLength OPTIONAL, prf DEFAULT hmacWithSHA1 }
-    private static void checkPbkdf2(List<Der.Value> parameters, String what, String path) {
+    // PBKDF2-params ::= SEQUENCE { salt, iterationCount, keyLength INTEGER OPTIONAL, prf DEFAULT hmacWithSHA1 }
+    // Read by position, as the JDK reads it: an element out of place, or one after the PRF, makes
+    // the structure one that can't be checked. Returns the key length, or -1 if there is none.
+    private static long checkPbkdf2(List<Der.Value> parameters, String what, String path) {
+        if (parameters.size() < 2 || parameters.size() > 4)
+            throw new IllegalArgumentException("PBKDF2-params has " + parameters.size() + " elements.");
         checkSalt(parameters.get(0), what, path);
         checkIterations(integer(parameters.get(1)), what, path);
-        var last = parameters.get(parameters.size() - 1);
-        var prf = last.tag() == Der.SEQUENCE ? oid(sequence(last).get(0)) : "1.2.840.113549.2.7";
-        if (!HMAC_SHA2.contains(prf))
+
+        var next = 2;
+        var keyLength = -1L;
+        if (next < parameters.size() && parameters.get(next).tag() == INTEGER) {
+            keyLength = integer(parameters.get(next++));
+            if (keyLength < 0)
+                throw new IllegalArgumentException("A negative PBKDF2 key length.");
+        }
+        var prf = HMAC_SHA1;
+        if (next < parameters.size()) {
+            var algorithm = sequence(parameters.get(next++));
+            prf = oid(algorithm.get(0));
+        }
+        if (next != parameters.size())
+            throw new IllegalArgumentException("PBKDF2-params has elements after its PRF.");
+        if (!HMAC_SHA2.containsKey(prf))
             throw refused(path, "PBKDF2 for " + what + " uses " + name(prf) + ", not HMAC-SHA224, 256, 384 or 512");
+        return keyLength;
     }
 
     private static void checkSalt(Der.Value salt, String what, String path) {
