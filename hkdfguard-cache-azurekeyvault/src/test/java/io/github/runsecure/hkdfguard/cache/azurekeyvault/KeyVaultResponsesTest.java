@@ -157,4 +157,23 @@ class KeyVaultResponsesTest {
         assertThrows(InvalidSecretDataException.class, () -> body.add(ByteBuffer.wrap(new byte[1])));
         assertThrows(InvalidSecretDataException.class, () -> new KeyVaultResponses.BoundedBody(100).add(ByteBuffer.wrap(new byte[100])));
     }
+
+    // Security review I-07: the chunk that reaches the limit, and any delivered after it, are
+    // zeroed too, not left in azure-core's arrays.
+    @Test
+    void aBoundedBody_ZeroesTheChunkThatReachesItsLimit_AndAnyAfterIt() {
+        var body = new KeyVaultResponses.BoundedBody(100);
+        body.add(ByteBuffer.wrap(new byte[90]));
+        var tripping = new byte[20];
+        var later = new byte[5];
+        java.util.Arrays.fill(tripping, (byte) 7);
+        java.util.Arrays.fill(later, (byte) 7);
+
+        assertThrows(InvalidSecretDataException.class, () -> body.add(ByteBuffer.wrap(tripping)));
+        assertThrows(InvalidSecretDataException.class, () -> body.add(ByteBuffer.wrap(later)));
+
+        assertArrayEquals(new byte[20], tripping);
+        assertArrayEquals(new byte[5], later);
+        assertEquals(90, body.length());
+    }
 }

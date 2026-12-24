@@ -205,6 +205,10 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
                 }
             }
 
+            // Nothing may follow the root object: the reader refuses it as malformed.
+            if (reader.read())
+                throw new InvalidSecretDataException("The response body holds more after its JSON object.");
+
             if (ids != 1 || !KeyVaultResponses.names(id, name, client.getVaultUrl())) {
                 throw new CryptographicException("Key Vault answered a request for secret '" + name + "' with "
                         + (ids == 0 ? "a secret that has no identifier." : ids > 1 ? "more than one identifier." : "'" + LogText.quote(id, 512) + "'."));

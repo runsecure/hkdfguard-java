@@ -143,7 +143,9 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"{\"SecretString\":\"x\" ", "[\"SecretString\"]", "", "{\"SecretString\":\"a\",\"SecretString\":\"b\"}"})
+    @ValueSource(strings = {"{\"SecretString\":\"x\" ", "[\"SecretString\"]", "", "{\"SecretString\":\"a\",\"SecretString\":\"b\"}",
+            // Security review I-09: nothing may follow the object, as the Vault writer and the caches require.
+            "{\"Name\":\"item\",\"SecretString\":\"x\"} {}", "{\"Name\":\"item\",\"SecretString\":\"x\"}x"})
     void aResponseThatIsntSecretsManagersJson_IsRefused(String body) {
         aws.rawBody = body.getBytes(StandardCharsets.UTF_8);
         try (var writer = createWriter("item")) {

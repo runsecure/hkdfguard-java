@@ -214,6 +214,10 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
                 protectSecretString(reader, requests, values);
             }
 
+            // Nothing may follow the root object: the reader refuses it as malformed.
+            if (reader.read())
+                throw new InvalidSecretDataException("The response body holds more after its JSON object.");
+
             if (named != 1 || !namedAsked)
                 throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with a response naming another.");
         } catch (JsonReader.Malformed e) {

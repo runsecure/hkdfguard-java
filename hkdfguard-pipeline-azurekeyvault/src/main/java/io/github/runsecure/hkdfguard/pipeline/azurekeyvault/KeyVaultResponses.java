@@ -136,20 +136,25 @@ final class KeyVaultResponses {
         private final int maxLength;
         private byte[] buffer = new byte[INITIAL_BUFFER_LENGTH];
         private int length;
+        private boolean refused;
 
         BoundedBody(int maxLength) {
             this.maxLength = maxLength;
         }
 
         /**
-         * Appends what remains of chunk, and zeroes it in chunk's own array when that can be reached.
+         * Appends what remains of chunk, and zeroes it in chunk's own array when that can be reached
+         * - the chunk that reaches maxLength, and any after it, too.
          *
          * @throws InvalidSecretDataException the body is maxLength bytes or more
          */
         void add(ByteBuffer chunk) {
             var count = chunk.remaining();
-            if (count >= maxLength - length)
+            if (refused || count >= maxLength - length) {
+                refused = true;
+                zero(chunk, chunk.position(), count);
                 throw new InvalidSecretDataException("The response body is " + maxLength + " bytes or more.");
+            }
 
             if (count > buffer.length - length) {
                 var larger = Arrays.copyOf(buffer, Math.min(Math.max(buffer.length * 2, length + count), maxLength));
@@ -160,6 +165,12 @@ final class KeyVaultResponses {
             var position = chunk.position();
             chunk.get(buffer, length, count);
             length += count;
+            zero(chunk, position, count);
+        }
+
+        // Zeroes count bytes of chunk from position, in its own array when that can be reached (a
+        // read-only or direct buffer's can't).
+        private static void zero(ByteBuffer chunk, int position, int count) {
             if (chunk.hasArray())
                 Arrays.fill(chunk.array(), chunk.arrayOffset() + position, chunk.arrayOffset() + position + count, (byte) 0);
         }

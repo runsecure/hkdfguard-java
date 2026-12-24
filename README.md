@@ -822,7 +822,10 @@ and without `-agentlib:jdwp`, `-Xrunjdwp` or an `-agentpath:` to the JDWP librar
 any that `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` add. Any JMX property counts, so
 `-Dcom.sun.management.jmxremote.authenticate=true` alone is refused too: the check fails closed,
 and doesn't echo the properties' values. On a JVM that doesn't report `DisableAttachMechanism`
-(one that isn't HotSpot), it can't confirm the Attach API is off and refuses.
+(one that isn't HotSpot), it can't confirm the Attach API is off and refuses. **Process hardening
+is supported on HotSpot JVMs only** (OpenJDK, Oracle, Temurin, Corretto, Zulu and the like); OpenJ9
+and other JVMs aren't supported. `ALLOW_DEBUGGING` (below) gets past the refusal, but it also stops
+JDWP being refused, so it is no way to run a non-HotSpot JVM in production.
 `-XX:+HeapDumpOnOutOfMemoryError`, `-XX:+HeapDumpBeforeFullGC` and `-XX:+HeapDumpAfterFullGC` are
 no way in, but they write the heap, plaintexts included, to a file, so `apply()` logs a warning
 naming any that is on.
@@ -1303,7 +1306,11 @@ Secrets User** role (`get`), never `list`. Names are 1-127 ASCII letters, digits
 compared ignoring case as Key Vault compares them. A secret is reported missing only on Key Vault's
 own 404 (error code `SecretNotFound`): a 404 from anything else on the way - a proxy, a gateway -
 propagates as the SDK's `HttpResponseException`, and is not remembered as a miss. A response whose
-`id` doesn't name the secret asked for is refused with a `CryptographicException`. The cache builds its own `SecretClient` from the
+`id` doesn't name the secret asked for is refused with a `CryptographicException`: the same scheme,
+host and port as `vaultUrl`, and the same secret name. There is no way to turn this off. A reverse
+proxy, a custom domain or an emulator that hands the vault's own `id` back under another host fails
+every read, so point `vaultUrl` at the host the vault reports itself under. The pipeline writer
+checks the same way. The cache builds its own `SecretClient` from the
 builder you pass - set the HTTP client, retry options and so on there - and changes that builder:
 it adds its capture policy, clears any `HttpPipeline` set on it (which would replace that policy),
 and sets HTTP log options that never log bodies (the environment's level, with `BODY` becoming
@@ -1332,8 +1339,10 @@ builds, so close it.
 JSON at DEBUG, secret payloads included, before the cache sees the message, which no zeroing can
 undo. The SDK reads the variable once, at startup, and has no supported way to turn its logging
 off for one client, so the cache and the Secret Manager pipeline writer refuse to build their
-client (`IllegalStateException`) while it is set. To diagnose a connection problem, enable gRPC's
-own transport logging instead, or reproduce it in a process that handles no real secrets.
+client (`IllegalStateException`) while it is set. To diagnose a connection problem, reproduce it
+in a process that handles no real secrets. Don't turn on gRPC's own transport logging either: its
+frame logger (`NettyClientHandler` at `FINE`/`DEBUG`) writes each DATA frame's first 64 bytes after
+TLS is removed, before the cache's scrubber runs, so a short secret is logged whole.
 
 ### HashiCorp Vault
 
@@ -1598,6 +1607,15 @@ This repository keeps no separate release notes; this section is the list of bre
 - A custom `CryptoProvider` now takes and returns the value form (the base64 text after
   `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
   and its length.
+
+**Templates**
+
+- **`allowReferences` policies see both names in ASCII upper case.** A policy that compares with
+  lower-case names changes meaning without failing to compile: an allow-list such as
+  `(t, k) -> k.startsWith("app.")` now refuses everything, and a deny-list such as
+  `(t, k) -> !k.equals("root-token")` now allows everything, `root-token` included. Compare with
+  upper-case names (`"APP."`, `"ROOT-TOKEN"`), and prefer an allow-list (see
+  [Resolve configuration templates](docs/how-to/resolve-configuration-templates.md)).
 
 **Telemetry and logging**
 

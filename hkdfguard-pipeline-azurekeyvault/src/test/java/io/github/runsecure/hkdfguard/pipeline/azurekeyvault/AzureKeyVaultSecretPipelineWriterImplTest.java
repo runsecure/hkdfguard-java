@@ -128,7 +128,10 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"{\"value\":\"x\" ", "[\"value\"]", "", "{\"value\":\"a\",\"value\":\"b\"}"})
+    @ValueSource(strings = {"{\"value\":\"x\" ", "[\"value\"]", "", "{\"value\":\"a\",\"value\":\"b\"}",
+            // Security review I-09: nothing may follow the object, as the Vault writer and the caches require.
+            "{\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Item/1\",\"value\":\"x\"} {}",
+            "{\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/Item/1\",\"value\":\"x\"}x"})
     void aResponseThatIsntKeyVaultsJson_IsRefused(String body) {
         vault.rawBody = body;
         try (var writer = createWriter("Item")) {

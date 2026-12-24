@@ -34,7 +34,7 @@ final class JvmDebugChannels {
     static final String ATTACH_API = "the Attach API (jcmd, jstack, jmap, profilers, dynamically loaded agents) is enabled: "
             + "start the JVM with -XX:+DisableAttachMechanism";
     static final String ATTACH_API_UNKNOWN = "the Attach API may be enabled: this JVM doesn't report DisableAttachMechanism, "
-            + "so it can't be confirmed off";
+            + "so it can't be confirmed off; process hardening supports HotSpot JVMs only (not OpenJ9)";
     static final String JDWP = "a JDWP debug agent is loaded (-agentlib:jdwp or -Xrunjdwp, perhaps through JAVA_TOOL_OPTIONS): "
             + "anyone who reaches its socket can read the heap and run code; remove it";
     static final String JMX = "a JMX connector is configured (com.sun.management.jmxremote* or com.sun.management.config.file, "
