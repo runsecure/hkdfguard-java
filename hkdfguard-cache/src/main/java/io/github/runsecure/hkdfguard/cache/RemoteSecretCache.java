@@ -85,7 +85,9 @@ import org.slf4j.Logger;
  * <p>
  * Telemetry: each fetch is a {@link SpanNames.Cache#POPULATE} span on
  * {@link HkdfGuardTelemetry#CACHE}, counted in {@link CacheMetrics#operations()} as "success",
- * "not_found" or "error"; with sensitive logging on, the secret's name (never a value) is logged.
+ * "not_found" or "error"; with sensitive logging on, the secret's name (never a value) is logged
+ * once the fetch has returned. Each decrypt is counted there too, and a cached value that couldn't be
+ * decrypted is logged as an error.
  */
 public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     /** Separates a secret's name from a key it holds: "app-config#api-key". */
@@ -350,7 +352,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     private boolean populate(String secretEntryName) {
         var secretName = secretNameOf(secretEntryName);
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-            logPopulate(op.span(), secretName);
+            tracePopulate(op.span(), secretName);
             var sink = new SecretValueSink(store, secretEntryName);
             try {
                 fetch(secretName, sink);
@@ -368,7 +370,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     private CompletableFuture<Boolean> populateAsync(String secretEntryName) {
         var secretName = secretNameOf(secretEntryName);
         var span = HkdfGuardTelemetry.CACHE.getTracer().spanBuilder(SpanNames.Cache.POPULATE).startSpan();
-        logPopulate(span, secretName);
+        tracePopulate(span, secretName);
         var sink = new SecretValueSink(store, secretEntryName);
 
         CompletableFuture<Void> fetched;
@@ -397,13 +399,17 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         return FutureUtility.cancelling(populated, fetched);
     }
 
-    private void logPopulate(Span span, String secretName) {
+    private static void tracePopulate(Span span, String secretName) {
         var telemetry = HkdfGuardTelemetry.CACHE;
-        if (!telemetry.isSensitiveLoggingEnabled())
-            return;
+        if (telemetry.isSensitiveLoggingEnabled())
+            telemetry.logSensitiveOperation(span, SpanNames.Cache.POPULATE, Attributes.of(NAME, secretName));
+    }
 
-        telemetry.logSensitiveOperation(span, SpanNames.Cache.POPULATE, Attributes.of(NAME, secretName));
-        HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, secretName);
+    // Once a fetch has returned, whether or not it found the secret: an entry that says "completed"
+    // must not precede the outcome.
+    private void logPopulated(String secretEntryName) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, secretNameOf(secretEntryName));
     }
 
     // Closes the sink and caches what it holds in place of whatever was cached for the secret;
@@ -412,11 +418,13 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         var values = sink.close();
         if (values.isEmpty()) {
             store.forget(secretEntryName);
+            logPopulated(secretEntryName);
             recordOperation("not_found");
             return false;
         }
 
         store.replace(secretEntryName, values);
+        logPopulated(secretEntryName);
         recordOperation("success");
         return true;
     }
@@ -488,6 +496,11 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             super(keyRing);
             this.owner = owner;
             this.keyRing = keyRing;
+        }
+
+        @Override
+        protected void onDecryptFailed(Throwable failure) {
+            HkdfGuardLog.operationFailed(owner.logger, SpanNames.Cache.DECRYPT, failure);
         }
 
         KeyTrackingValue encryptEntry(String entryName, byte[] plaintext) {

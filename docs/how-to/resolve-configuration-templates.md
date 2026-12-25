@@ -95,8 +95,8 @@ var resolver = ConfigurationResolverBuilderExtensions.addProtectedCache(builder,
 
 `ResolvingProtectedCacheCollection` resolves templates for you, on lookup. It works like
 `ProtectedCacheCollectionImpl`: you add sources, and it checks them in order. When the value it finds
-holds items, it resolves them from the same sources, encrypts the result under your key ring, and
-caches it. Later lookups only decrypt the cached result. A value without items is answered by its
+holds items and its source was added with `addTemplateSource`, it resolves them from the same
+sources, encrypts the result under your key ring, and caches it. Later lookups only decrypt the cached result. A value without items is answered by its
 source, unchanged.
 
 Because the collection is itself a `ProtectedReadOnlyCache`, anything that reads a cache can read
@@ -107,8 +107,8 @@ resolved templates without knowing they were templates:
 // "Host=db.internal;Username=${app-config#user};Password=${app-config#password}"
 // under the name "orders.connection-string"; vault is a HashiCorpVaultSecretCacheImpl.
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
-        .add(local)
-        .addValuesOnly(vault);
+        .addTemplateSource(local)
+        .add(vault);
 
 var maxLength = secrets.findMaxDecryptedLengthAsync("orders.connection-string").join().orElseThrow();
 var connectionString = new char[maxLength];
@@ -121,21 +121,21 @@ are asked after every source, for values that aren't secret:
 
 ```java
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
-        .add(local)
-        .addValuesOnly(vault)
+        .addTemplateSource(local)
+        .add(vault)
         .addValueProvider(mySettingsProvider);
 ```
 
-> **Security:** Any value that holds `${...}`, in any source added with `add`, is a template, and by
-> default a template can name any value in any source. Whoever can write one value to such a source
-> can read every other secret through it. Add with `add` only sources you trust as much as the
-> secrets they can reach, and narrow the rest as below.
+> **Security:** Any value that holds `${...}`, in a source added with `addTemplateSource`, is a
+> template, and by default a template can name any value in any source. Whoever can write one value to
+> such a source can read every other secret through it. Add that way only sources you trust as much
+> as the secrets they can reach, and narrow what they may name as below.
 
 ### Say which sources hold templates
 
-Add a source with `addValuesOnly` when it should supply values but never templates. It is checked
-in the same order as the others, and templates elsewhere can name its values, but its own values
-are answered exactly as stored, whatever they contain. Use it for:
+Add only the sources that hold your templates with `addTemplateSource`. Every other source goes in
+with `add`: it is checked in the same order, and templates elsewhere can name its values, but its own
+values are answered exactly as stored, whatever they contain. That suits:
 
 - a store that other people or systems write to, so that a value written there can't pull other
   secrets into itself
@@ -151,8 +151,8 @@ no prefix:
 
 ```java
 var secrets = new ResolvingProtectedCacheCollection(keyRing)
-        .add(local)
-        .addValuesOnly(vault)
+        .addTemplateSource(local)
+        .add(vault)
         .allowReferences((template, key) -> {
             var dot = template.indexOf('.');
             return dot > 0 && key.startsWith(template.substring(0, dot + 1));
@@ -170,18 +170,18 @@ is already resolved stays cached until you call `invalidate` or `clear`.
 
 ### Raw secrets and the `$${` escape
 
-In a source added with `add`, write `$${name}` for the literal text `${name}`. Nothing is looked
+In a source added with `addTemplateSource`, write `$${name}` for the literal text `${name}`. Nothing is looked
 up for it, whether or not the value also holds a real item:
 
 | Stored value | Returned |
 |---|---|
 | `literal $${host} and ${host}` | `literal ${host} and db.internal` |
 | `pa$${ss}word` (no other items) | `pa${ss}word` |
-| `pa$${ss}word` in an `addValuesOnly` source | `pa$${ss}word`, unchanged |
-| `p${a}ss` in an `add` source | resolved as a template: `${a}` is looked up |
-| `p${a}ss` in an `addValuesOnly` source | `p${a}ss` |
+| `pa$${ss}word` in an `add` source | `pa$${ss}word`, unchanged |
+| `p${a}ss` in a template source | resolved as a template: `${a}` is looked up |
+| `p${a}ss` in an `add` source | `p${a}ss` |
 
-A value from a source added with `addValuesOnly` is returned exactly as stored, `$$` included, so
+A value from a source added with `add` is returned exactly as stored, `$$` included, so
 put raw secrets there, unescaped. With a token that has no escape sequence, a value without items
 is returned unchanged. (Earlier, a value whose only items were escaped was returned with the `$$`
 still in it, because it wasn't run through the resolver.)

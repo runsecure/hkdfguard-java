@@ -506,6 +506,25 @@ class FilePerSecretCacheImplTest {
     }
 
     @Test
+    void withSensitiveLogging_AFailedLoad_IsNeverLoggedAsCompleted() throws IOException {
+        var ring = newRing();
+        write(ring, "admin", "secret");
+        Files.copy(folder().resolve("admin"), folder().resolve("reader"));
+        var logger = new RecordingLogger();
+        var cache = new FilePerSecretCacheImpl(folder(), dir.trust(), ring, new DefaultFormatProviderImpl(), logger);
+        var original = HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled();
+        HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(true);
+        try {
+            assertThrows(CryptographicException.class, () -> cache.decrypt("reader", new byte[16]));
+        } finally {
+            HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(original);
+        }
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(Level.ERROR, logger.entries().getFirst().level());
+    }
+
+    @Test
     void aFailedLoad_IsLoggedAsAnError() throws IOException {
         var ring = newRing();
         write(ring, "admin", "secret");

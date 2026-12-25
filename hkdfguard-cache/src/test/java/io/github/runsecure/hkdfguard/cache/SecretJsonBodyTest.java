@@ -278,6 +278,23 @@ class SecretJsonBodyTest {
         assertEquals(0, cache.decrypt("item#k", new byte[16]));
     }
 
+    @Test
+    void captureKeys_RequiringAnObject_RefusesABodyWithoutIt() {
+        var cache = createCache();
+        for (var body : List.of("{}", "{\"data\":{\"data\":{\"k\":\"v\"}}}", "{\"data\":{\"metadata\":[]}}")) {
+            cache.onFetch = (name, sink) -> SecretJsonBody.captureKeys(stream(body), sink, List.of("data", "data"), List.of("data", "metadata"));
+            var e = assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item#k", new byte[16]));
+            assertEquals("The response body has no 'data.metadata' object.", e.getMessage());
+        }
+
+        cache.onFetch = (name, sink) -> SecretJsonBody.captureKeys(stream("{\"x\":[{}],\"data\":{\"data\":{\"k\":\"v\"},\"metadata\":{}}}"),
+                sink, List.of("data", "data"), List.of("data", "metadata"));
+        assertArrayEquals(utf8("v"), decryptBytes(cache, "item#k"));
+
+        cache.onFetch = (name, sink) -> SecretJsonBody.captureKeys(stream("{}"), sink, List.of("data"), List.of(""));
+        assertThrows(IllegalArgumentException.class, () -> cache.decrypt("other#k", new byte[16]));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"{\"data\":{\"k\":\"a\"},\"data\":{\"j\":\"b\"}}", "{\"data\":null,\"data\":{\"k\":\"a\"}}", "{\"data\":{\"k\":\"a\"},\"data\":5}"})
     void aNameOnThePathGivenTwice_IsRefused_WhateverEachHolds(String body) {

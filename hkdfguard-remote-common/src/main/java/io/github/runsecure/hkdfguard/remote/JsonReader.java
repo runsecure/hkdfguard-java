@@ -5,6 +5,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * A forward-only reader over UTF-8 JSON (RFC 8259) held in a byte array, for taking secrets out of
@@ -60,6 +61,33 @@ public final class JsonReader {
     public JsonReader(byte[] json, int length) {
         this.json = json;
         this.end = length;
+    }
+
+    /**
+     * Whether json[0, length), a JSON object, holds an object at path's property names, such as
+     * ["data", "metadata"] for {"data":{"metadata":{}}}. Reads no values.
+     *
+     * @throws Malformed what was read of the input isn't JSON
+     */
+    public static boolean hasObject(byte[] json, int length, List<String> path) {
+        var reader = new JsonReader(json, length);
+        if (!reader.read() || reader.token() != Token.START_OBJECT)
+            return false;
+
+        for (var name : path) {
+            var found = false;
+            while (!found && reader.read() && reader.token() == Token.PROPERTY_NAME) {
+                var isNext = reader.valueTextEquals(name);
+                reader.read();
+                if (isNext && reader.token() == Token.START_OBJECT)
+                    found = true;
+                else
+                    reader.skip();
+            }
+            if (!found)
+                return false;
+        }
+        return true;
     }
 
     /** The token last read; null before the first. */

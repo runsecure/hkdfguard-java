@@ -254,14 +254,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
     private int decryptTraced(String name, ToIntFunction<KeyTrackingValue> decrypt) {
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.DECRYPT)) {
-            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                 HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.DECRYPT, Attributes.of(NAME, String.valueOf(name)));
-                HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.DECRYPT, String.valueOf(name));
-            }
 
             try {
                 var value = getValue(name);
-                return value == null ? 0 : decrypt.applyAsInt(value);
+                var written = value == null ? 0 : decrypt.applyAsInt(value);
+                logCompleted(SpanNames.Cache.DECRYPT, name);
+                return written;
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -311,15 +311,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
             throwIfRecentlyFailed();
 
             try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-                if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+                if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                     HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.POPULATE, Attributes.of(NAME, filePath.toString()));
-                    HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, filePath.toString());
-                }
 
                 try {
                     var contents = read();
                     if (contents == null) {
                         lastFailure = null;
+                        logCompleted(SpanNames.Cache.POPULATE, filePath.toString());
                         recordOperation("not_found");
                         return null;
                     }
@@ -328,6 +327,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
                     for (var secret : parsed.entrySet())
                         authenticate(secret.getKey(), secret.getValue());
 
+                    logCompleted(SpanNames.Cache.POPULATE, filePath.toString());
                     recordOperation("success");
                     lastFailure = null;
                     values = parsed;
@@ -433,6 +433,13 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
         } finally {
             ArrayUtility.zeroMemory(plaintext);
         }
+    }
+
+    // Once the operation has succeeded, value found or not: an entry that says "completed" must not
+    // precede the outcome.
+    private void logCompleted(String operation, String name) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, operation, name);
     }
 
     private static void recordOperation(String result) {

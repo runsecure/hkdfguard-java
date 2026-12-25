@@ -184,6 +184,17 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"data\":null}", "{\"data\":{\"data\":{\"value\":\"x\"}}}", "{\"message\":\"ok\"}"})
+    void a200WithoutVaultsEnvelope_FailsThePull(String body) {
+        vault.answer = new Answer(200, body);
+        try (var writer = create(protector, List.of("item"), null)) {
+            var e = assertPullFails(InvalidSecretDataException.class, writer);
+            assertEquals("Vault's response has no 'data.metadata' object.", e.getMessage());
+            assertTrue(writer.getProtectedSecrets().isEmpty());
+        }
+    }
+
     // The same bodies, refused the same way, as the cache's test of this name.
     @ParameterizedTest
     @ValueSource(strings = {

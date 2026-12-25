@@ -470,6 +470,24 @@ class JsonSecretsFileReadOnlyCacheImplTest {
     }
 
     @Test
+    void withSensitiveLogging_AFailedLookup_IsNeverLoggedAsCompleted() throws IOException {
+        var ring = newRing();
+        writeRaw(json(new LinkedHashMap<>(java.util.Map.of("writer", encrypt(ring, "reader", "moved")))));
+        var logger = new RecordingLogger();
+        var cache = createCache(ring, JsonSecretsFileReadOnlyCacheImpl.DEFAULT_MAX_FILE_LENGTH, logger);
+        var original = HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled();
+        HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(true);
+        try {
+            assertThrows(CryptographicException.class, () -> cache.decrypt("writer", new byte[16]));
+        } finally {
+            HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(original);
+        }
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(Level.ERROR, logger.entries().getFirst().level());
+    }
+
+    @Test
     void sensitiveLogging_DoesntChangeTheResult() throws IOException {
         var ring = newRing();
         write(ring, "item", "value");

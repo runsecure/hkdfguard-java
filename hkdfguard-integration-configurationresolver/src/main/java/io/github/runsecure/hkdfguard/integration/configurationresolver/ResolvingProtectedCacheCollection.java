@@ -41,16 +41,18 @@ import java.util.function.Supplier;
  * cached, so later lookups only decrypt it. A value holding neither items nor escaped items is
  * answered by its source, unchanged. The counterpart of .NET's {@code ResolvingProtectedCacheCollection}.
  * <p>
- * <b>Templates are trusted.</b> Unless told otherwise, a template comes from whichever source holds
- * its name and its items may name any value in any source, so every source must be as trusted as the
- * secrets it can reach: whoever can write one value containing <code>$&#123;...&#125;</code> can read
- * the rest through it. Two controls narrow that. A source added with {@link #addValuesOnly} never
- * holds templates - its values are answered exactly as stored, whatever they contain - which is the
- * place for a store others write to, and for any raw secret that may itself contain
- * <code>$&#123;</code>. And {@link #allowReferences} decides which names each template may reference.
- * In a source added with {@link #add}, write a literal <code>$&#123;</code> with the token's escape
+ * <b>Only a template source's values are templates.</b> A template's items may name any value in any
+ * source, so whoever can write a template can read, through this application, every secret the
+ * application can. Sources are therefore added in one of two ways. {@link #addTemplateSource}
+ * registers a source whose values are resolved when they hold items: the application's own
+ * configuration, written only by its deployment pipeline. {@link #add} registers a source whose
+ * values are answered exactly as stored, whatever they contain, and are never resolved: a store others
+ * write to, and any raw secret that may itself contain <code>$&#123;</code>. Both kinds answer names
+ * and supply a template's items. And {@link #allowReferences} decides which names each template may
+ * reference.
+ * In a template source, write a literal <code>$&#123;</code> with the token's escape
  * sequence, as {@code $${name}} with the default token: it reads as <code>$&#123;name&#125;</code>
- * and nothing is looked up. That holds whether or not the value also has items. A values-only
+ * and nothing is looked up. That holds whether or not the value also has items. A plain
  * source's value is answered verbatim, escape included. Items are resolved one level deep: an item
  * whose value is itself a template inserts that template's text unresolved. A value that is a
  * template but names a value no source or provider has throws {@code ConfigurationKeyException} on
@@ -88,8 +90,8 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
     private final int maxResolvedLength;
     private final List<ProtectedReadOnlyCache> sources = new CopyOnWriteArrayList<>();
     private final List<ValueProvider> valueProviders = new CopyOnWriteArrayList<>();
-    // By identity: a source is values only because of how it was added, not what it equals.
-    private final Set<ProtectedReadOnlyCache> valuesOnly = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    // By identity: a source holds templates only because of how it was added, not what it equals.
+    private final Set<ProtectedReadOnlyCache> templateSources = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private volatile BiPredicate<String, String> referencePolicy = (template, key) -> true;
     private final ConcurrentHashMap<String, ProtectedReadOnlyCache> plain = new ConcurrentHashMap<>();
     private final Object gate = new Object();
@@ -147,7 +149,11 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
     /**
      * Registers {@code source}, checked after every source already added - for names and for the
-     * items in templates alike.
+     * items in templates alike. Its values are never templates: one holding
+     * <code>$&#123;...&#125;</code> is answered exactly as stored, and nothing it names is looked up.
+     * Use this for a source other parties can write to, such as a shared secret store, and for raw
+     * secrets - a generated password may contain <code>$&#123;</code>. See {@link #addTemplateSource}
+     * for a source whose values may be templates.
      *
      * @param source the source
      * @return this same collection, for fluent chaining
@@ -159,21 +165,33 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
     /**
      * Registers {@code source} as {@link #add} does - checked in the same order, for names and for
-     * the items in templates alike - but as a source of values only: nothing in it is ever a
-     * template. A value of its own is answered exactly as stored, even one holding
-     * <code>$&#123;...&#125;</code>, and is never read to look for items. Use it for a store that
-     * others can write to (so that writing one value there can't pull other secrets into it), and
-     * for raw secrets - a generated password may contain <code>$&#123;</code>. A source added both
-     * ways is values only.
+     * the items in templates alike - whose values are also templates: one that holds items is resolved
+     * on lookup, from every source (this one included) and then every value provider. A template can
+     * name any value the application can read, unless {@link #allowReferences} narrows it, so add this
+     * way only a source written by parties trusted with every secret in the collection - the
+     * application's own configuration, say - and never a store others can write to. A source added
+     * both ways is a template source.
      *
      * @param source the source
      * @return this same collection, for fluent chaining
      */
-    public ResolvingProtectedCacheCollection addValuesOnly(ProtectedReadOnlyCache source) {
+    public ResolvingProtectedCacheCollection addTemplateSource(ProtectedReadOnlyCache source) {
         Objects.requireNonNull(source, "source");
-        valuesOnly.add(source);
+        templateSources.add(source);
         sources.add(source);
         return this;
+    }
+
+    /**
+     * The same as {@link #add}, whose sources' values are never templates either.
+     *
+     * @param source the source
+     * @return this same collection, for fluent chaining
+     * @deprecated use {@link #add}
+     */
+    @Deprecated
+    public ResolvingProtectedCacheCollection addValuesOnly(ProtectedReadOnlyCache source) {
+        return add(source);
     }
 
     /**
@@ -437,8 +455,8 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             if (match == null)
                 return CompletableFuture.completedFuture(Found.MISSING);
 
-            // A values-only source holds no templates: its value isn't even read to look.
-            if (valuesOnly.contains(match.source()))
+            // Only a template source holds templates: another's value isn't even read to look.
+            if (!templateSources.contains(match.source()))
                 return CompletableFuture.completedFuture(remember(name, match.source(), startGeneration));
 
             // The source has the value in hand now, so reading it doesn't fetch.
@@ -636,6 +654,12 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
     private static final class ResolvedStore extends ProtectedCacheBase {
         ResolvedStore(KeyRing keyRing) {
             super(keyRing);
+        }
+
+        // Not the application's lookups, but this collection's own.
+        @Override
+        protected boolean countsDecrypts() {
+            return false;
         }
 
         // encrypt zeroes plaintext.

@@ -1205,14 +1205,15 @@ later lookups decrypt straight into your buffer:
 
 ```java
 var secrets = new ResolvingProtectedCacheCollection(ring)
-        .add(local)             // holds "Password=${app-config#password}"
-        .addValuesOnly(vault);  // a HashiCorpVaultSecretCacheImpl: its values are never templates
+        .addTemplateSource(local)  // holds "Password=${app-config#password}"
+        .add(vault);               // a HashiCorpVaultSecretCacheImpl: its values are never templates
 ```
 
-A source added with `add` may hold templates, and a template can name any value in any source, so
-whoever can write one value there can read the rest through it. Add a store that others write to,
-or that holds raw secrets, with `addValuesOnly`, and use `allowReferences` to say which names each
-template may reference.
+The values of a source added with `add` are answered exactly as stored. Only a source added with
+`addTemplateSource` may hold templates, and a template can name any value in any source, so whoever
+can write one value there can read the rest through it. Use it only for a source as trusted as every
+secret the collection reaches, and use `allowReferences` to say which names each template may
+reference.
 
 See [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md).
 
@@ -1605,8 +1606,29 @@ This repository keeps no separate release notes; this section is the list of bre
   `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
   and its length.
 
+**Vault**
+
+- `HashiCorpVaultSecretCacheImpl` and `HashiCorpVaultSecretPipelineWriterImpl` refuse a 200 that
+  lacks Vault's envelope - an object at `data.metadata` for KV version 2, at `data` for version 1 -
+  with an `InvalidSecretDataException`. It used to read as a missing secret, so a collection went on
+  to its next source. `SecretJsonBody.captureKeys` takes such a required object too.
+
+**Telemetry**
+
+- Every decrypt through `ProtectedCacheImpl`, a secret-store cache or another `ProtectedCacheBase`
+  is counted in `hkdfguard.cache.operations`, as `success`, `not_found` or `error`; dashboards that
+  sum the counter without filtering on the operation will rise. A stored value that can't be
+  decrypted is logged as event 2, `OperationFailed`.
+- Event 1 (`{operation} completed for {name}`, with sensitive logging on) is logged only once the
+  operation has succeeded. It used to be logged first, so it appeared for failures too.
+
 **Templates**
 
+- **Breaking: `ResolvingProtectedCacheCollection.add` no longer resolves templates.** A source added
+  with it has its values answered exactly as stored, `${...}` and `$${` included, as in .NET. Add
+  the source holding your templates with the new `addTemplateSource`. Nothing fails to compile: a
+  connection string that isn't switched over is returned with its `${...}` still in it.
+  `addValuesOnly` is now the same as `add`, and deprecated.
 - **`allowReferences` policies see both names in ASCII upper case.** A policy that compares with
   lower-case names changes meaning without failing to compile: an allow-list such as
   `(t, k) -> k.startsWith("app.")` now refuses everything, and a deny-list such as

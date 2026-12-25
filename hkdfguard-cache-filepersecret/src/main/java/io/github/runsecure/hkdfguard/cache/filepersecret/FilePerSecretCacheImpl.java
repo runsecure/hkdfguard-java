@@ -308,20 +308,20 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         }
 
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                 HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.POPULATE, Attributes.of(NAME, name));
-                HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, name);
-            }
 
             try {
                 var encrypted = read(name);
                 if (encrypted == null) {
+                    logLoaded(name);
                     recordOperation("not_found");
                     return null;
                 }
 
                 var value = formatProvider.parse(encrypted);
                 authenticate(name, value);
+                logLoaded(name);
                 recordOperation("success");
                 // Past the cap the value is returned, not kept (the size is a snapshot, so a few
                 // concurrent loads may pass it by as many entries).
@@ -387,6 +387,13 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
 
         var encrypted = new String(contents, StandardCharsets.UTF_8).strip();
         return encrypted.isEmpty() ? null : encrypted;
+    }
+
+    // Once the load has succeeded, file found or not: an entry that says "completed" must not precede
+    // the outcome.
+    private void logLoaded(String name) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, name);
     }
 
     private static void recordOperation(String result) {

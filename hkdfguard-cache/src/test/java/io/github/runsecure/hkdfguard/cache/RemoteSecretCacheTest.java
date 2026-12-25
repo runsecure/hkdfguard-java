@@ -298,6 +298,7 @@ class RemoteSecretCacheTest {
                 throw new Unreachable("boom");
             };
             assertThrows(Unreachable.class, () -> cache.decrypt("other", new byte[16]));
+            assertThrows(java.util.concurrent.CompletionException.class, () -> cache.decryptAsync("other", new byte[16]).join());
         });
 
         // The secret's own spelling, not its escaped entry name.
@@ -306,6 +307,22 @@ class RemoteSecretCacheTest {
                 && e.eventId() == HkdfGuardLog.SENSITIVE_OPERATION_LOGGED && e.message().contains("prod/Item")));
         assertTrue(entries.stream().anyMatch(e -> e.level() == Level.ERROR && e.exception() instanceof Unreachable));
         assertTrue(entries.stream().noneMatch(e -> e.message().contains("never-logged")));
+        // A failed fetch never says it completed, and is logged once: by the fetch, not again by the decrypt.
+        assertTrue(entries.stream().noneMatch(e -> e.eventId() == HkdfGuardLog.SENSITIVE_OPERATION_LOGGED && e.message().contains("other")));
+        assertEquals(2, entries.stream().filter(e -> e.level() == Level.ERROR).count());
+    }
+
+    @Test
+    void aCachedValueThatCantBeDecrypted_IsLogged() {
+        var logger = new RecordingLogger();
+        var cache = new FakeRemoteSecretCache(ring, SecretNameMatching.EXACT, logger);
+        cache.set("item", "value");
+
+        assertThrows(IllegalArgumentException.class, () -> cache.decrypt("item", new byte[1]));
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(HkdfGuardLog.OPERATION_FAILED, logger.entries().getFirst().eventId());
+        assertTrue(logger.entries().getFirst().message().contains("decrypt"));
     }
 
     @Test

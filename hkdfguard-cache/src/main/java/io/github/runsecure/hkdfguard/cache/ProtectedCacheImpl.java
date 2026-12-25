@@ -28,9 +28,10 @@ import org.slf4j.LoggerFactory;
  * even under concurrent callers; addOrUpdate and decrypt are otherwise lock-free. Nothing here ever
  * holds plaintext beyond the duration of a single call.
  * <p>
- * Every add/addOrUpdate counts toward {@link CacheMetrics#operations()}, tagged with the operation
- * and its result. The logger receives a debug entry per operation while sensitive logging is
- * enabled, and an error entry per failure. Each re-encryption after a rotation is recorded as the
+ * Every add, addOrUpdate and decrypt counts toward {@link CacheMetrics#operations()}, tagged with the
+ * operation and its result. The logger receives a debug entry per add or addOrUpdate that succeeded
+ * while sensitive logging is enabled, and an error entry per failure, a value that couldn't be
+ * decrypted included. Each re-encryption after a rotation is recorded as the
  * {@link SpanNames.Cache#RE_ENCRYPT} span and operation, with an error entry per value that couldn't
  * be re-encrypted (it keeps its old key, and fails once that key retires).
  */
@@ -66,6 +67,11 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
         this.logger = logger != null ? logger : LoggerFactory.getLogger(ProtectedCacheImpl.class);
         onRotated = version -> reEncryptAfterRotation();
         keyRing.addRotationCallback(onRotated);
+    }
+
+    @Override
+    protected void onDecryptFailed(Throwable failure) {
+        HkdfGuardLog.operationFailed(logger, SpanNames.Cache.DECRYPT, failure);
     }
 
     // A value that fails keeps its old key, and fails with NoSuchElementException once that key retires.
@@ -118,10 +124,8 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
     private void run(String operation, String name, int plaintextLength, Supplier<KeyTrackingValue> encrypt, boolean onlyIfAbsent) {
         var telemetry = HkdfGuardTelemetry.CACHE;
         try (var op = telemetry.startSpan(operation)) {
-            if (telemetry.isSensitiveLoggingEnabled()) {
+            if (telemetry.isSensitiveLoggingEnabled())
                 telemetry.logSensitiveOperation(op.span(), operation, Attributes.of(NAME, String.valueOf(name), PLAINTEXT_LENGTH, (long) plaintextLength));
-                HkdfGuardLog.sensitiveOperationLogged(logger, operation, name);
-            }
 
             try {
                 // Encrypting zeroes the plaintext on every path, a null name included.
@@ -139,6 +143,10 @@ public final class ProtectedCacheImpl extends ProtectedCacheBase implements Prot
                 recordOperation(operation, false);
                 throw e;
             }
+
+            // Only now: an entry that says "completed" must not precede the outcome.
+            if (telemetry.isSensitiveLoggingEnabled())
+                HkdfGuardLog.sensitiveOperationLogged(logger, operation, name);
         }
     }
 

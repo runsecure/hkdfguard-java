@@ -62,6 +62,10 @@ import java.util.concurrent.TimeoutException;
  * A response that holds its {@code data} object twice, or anything after its JSON, is refused with
  * an InvalidSecretDataException, as hkdfguard-cache-hashicorpvault's cache refuses it.
  * <p>
+ * A 200 without Vault's envelope - for KV version 2 an object at {@code data.metadata}, for version 1
+ * one at {@code data} - isn't Vault's answer (a proxy's JSON, say): it fails with an
+ * InvalidSecretDataException rather than reading as a missing secret.
+ * <p>
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, is missing. A KV version 2 engine read as version 1
  * isn't: Vault's 404 then warns that the path is invalid for a versioned engine, and the pull fails
@@ -101,6 +105,8 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
     private final String namespace;
     private final String readBase;
     private final List<String> dataPath;
+    // The object every success response holds, whatever the secret does.
+    private final List<String> envelopePath;
     private volatile boolean closed;
 
     /**
@@ -148,9 +154,11 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         if (options.kvVersion() == VaultKvVersion.V2) {
             this.readBase = apiBase + options.mountPath() + "/data/";
             this.dataPath = List.of("data", "data");
+            this.envelopePath = List.of("data", "metadata");
         } else {
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
+            this.envelopePath = dataPath;
         }
         // A KV version 1 name goes straight after the mount path; if that is really a namespace, a
         // name starting sys, auth or identity reads the namespace's own API.
@@ -307,6 +315,8 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
             var range = findObject(reader, dataPath);
             if (reader.read())
                 throw new InvalidSecretDataException("Vault's response holds more than one JSON value.");
+            if (!JsonReader.hasObject(json, length, envelopePath))
+                throw new InvalidSecretDataException("Vault's response has no '" + String.join(".", envelopePath) + "' object.");
             if (range == null)
                 return values;
 

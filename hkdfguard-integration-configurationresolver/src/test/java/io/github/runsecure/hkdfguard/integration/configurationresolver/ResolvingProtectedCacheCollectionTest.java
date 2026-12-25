@@ -16,9 +16,13 @@ import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.MetricNames;
 import io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.MapValueProvider;
 import io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.PlainSource;
 import io.github.runsecure.hkdfguard.integration.configurationresolver.TestSources.RemoteSource;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.metrics.SdkMeterProvider;
+import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Map;
@@ -38,7 +42,7 @@ class ResolvingProtectedCacheCollectionTest {
             .with("conn", "Host=${host};Password=${password}")
             .with("host", "db.internal")
             .with("password", "s3cret");
-    private final ResolvingProtectedCacheCollection collection = new ResolvingProtectedCacheCollection(ring).add(source);
+    private final ResolvingProtectedCacheCollection collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(source);
 
     @AfterEach
     void closeRing() {
@@ -61,7 +65,7 @@ class ResolvingProtectedCacheCollectionTest {
 
     @Test
     void template_IsResolvedByAFirstDecrypt_WithoutSizingFirst() {
-        var asyncCollection = new ResolvingProtectedCacheCollection(ring).add(source);
+        var asyncCollection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(source);
 
         var result = new byte[64];
         assertEquals(RESOLVED, new String(result, 0, collection.decrypt("conn", result), StandardCharsets.UTF_8));
@@ -102,7 +106,7 @@ class ResolvingProtectedCacheCollectionTest {
     void sources_AreCheckedInOrder_ForNamesAndItems() {
         var first = new PlainSource().with("conn", "${password}").with("password", "first");
         var second = new PlainSource().with("conn", "ignored").with("password", "second").with("only-second", "${password}");
-        var ordered = new ResolvingProtectedCacheCollection(ring).add(first).add(second);
+        var ordered = new ResolvingProtectedCacheCollection(ring).addTemplateSource(first).addTemplateSource(second);
 
         assertEquals("first", chars(ordered, "conn"));
         assertEquals("first", chars(ordered, "only-second"));
@@ -113,7 +117,7 @@ class ResolvingProtectedCacheCollectionTest {
     void valueProviders_SupplyItemsAfterTheSources_GrowingTheBufferWhenNeeded() {
         var large = "x".repeat(5000);
         var mixed = new ResolvingProtectedCacheCollection(ring)
-                .add(new PlainSource().with("conn", "Host=${host};Blob=${blob}").with("host", "from-source"))
+                .addTemplateSource(new PlainSource().with("conn", "Host=${host};Blob=${blob}").with("host", "from-source"))
                 .addValueProvider(new MapValueProvider(Map.of("host", "ignored", "blob", large)));
 
         assertEquals("Host=from-source;Blob=" + large, chars(mixed, "conn"));
@@ -129,14 +133,14 @@ class ResolvingProtectedCacheCollectionTest {
     // --- Which sources hold templates, and what a template may reference -----------------------
 
     @Test
-    void aValuesOnlySource_NeverHoldsATemplate_ButItsValuesFillOnes() {
+    void aPlainSource_NeverHoldsATemplate_ButItsValuesFillOnes() {
         var templates = new PlainSource().with("orders.connection-string", "Host=db;Password=${db-password}");
         // Written by others, or holding raw secrets: "${admin-token}" here is text, not an item.
         var store = new PlainSource()
                 .with("db-password", "p${admin-token}w")
                 .with("sneaky", "${admin-token}")
                 .with("admin-token", "root-token");
-        var secrets = new ResolvingProtectedCacheCollection(ring).add(templates).addValuesOnly(store);
+        var secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(templates).add(store);
 
         assertEquals("${admin-token}", chars(secrets, "sneaky"));
         assertEquals("${admin-token}", bytes(secrets, "sneaky"));
@@ -151,13 +155,36 @@ class ResolvingProtectedCacheCollectionTest {
     }
 
     @Test
-    void theSameValue_InAnOrdinarySource_IsATemplate() {
+    @SuppressWarnings("deprecation") // addValuesOnly, which is add by another name
+    void theSameValue_IsATemplate_OnlyInATemplateSource() {
         var store = new PlainSource().with("sneaky", "${admin-token}").with("admin-token", "root-token");
 
-        assertEquals("root-token", chars(new ResolvingProtectedCacheCollection(ring).add(store), "sneaky"));
-        // Added both ways, it is values only.
-        assertEquals("${admin-token}", chars(new ResolvingProtectedCacheCollection(ring).add(store).addValuesOnly(store), "sneaky"));
+        assertEquals("${admin-token}", chars(new ResolvingProtectedCacheCollection(ring).add(store), "sneaky"));
+        assertEquals("${admin-token}", chars(new ResolvingProtectedCacheCollection(ring).addValuesOnly(store), "sneaky"));
+        assertEquals("root-token", chars(new ResolvingProtectedCacheCollection(ring).addTemplateSource(store), "sneaky"));
+        // Added both ways, it is a template source.
+        assertEquals("root-token", chars(new ResolvingProtectedCacheCollection(ring).add(store).addTemplateSource(store), "sneaky"));
         assertThrows(NullPointerException.class, () -> new ResolvingProtectedCacheCollection(ring).addValuesOnly(null));
+        assertThrows(NullPointerException.class, () -> new ResolvingProtectedCacheCollection(ring).addTemplateSource(null));
+    }
+
+    @Test
+    void lookupsInTheCollectionsOwnStore_AreNotCounted() {
+        var reader = InMemoryMetricReader.create();
+        var sdk = OpenTelemetrySdk.builder().setMeterProvider(SdkMeterProvider.builder().registerMetricReader(reader).build()).build();
+        HkdfGuardTelemetry.setOpenTelemetry(sdk);
+        try {
+            // A source that counts nothing itself, looked up as a template, a plain value and a miss.
+            assertEquals(RESOLVED, chars(collection, "conn"));
+            assertEquals(RESOLVED, bytes(collection, "conn"));
+            assertEquals("s3cret", chars(collection, "password"));
+            assertEquals(0, collection.decryptAsync("absent", new byte[16]).join());
+
+            assertTrue(reader.collectAllMetrics().stream().noneMatch(m -> m.getName().equals(MetricNames.Cache.OPERATIONS)));
+        } finally {
+            HkdfGuardTelemetry.setOpenTelemetry(null);
+            sdk.close();
+        }
     }
 
     @Test
@@ -169,7 +196,7 @@ class ResolvingProtectedCacheCollectionTest {
                 .with("orders.password", "s3cret")
                 .with("billing.token", "b1lling");
         var asked = new HashSet<String>();
-        var secrets = new ResolvingProtectedCacheCollection(ring).add(store).allowReferences((template, key) -> {
+        var secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(store).allowReferences((template, key) -> {
             asked.add(template + " -> " + key);
             var dot = template.indexOf('.');
             return dot > 0 && key.startsWith(template.substring(0, dot + 1));
@@ -200,7 +227,7 @@ class ResolvingProtectedCacheCollectionTest {
         var store = new PlainSource()
                 .with("app.config", "token=${ROOT-token}")
                 .with("root-token", "r00t");
-        var secrets = new ResolvingProtectedCacheCollection(ring).add(store)
+        var secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(store)
                 .allowReferences((template, key) -> !key.equals("ROOT-TOKEN"));
 
         var refused = assertThrows(ConfigurationKeyException.class, () -> chars(secrets, "app.config"));
@@ -212,7 +239,7 @@ class ResolvingProtectedCacheCollectionTest {
     @Test
     void allowReferences_CoversValueProviders_AndAPolicyThatThrowsFailsTheLookup() {
         var store = new PlainSource().with("greeting", "hello ${host}");
-        var secrets = new ResolvingProtectedCacheCollection(ring).add(store).addValueProvider(new MapValueProvider(Map.of("host", "db")));
+        var secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(store).addValueProvider(new MapValueProvider(Map.of("host", "db")));
         assertEquals("hello db", chars(secrets, "greeting"));
 
         secrets.clear();
@@ -233,7 +260,7 @@ class ResolvingProtectedCacheCollectionTest {
                 .with("only-escaped", "pa$${ss}word")
                 .with("mixed", "${host}:$${literal}")
                 .with("host", "db.internal");
-        var secrets = new ResolvingProtectedCacheCollection(ring).add(store);
+        var secrets = new ResolvingProtectedCacheCollection(ring).addTemplateSource(store);
 
         assertEquals("pa${ss}word", chars(secrets, "only-escaped"));
         assertEquals("db.internal:${literal}", chars(secrets, "mixed"));
@@ -243,25 +270,25 @@ class ResolvingProtectedCacheCollectionTest {
     }
 
     @Test
-    void aValuesOnlySourceValue_IsReturnedVerbatim_EscapesIncluded() {
-        var secrets = new ResolvingProtectedCacheCollection(ring).addValuesOnly(new PlainSource().with("value", "pa$${ss}word"));
+    void aPlainSourcesValue_IsReturnedVerbatim_EscapesIncluded() {
+        var secrets = new ResolvingProtectedCacheCollection(ring).add(new PlainSource().with("value", "pa$${ss}word"));
 
         assertEquals("pa$${ss}word", chars(secrets, "value"));
-        assertEquals("p${a}ss", chars(new ResolvingProtectedCacheCollection(ring).addValuesOnly(new PlainSource().with("raw", "p${a}ss")), "raw"));
+        assertEquals("p${a}ss", chars(new ResolvingProtectedCacheCollection(ring).add(new PlainSource().with("raw", "p${a}ss")), "raw"));
     }
 
     @Test
     void withATokenWithoutAnEscape_AValueWithoutItems_IsAnsweredUnchanged() {
         var token = new ConfigurationItemTokenBase("${", "}", null) {
         };
-        var secrets = new ResolvingProtectedCacheCollection(ring, token, 64).add(new PlainSource().with("value", "pa$$word"));
+        var secrets = new ResolvingProtectedCacheCollection(ring, token, 64).addTemplateSource(new PlainSource().with("value", "pa$$word"));
 
         assertEquals("pa$$word", chars(secrets, "value"));
     }
 
     @Test
     void items_AreResolvedOneLevelDeep_AndEscapesApply() {
-        var nested = new ResolvingProtectedCacheCollection(ring).add(new PlainSource()
+        var nested = new ResolvingProtectedCacheCollection(ring).addTemplateSource(new PlainSource()
                 .with("nested", "url=${url}")
                 .with("url", "jdbc://${host}/orders")
                 .with("escaped", "literal $${host} and ${host}")
@@ -277,7 +304,7 @@ class ResolvingProtectedCacheCollectionTest {
         var token = new ConfigurationItemTokenBase("#{", "}", null) {
         };
         var custom = new ResolvingProtectedCacheCollection(ring, token, 64)
-                .add(new PlainSource().with("conn", "#{host} ${host}").with("host", "db"));
+                .addTemplateSource(new PlainSource().with("conn", "#{host} ${host}").with("host", "db"));
 
         assertSame(token, custom.token());
         assertEquals(64, custom.maxResolvedLength());
@@ -287,7 +314,7 @@ class ResolvingProtectedCacheCollectionTest {
     @Test
     void resolvedValueLongerThanMaxResolvedLength_Throws() {
         var limited = new ResolvingProtectedCacheCollection(ring, new DefaultToken(), 16)
-                .add(new PlainSource().with("conn", "${blob}"))
+                .addTemplateSource(new PlainSource().with("conn", "${blob}"))
                 .addValueProvider(new MapValueProvider(Map.of("blob", "x".repeat(17))));
 
         var error = assertThrows(IllegalStateException.class, () -> limited.decrypt("conn", new char[64]));
@@ -304,7 +331,7 @@ class ResolvingProtectedCacheCollectionTest {
 
     @Test
     void templateNamingAMissingValue_Throws() {
-        var broken = new ResolvingProtectedCacheCollection(ring).add(new PlainSource().with("conn", "${absent}"));
+        var broken = new ResolvingProtectedCacheCollection(ring).addTemplateSource(new PlainSource().with("conn", "${absent}"));
 
         var error = assertThrows(ConfigurationKeyException.class, () -> broken.decrypt("conn", new byte[64]));
         assertEquals(ConfigurationKeyError.NOT_FOUND, error.getError());
@@ -318,7 +345,7 @@ class ResolvingProtectedCacheCollectionTest {
     @Test
     void templateResolvingToNothing_IsReportedMissing() {
         var empty = new ResolvingProtectedCacheCollection(ring)
-                .add(new PlainSource().with("conn", "${empty}"))
+                .addTemplateSource(new PlainSource().with("conn", "${empty}"))
                 .addValueProvider(new MapValueProvider(Map.of("empty", "")));
 
         assertEquals(OptionalInt.empty(), empty.findMaxDecryptedLength("conn"));
@@ -341,7 +368,7 @@ class ResolvingProtectedCacheCollectionTest {
     void invalidate_ForgetsWhichSourceHoldsAPlainValue() {
         var first = new PlainSource();
         var second = new PlainSource().with("password", "second");
-        var ordered = new ResolvingProtectedCacheCollection(ring).add(first).add(second);
+        var ordered = new ResolvingProtectedCacheCollection(ring).addTemplateSource(first).addTemplateSource(second);
         assertEquals("second", chars(ordered, "password"));
 
         first.with("password", "first");
@@ -394,7 +421,7 @@ class ResolvingProtectedCacheCollectionTest {
 
     @Test
     void names_MatchExactly_EvenWhereTheResolvedStoreIgnoresCase() {
-        var cased = new ResolvingProtectedCacheCollection(ring).add(new PlainSource()
+        var cased = new ResolvingProtectedCacheCollection(ring).addTemplateSource(new PlainSource()
                 .with("Db", "upper ${value}")
                 .with("db", "lower ${value}")
                 .with("a!b", "bang ${value}")
@@ -428,7 +455,7 @@ class ResolvingProtectedCacheCollectionTest {
                 .with("host", "db.internal")
                 .with("password", "s3cret")
                 .with("plain", "value");
-        var remoteCollection = new ResolvingProtectedCacheCollection(ring).add(remote);
+        var remoteCollection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(remote);
 
         var maxLength = remoteCollection.findMaxDecryptedLengthAsync("conn").join().orElseThrow();
         var chars = new char[maxLength];
@@ -464,7 +491,7 @@ class ResolvingProtectedCacheCollectionTest {
         var secrets = new ProtectedCacheImpl(ring);
         secrets.add("db-password", "s3cret".toCharArray());
         secrets.add("conn", "Password=${db-password}".toCharArray());
-        var real = new ResolvingProtectedCacheCollection(ring).add(secrets);
+        var real = new ResolvingProtectedCacheCollection(ring).addTemplateSource(secrets);
 
         assertEquals("Password=s3cret", chars(real, "conn"));
         assertEquals("s3cret", bytes(real, "db-password"));
@@ -472,7 +499,7 @@ class ResolvingProtectedCacheCollectionTest {
 
     @Test
     void sourceThatThrows_FailsTheLookup() {
-        var failing = new ResolvingProtectedCacheCollection(ring).add(new ThrowingSource());
+        var failing = new ResolvingProtectedCacheCollection(ring).addTemplateSource(new ThrowingSource());
 
         assertThrows(IllegalStateException.class, () -> failing.decrypt("conn", new char[8]));
         assertInstanceOf(IllegalStateException.class, failure(() -> failing.decryptAsync("conn", new char[8])));
@@ -498,7 +525,7 @@ class ResolvingProtectedCacheCollectionTest {
                 return super.findMaxDecryptedLength(name);
             }
         }.with("conn", "Host=${host};Password=literal-s3cret");
-        var resolving = new ResolvingProtectedCacheCollection(ring).add(failing);
+        var resolving = new ResolvingProtectedCacheCollection(ring).addTemplateSource(failing);
 
         assertThrows(IllegalStateException.class, () -> resolving.decrypt("conn", new char[64]));
         assertInstanceOf(IllegalStateException.class, failure(() -> resolving.decryptAsync("conn", new char[64])));
@@ -560,7 +587,7 @@ class ResolvingProtectedCacheCollectionTest {
                     .with("conn", "Host=${host};Password=${password}")
                     .with("host", "db.internal")
                     .with("password", "first");
-            var collection = new ResolvingProtectedCacheCollection(retiring).add(templates);
+            var collection = new ResolvingProtectedCacheCollection(retiring).addTemplateSource(templates);
             assertEquals("Host=db.internal;Password=first", chars(collection, "conn"));
 
             // Kept until invalidated, so a changed item is not picked up yet...

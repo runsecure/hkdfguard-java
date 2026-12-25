@@ -21,6 +21,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterEach;
@@ -269,6 +270,63 @@ class ProtectedCacheImplTest {
             HkdfGuardTelemetry.setOpenTelemetry(null);
             sdk.close();
         }
+    }
+
+    private static long decrypts(InMemoryMetricReader reader, String expected) {
+        var operation = AttributeKey.stringKey(AttributeNames.OPERATION_NAME);
+        var result = AttributeKey.stringKey(AttributeNames.RESULT);
+        return reader.collectAllMetrics().stream()
+                .filter(m -> m.getName().equals(MetricNames.Cache.OPERATIONS))
+                .flatMap(m -> m.getLongSumData().getPoints().stream())
+                .filter(p -> SpanNames.Cache.DECRYPT.equals(p.getAttributes().get(operation)) && expected.equals(p.getAttributes().get(result)))
+                .mapToLong(p -> p.getValue()).sum();
+    }
+
+    @Test
+    void everyDecrypt_IsCountedOnce_ByResult_AndAFailedOneIsLogged() {
+        var reader = InMemoryMetricReader.create();
+        var sdk = OpenTelemetrySdk.builder().setMeterProvider(SdkMeterProvider.builder().registerMetricReader(reader).build()).build();
+        HkdfGuardTelemetry.setOpenTelemetry(sdk);
+        try {
+            var cache = new ProtectedCacheImpl(ring, logger);
+            cache.add("item", utf8("value"));
+
+            cache.decrypt("item", new byte[16]);
+            cache.decrypt("item", new char[16]);
+            cache.decryptAsync("item", new byte[16]).join();
+            cache.decryptAsync("item", new char[16]).join();
+            cache.decrypt("missing", new byte[16]);
+            cache.decryptAsync("missing", new char[16]).join();
+            assertTrue(logger.entries().isEmpty());
+
+            assertThrows(IllegalArgumentException.class, () -> cache.decrypt("item", new byte[1]));
+            assertThrows(CompletionException.class, () -> cache.decryptAsync("item", new byte[1]).join());
+
+            assertEquals(4, decrypts(reader, "success"));
+            assertEquals(2, decrypts(reader, "not_found"));
+            assertEquals(2, decrypts(reader, "error"));
+            assertEquals(2, logger.entries().size());
+            logger.entries().forEach(e -> {
+                assertEquals(HkdfGuardLog.OPERATION_FAILED, e.eventId());
+                assertEquals(SpanNames.Cache.DECRYPT + " failed.", e.message());
+                assertInstanceOf(RedactedException.class, e.exception());
+            });
+        } finally {
+            HkdfGuardTelemetry.setOpenTelemetry(null);
+            sdk.close();
+        }
+    }
+
+    @Test
+    void withSensitiveLogging_AFailedWrite_IsNeverLoggedAsCompleted() {
+        TestRings.withSensitiveLogging(() -> {
+            var cache = new ProtectedCacheImpl(ring, logger);
+            assertThrows(IllegalArgumentException.class, () -> cache.add("item", new byte[0]));
+            assertThrows(IllegalArgumentException.class, () -> cache.addOrUpdate("item", new char[0]));
+        });
+
+        assertEquals(2, logger.entries().size());
+        assertTrue(logger.entries().stream().allMatch(e -> e.eventId() == HkdfGuardLog.OPERATION_FAILED));
     }
 
     @Test

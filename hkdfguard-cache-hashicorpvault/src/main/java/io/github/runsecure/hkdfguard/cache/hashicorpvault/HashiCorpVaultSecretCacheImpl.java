@@ -45,6 +45,11 @@ import org.slf4j.Logger;
  * or "..", at most {@link #MAX_SECRET_NAME_LENGTH} characters, such as the configuration path
  * "ConnectionStrings:Admin" - is reported missing without a call.
  * <p>
+ * A 200 without Vault's envelope - for KV version 2 an object at {@code data.metadata}, for version 1
+ * one at {@code data} - isn't Vault's answer (a proxy's JSON, say): it fails with an
+ * InvalidSecretDataException rather than reading as a missing secret, so a collection never goes on
+ * to its next source.
+ * <p>
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
  * reported missing. A KV version 2 engine read as version 1 is not: Vault's 404 then warns that the
@@ -118,6 +123,8 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
     private final String namespace;
     private final String readBase;
     private final List<String> dataPath;
+    // The object every success response holds, whatever the secret does.
+    private final List<String> envelopePath;
     private final String defaultKey;
     // Whether a secret's name may start with sys, auth or identity: always for KV version 2, whose
     // reads go to {mount}/data/{name}; for version 1, only with allowReservedMountSegments.
@@ -175,9 +182,11 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         if (options.kvVersion() == VaultKvVersion.V2) {
             this.readBase = apiBase + options.mountPath() + "/data/";
             this.dataPath = List.of("data", "data");
+            this.envelopePath = List.of("data", "metadata");
         } else {
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
+            this.envelopePath = dataPath;
         }
         this.allowReservedFirstSegment = options.kvVersion() == VaultKvVersion.V2 || options.allowReservedMountSegments();
 
@@ -273,7 +282,9 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
     private void readResponse(String path, int status, InputStream body, SecretValueSink value) throws IOException {
         if (status >= 200 && status < 300) {
-            SecretJsonBody.captureKeys(body, value, dataPath);
+            // A body without Vault's envelope ({}, {"data":null}, a proxy's own JSON) is no secret, not
+            // one without keys, so a collection doesn't fall through to its next source.
+            SecretJsonBody.captureKeys(body, value, dataPath, envelopePath);
             return;
         }
 

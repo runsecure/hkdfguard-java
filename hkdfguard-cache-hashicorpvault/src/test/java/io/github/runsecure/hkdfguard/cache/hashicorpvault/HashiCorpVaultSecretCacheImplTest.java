@@ -763,6 +763,43 @@ class HashiCorpVaultSecretCacheImplTest {
             assertEquals(0, cache.decrypt("item#" + key, new byte[16]), key);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"data\":null}", "{\"data\":{}}", "{\"data\":{\"data\":{\"value\":\"x\"}}}",
+        "{\"data\":{\"data\":null,\"metadata\":null}}", "{\"message\":\"ok\"}"})
+    void a200WithoutVaultsEnvelope_Fails_AndACollectionStopsThere(String body) {
+        var cache = create();
+        vault.answer = new Answer(200, body);
+
+        var e = assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item", new byte[16]));
+        assertEquals("The response body has no 'data.metadata' object.", e.getMessage());
+
+        var fallback = new ProtectedCacheImpl(TestRings.ring());
+        fallback.add("item", "wrong".toCharArray());
+        var collection = new ProtectedCacheCollectionImpl().add(cache).add(fallback);
+        assertThrows(InvalidSecretDataException.class, () -> collection.decrypt("item", new byte[16]));
+    }
+
+    @Test
+    void a200WithMetadataAndNoData_IsMissing() {
+        var cache = create();
+        vault.answer = new Answer(200, "{\"data\":{\"data\":null,\"metadata\":{\"version\":3}}}");
+
+        assertEquals(0, cache.decrypt("item", new byte[16]));
+    }
+
+    @Test
+    void kvVersion1_NeedsOnlyADataObject() {
+        var v1 = track(new FakeVault("kv", VaultKvVersion.V1, ""));
+        var cache = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("kv"), null, null);
+
+        v1.answer = new Answer(200, "{\"data\":null}");
+        var e = assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item", new byte[16]));
+        assertEquals("The response body has no 'data' object.", e.getMessage());
+
+        v1.answer = new Answer(200, "{\"data\":{}}");
+        assertEquals(0, cache.decrypt("item", new byte[16]));
+    }
+
     // The same bodies, refused the same way, as the pipeline writer's test of this name.
     @ParameterizedTest
     @ValueSource(strings = {

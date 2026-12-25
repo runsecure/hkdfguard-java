@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.abstractions;
 
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
+import io.github.runsecure.hkdfguard.diagnostics.CacheMetrics;
 import io.github.runsecure.hkdfguard.diagnostics.ComponentTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
@@ -50,12 +51,19 @@ import java.util.function.ToIntFunction;
  * one entry, but "café" and "CAFÉ" are two. The AAD follows exactly the same rule, so every
  * spelling that reaches an entry also authenticates against it - the same case rule
  * {@link ProtectedConfigurationPurpose} uses.
+ * <p>
+ * <b>Telemetry.</b> Each decrypt is a {@link SpanNames.Cache#DECRYPT} span, counted once in
+ * {@link CacheMetrics#operations()} as "success", "not_found" or "error" (see
+ * {@link #countsDecrypts}). A stored entry that couldn't be decrypted is also reported to
+ * {@link #onDecryptFailed}, for a cache with a logger to log.
  */
 public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     /** The prefix of every cache entry's AAD, keeping it distinct from any other purpose. */
     public static final String AAD_PREFIX = "HkdfGuard.Cache:";
 
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
+    private static final AttributeKey<String> OPERATION_NAME = AttributeKey.stringKey(AttributeNames.OPERATION_NAME);
+    private static final AttributeKey<String> RESULT = AttributeKey.stringKey(AttributeNames.RESULT);
 
     private final KeyRing keyRing;
 
@@ -147,6 +155,28 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
      */
     protected boolean isStale(String name, KeyTrackingValue entry) {
         return false;
+    }
+
+    /**
+     * Called when a stored entry couldn't be decrypted - an authentication failure, a key version the
+     * ring no longer holds, a result too small - before decrypt throws {@code failure}. A failure to
+     * populate a missing name isn't reported here: whatever populates reports its own. The default
+     * implementation does nothing; a cache with a logger overrides it to log the failure.
+     */
+    protected void onDecryptFailed(Throwable failure) {
+    }
+
+    /**
+     * Whether decrypts are counted in {@link CacheMetrics#operations()}: true, unless overridden by a
+     * cache that is another's private store, whose lookups aren't the application's.
+     */
+    protected boolean countsDecrypts() {
+        return true;
+    }
+
+    private void recordDecrypt(String result) {
+        if (countsDecrypts())
+            CacheMetrics.operations().add(1, Attributes.of(OPERATION_NAME, SpanNames.Cache.DECRYPT, RESULT, result));
     }
 
     /** Stores an entry from {@link #encrypt}/{@link #encryptChars} for this same name, replacing any. */
@@ -304,13 +334,32 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
                 HkdfGuardTelemetry.ROOT.logSensitiveOperation(op.span(), SpanNames.Cache.DECRYPT, Attributes.of(NAME, name));
 
             try {
-                var entry = findEntry(name);
-                return entry == null ? 0 : decrypt.applyAsInt(entry);
+                var written = decryptFound(findEntry(name), decrypt);
+                recordDecrypt(resultOf(written));
+                return written;
             } catch (RuntimeException e) {
                 op.recordException(e);
+                recordDecrypt("error");
                 throw e;
             }
         }
+    }
+
+    // The value entry holds, or 0 for null: nothing was found.
+    private int decryptFound(KeyTrackingValue entry, ToIntFunction<KeyTrackingValue> decrypt) {
+        if (entry == null)
+            return 0;
+        try {
+            return decrypt.applyAsInt(entry);
+        } catch (RuntimeException e) {
+            onDecryptFailed(e);
+            throw e;
+        }
+    }
+
+    // An empty value is never stored, so nothing written is nothing found.
+    private static String resultOf(int written) {
+        return written == 0 ? "not_found" : "success";
     }
 
     // decryptTraced across a lookup that may complete later, on another thread: the span isn't made
@@ -321,10 +370,11 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
             HkdfGuardTelemetry.ROOT.logSensitiveOperation(span, SpanNames.Cache.DECRYPT, Attributes.of(NAME, String.valueOf(name)));
 
         var lookup = findEntryAsync(name);
-        var decrypted = FutureUtility.cancelling(lookup.thenApply(entry -> entry == null ? 0 : decrypt.applyAsInt(entry)), lookup);
+        var decrypted = FutureUtility.cancelling(lookup.thenApply(entry -> decryptFound(entry, decrypt)), lookup);
         decrypted.whenComplete((written, error) -> {
             if (error != null)
                 ComponentTelemetry.recordException(span, FutureUtility.unwrap(error));
+            recordDecrypt(error != null ? "error" : resultOf(written));
             span.end();
         });
         return decrypted;
