@@ -53,7 +53,7 @@ public final class HashiCorpVaultSecretCacheOptions extends VaultConnectionOptio
      * in "team/sys": for an engine really mounted there. Off by default, since under Vault
      * Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first segment is
      * refused regardless (see VaultHttp.checkSecretsMountPath). With KV version 1 it also lets a
-     * secret name start with sys, auth or identity, which otherwise is refused: the name goes
+     * secret name start with sys, auth or identity, which otherwise fails to read: the name goes
      * straight after the mount path, and "admin" then "sys/..." is namespace admin's sys API too
      * (see VaultHttp.checkSecretPathAfterMount).
      */

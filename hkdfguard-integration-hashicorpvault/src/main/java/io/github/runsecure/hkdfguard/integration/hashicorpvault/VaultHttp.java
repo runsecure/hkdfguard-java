@@ -442,8 +442,12 @@ public final class VaultHttp {
             int length;
             try {
                 length = tokenProtector.decrypt(protectedToken, chars);
-            } catch (IllegalArgumentException | CryptographicException | NoSuchElementException e) {
-                throw notProtected();
+            } catch (NoSuchElementException e) {
+                throw keyRetired();
+            } catch (IllegalArgumentException | CryptographicException e) {
+                // The library's protector reports a version the ring doesn't hold as a tag mismatch
+                // caused by the ring's own failure.
+                throw e.getCause() instanceof NoSuchElementException ? keyRetired() : notProtected();
             }
 
             if (!isValidToken(CharBuffer.wrap(chars, 0, length)))
@@ -465,6 +469,12 @@ public final class VaultHttp {
     private static IllegalStateException notProtected() {
         return new IllegalStateException("The Vault token provider returned a token that isn't protected by the token protector it was given: "
                 + "hand over tokenProtector.encrypt(token), never the token itself.");
+    }
+
+    private static IllegalStateException keyRetired() {
+        return new IllegalStateException("The Vault token provider returned a token protected under a key version the key ring no longer holds: "
+                + "retired since the token was protected, or from another ring. Protect it with StaticVaultToken.protect(tokenProtector, keyRing, token), "
+                + "or call keepCurrent, so it is encrypted again as the ring rotates.");
     }
 
     /**

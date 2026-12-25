@@ -629,15 +629,12 @@ the install's two directories, before the first check, and compares them after l
 was replaced, renamed or written in between, the library is unloaded and the load refused. Loading
 during an install or update can fail this way once; the next call checks again.
 
-Certificate revocation is not checked on macOS. Apple's code-signing check can be told to require
-it, but then a host that can't reach Apple's servers couldn't load the library, turning a network
-outage into a service outage. What stands in for it: the signature must come from HkdfGuard's
-Developer ID and team, the system install can only be written by an administrator, and the minimum
-version refuses older genuine releases. The accepted risk is a stolen HkdfGuard signing
-certificate: whoever holds it, and can also write an install location (an administrator for the
-system install, the same user for a per-user one), could sign and plant a library of their own,
-whatever version it claims. The answer to such a compromise is Apple revoking the certificate and a
-new release; until consumers update, the system install's admin-only location is the barrier.
+A second pass checks the signing certificate and the notarization for revocation with Apple's
+servers, once per process. Only a definite "revoked" refuses the load; if the servers can't be
+reached, or give no answer, the library loads, so a network outage doesn't become a service outage.
+A stolen HkdfGuard signing certificate is therefore stopped once Apple revokes it, on hosts that can
+reach Apple; on the others, what remains is that the system install can only be written by an
+administrator, and that the minimum version refuses older genuine releases.
 
 A per-user install is not protected from other code running as the same user, with or without a
 stolen certificate. That user owns the file, so such code can put another file at the path between

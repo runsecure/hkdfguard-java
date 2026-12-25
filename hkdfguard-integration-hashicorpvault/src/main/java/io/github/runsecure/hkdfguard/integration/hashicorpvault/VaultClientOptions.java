@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -201,7 +202,27 @@ public final class VaultClientOptions {
         return fromEnvironment(System::getenv, tokenProtector);
     }
 
+    /**
+     * {@link #fromEnvironment(DataProtector)}, with VAULT_TOKEN kept encrypted under keyRing's current
+     * key as it rotates ({@link StaticVaultToken#keepCurrent}). Use this with a ring that retires keys:
+     * otherwise the token stops decrypting, and every request fails, once the key it was protected
+     * under retires.
+     *
+     * @param tokenProtector the protector the client will be given, a protector on keyRing; null to
+     *                       ignore VAULT_TOKEN
+     * @param keyRing        the ring tokenProtector is on
+     * @throws NullPointerException     keyRing is null
+     * @throws IllegalArgumentException a variable is set to a value that isn't one
+     */
+    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing) {
+        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"));
+    }
+
     static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector) {
+        return fromEnvironment(variable, tokenProtector, null);
+    }
+
+    static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector, KeyRing keyRing) {
         var options = builder();
 
         // Later variables win, as in vault-client-go.
@@ -231,7 +252,7 @@ public final class VaultClientOptions {
         if (token != null) {
             if (!VaultHttp.isValidToken(token))
                 throw new IllegalArgumentException("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.");
-            options.token(StaticVaultToken.protect(tokenProtector, token));
+            options.token(keyRing == null ? StaticVaultToken.protect(tokenProtector, token) : StaticVaultToken.protect(tokenProtector, keyRing, token));
         }
 
         var tls = VaultTlsOptions.builder();

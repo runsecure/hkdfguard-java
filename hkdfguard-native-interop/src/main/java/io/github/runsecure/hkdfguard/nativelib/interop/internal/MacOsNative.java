@@ -39,6 +39,7 @@ final class MacOsNative {
     private static final int CF_STRING_ENCODING_UTF8 = 0x08000100;
     private static final int SEC_CS_CHECK_ALL_ARCHITECTURES = 1;
     private static final int SEC_CS_STRICT_VALIDATE = 1 << 4;
+    private static final int SEC_CS_ENFORCE_REVOCATION_CHECKS = 1 << 30;
 
 
     private MacOsNative() {
@@ -245,6 +246,21 @@ final class MacOsNative {
      * @return 0 (errSecSuccess) if valid and satisfied, otherwise the failing OSStatus
      */
     static int checkCodeSignature(String path, String requirementText) {
+        return checkCodeSignature(path, requirementText, SEC_CS_CHECK_ALL_ARCHITECTURES | SEC_CS_STRICT_VALIDATE);
+    }
+
+    /**
+     * {@link #checkCodeSignature(String, String)} with kSecCSEnforceRevocationChecks: the signer's
+     * certificates are checked for revocation with Apple's servers, whatever the user's preference.
+     * Which results refuse the load is {@link MacOsRevocationPolicy}'s to say.
+     *
+     * @return 0 (errSecSuccess) if valid, satisfied and not revoked, otherwise the failing OSStatus
+     */
+    static int checkCodeSignatureRevocation(String path, String requirementText) {
+        return checkCodeSignature(path, requirementText, SEC_CS_CHECK_ALL_ARCHITECTURES | SEC_CS_STRICT_VALIDATE | SEC_CS_ENFORCE_REVOCATION_CHECKS);
+    }
+
+    private static int checkCodeSignature(String path, String requirementText, int flags) {
         var url = MemorySegment.NULL;
         var code = MemorySegment.NULL;
         var requirementString = MemorySegment.NULL;
@@ -273,7 +289,7 @@ final class MacOsNative {
             if (status != 0)
                 return status;
 
-            return (int) Frameworks.CHECK_VALIDITY.invokeExact(code, SEC_CS_CHECK_ALL_ARCHITECTURES | SEC_CS_STRICT_VALIDATE, requirement);
+            return (int) Frameworks.CHECK_VALIDITY.invokeExact(code, flags, requirement);
         } catch (Throwable t) {
             throw rethrow(t);
         } finally {

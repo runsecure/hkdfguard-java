@@ -8,6 +8,7 @@ import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
+import io.github.runsecure.hkdfguard.integration.hashicorpvault.StaticVaultToken;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenProvider;
@@ -129,7 +130,10 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
      *                       allowLoopbackHttp - http on a loopback IP address (a local
      *                       Vault Agent or dev server). A path, if any, is kept as a prefix (Vault
      *                       behind a reverse proxy).
-     * @param tokenProvider  supplies the token every read is made with, protected by tokenProtector
+     * @param tokenProvider  supplies the token every read is made with, protected by tokenProtector.
+     *                       A {@link StaticVaultToken} is encrypted again each time keyRing rotates
+     *                       ({@link StaticVaultToken#keepCurrent}), so it outlives the key it was
+     *                       protected under; any other provider keeps its own token current
      * @param tokenProtector decrypts the token tokenProvider supplies: a protector on the key ring,
      *                       {@code keyRing.createProtector(TOKEN_PURPOSE)}
      * @param keyRing        supplies the key every fetched secret is encrypted under. Owned by the
@@ -180,6 +184,10 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
         this.ownsHttp = supplied == null;
         this.http = VaultHttp.httpClient(supplied, options.tls());
+
+        // Without this, every fetch fails once the key the token was protected under retires.
+        if (tokenProvider instanceof StaticVaultToken token)
+            token.keepCurrent(tokenProtector, keyRing);
     }
 
     /**
@@ -211,15 +219,18 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
     @Override
     protected boolean isValidName(String name) {
-        // A KV version 1 name straight after a mount path that is really a namespace would read
-        // that namespace's sys, auth or identity API (VaultHttp.isAllowedSecretPathAfterMount).
-        return isValidSecretName(name) && VaultHttp.isAllowedSecretPathAfterMount(name, allowReservedFirstSegment);
+        return isValidSecretName(name);
     }
 
     @Override
     protected void fetch(String name, SecretValueSink value) {
         if (closed)
             throw new IllegalStateException("This HashiCorp Vault secret cache has been closed.");
+        // A KV version 1 name straight after a mount path that is really a namespace would read that
+        // namespace's sys, auth or identity API. A failure, not a missing secret: the engine may well
+        // hold the name, and a collection told it is missing would go on to answer with a later
+        // source's value. Before the token is asked for, so nothing is sent.
+        VaultHttp.checkSecretPathAfterMount(name, allowReservedFirstSegment);
 
         // Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
         var protectedToken = getToken();

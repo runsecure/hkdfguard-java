@@ -385,6 +385,26 @@ class VaultClientResilienceTest {
         }
     }
 
+    // The user info a Location holds is neither logged nor kept on the exception.
+    @Test
+    void aRedirectsUserInfo_IsNeverLogged_NorInAnException() {
+        var logger = new RecordingLogger();
+        try (var t = TestClient.create(o -> o.followRedirects(true), true, logger)) {
+            var withUser = t.vault().address().toString().replace("://", "://admin:S3cret@");
+            t.vault().then(307, "", "Location", withUser + "/v1/b");
+            await(t.client().readAsync("a"));
+            var entry = logger.entries().stream().filter(l -> Integer.valueOf(2).equals(l.eventId())).findFirst().orElseThrow();
+            assertTrue(entry.message().contains("http://127.0.0.1:"), entry.message());
+            assertFalse(entry.message().contains("S3cret"), entry.message());
+        }
+        try (var t = TestClient.create(o -> o.followRedirects(false))) {
+            t.vault().then(307, "", "Location", "https://admin:S3cret@vault.example:8200/v1/b?x=1");
+            var e = assertFailsWith(VaultRedirectException.class, t.client().readAsync("a"));
+            assertEquals("vault.example:8200", e.redirectLocation().getRawAuthority());
+            assertFalse(e.toString().contains("S3cret"), e.toString());
+        }
+    }
+
     @Test
     void aRedirectToAnUnlistedOrigin_Fails_WithoutSendingTheToken() {
         try (var other = new FakeVault(); var listed = new FakeVault();

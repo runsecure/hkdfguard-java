@@ -37,7 +37,9 @@ import java.util.function.ToIntFunction;
  * group when root owns them. Every component of a system install must be owned by root; of a user
  * install, by root or the current user.</li>
  * <li><b>Code signature.</b> The file's signature must be valid and satisfy {@link #CODE_REQUIREMENT}
- * - signed through Apple's CA by the HkdfGuard team.</li>
+ * - signed through Apple's CA by the HkdfGuard team. A second pass checks revocation with Apple's
+ * servers and refuses a certificate or notarization macOS reports revoked; a host that can't reach
+ * them still loads the library ({@link MacOsRevocationPolicy}).</li>
  * <li><b>Version.</b> The library's own version - LC_ID_DYLIB's current version, in the Mach-O header
  * the signature covers - must be at least {@link #MINIMUM_LIBRARY_VERSION}, so an older release,
  * though genuinely signed, can't be put in place of a current one. The file must be a thin arm64
@@ -152,6 +154,8 @@ final class MacOsNativeLibraryLoader {
         var before = identify(choice.path(), MacOsNative::identity);
         verifyLocation(choice.path(), MacOsNative::status, trustedOwners);
         verifySignature(choice.path(), MacOsNative::checkCodeSignature);
+        // Refused only for a definite revocation; offline, the load continues (as on Windows).
+        verifyNotRevoked(choice.path(), MacOsNative::checkCodeSignatureRevocation);
         var head = readHead(choice.path());
         verifyVersion(choice.path(), head);
         refuseShadowing(System::getenv, candidate -> Files.exists(Path.of(candidate), java.nio.file.LinkOption.NOFOLLOW_LINKS),
@@ -584,6 +588,18 @@ final class MacOsNativeLibraryLoader {
         var status = checkSignature.applyAsInt(path, CODE_REQUIREMENT);
         if (status != 0)
             throw new SecurityException("'" + path + "' is not validly signed by the HkdfGuard team (" + TEAM_ID + "); code signature check failed with OSStatus " + status + ".");
+    }
+
+    /**
+     * Refuses a library whose signing certificate, or notarization, macOS reports revoked. Run after
+     * {@link #verifySignature}, so any other failure here - Apple's servers unreachable, most often -
+     * only means revocation couldn't be checked.
+     *
+     * @param checkWithRevocation the signature check with revocation enforced; returns its OSStatus
+     * @throws SecurityException the certificate or notarization has been revoked
+     */
+    static void verifyNotRevoked(String path, ToIntBiFunction<String, String> checkWithRevocation) {
+        MacOsRevocationPolicy.verify(path, checkWithRevocation.applyAsInt(path, CODE_REQUIREMENT));
     }
 
     // macOS paths are always '/'-separated, whatever platform runs the tests. Null above /.

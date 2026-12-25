@@ -34,6 +34,7 @@ class MacOsNativeIntegrationTest {
 
         assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyLocation(path, MacOsNative::status, owners));
         assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifySignature(path, MacOsNative::checkCodeSignature));
+        assertDoesNotThrow(() -> MacOsNativeLibraryLoader.verifyNotRevoked(path, MacOsNative::checkCodeSignatureRevocation));
     }
 
     @Test

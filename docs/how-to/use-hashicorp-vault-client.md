@@ -52,7 +52,8 @@ var vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(t
 ```
 
 `fromEnvironment` protects `VAULT_TOKEN` with the protector you pass. Given null, it ignores
-`VAULT_TOKEN`. Change what it read with `toBuilder()`.
+`VAULT_TOKEN`. Change what it read with `toBuilder()`. If the ring retires keys, pass it as well; see
+[Keep the token current as the ring rotates](#keep-the-token-current-as-the-ring-rotates).
 
 Close the client when you're done with it, to release its connections.
 
@@ -88,6 +89,23 @@ For a token you already hold, `vault.setToken(token)` protects it and keeps only
 It takes any `CharSequence`: pass `CharBuffer.wrap(chars)` to keep the token out of `String`, and
 clear the array afterwards. To log in, renew and replace tokens on your own schedule, implement
 `VaultTokenProvider`; the client asks it for a protected token on every request.
+
+### Keep the token current as the ring rotates
+
+A protected token is encrypted under the ring's key of the moment. A ring with ephemeral keys
+retires each key (about 48 hours after it was made, by default), and a token still under it stops
+decrypting: every request then fails with `IllegalStateException`. The client has no ring, so give
+the token yours:
+
+```java
+VaultClientOptions.fromEnvironment(tokenProtector, keyRing);        // VAULT_TOKEN
+StaticVaultToken.protect(tokenProtector, keyRing, token);           // a token you hold
+vault.setToken(login.auth().clientToken().keepCurrent(tokenProtector, keyRing)); // a login's
+```
+
+Each has the token encrypted again under every new key, before the old one can retire.
+`HashiCorpVaultSecretCacheImpl` does this itself for a `StaticVaultToken`. Your own
+`VaultTokenProvider` must protect its token again as the ring rotates, or on each request.
 
 These are the same token types `HashiCorpVaultSecretCacheImpl` takes. A protected token only works
 for the protector it was protected with, though, and the cache's purpose
@@ -243,8 +261,8 @@ Four things the generated methods do for you, each of which the .NET client does
 - **A KV version 1 path can't start with `sys`, `auth` or `identity` either.** It goes straight
   after the mount path, and Vault decodes the escaped `/` in it: if the mount path `admin` is really
   a namespace, the path `sys/policies/acl/x` reaches namespace `admin`'s `sys` API. The `kvV1*`
-  methods throw `IllegalArgumentException`; the secret cache treats such a name as missing, without
-  a request, and the pipeline writer refuses it when constructed. `allowReservedMountSegments`
+  methods and a secret cache lookup throw `IllegalArgumentException`, without a request, and the
+  pipeline writer refuses it when constructed. `allowReservedMountSegments`
   allows such a path too, for a KV version 1 engine whose secrets really are named that way.
 - **Mount paths are still trusted configuration.** The checks keep a mount path, and a KV
   version 1 path after it, from reaching Vault's own APIs, not from sending one engine's method to

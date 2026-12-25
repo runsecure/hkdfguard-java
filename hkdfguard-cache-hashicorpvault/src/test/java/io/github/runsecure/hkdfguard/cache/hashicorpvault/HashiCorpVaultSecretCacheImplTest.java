@@ -293,17 +293,18 @@ class HashiCorpVaultSecretCacheImplTest {
 
     /**
      * Security review L-09: a KV version 1 name goes straight after the mount path, so with a mount
-     * path that is really a namespace ("admin"), "sys/..." would read namespace admin's sys API.
+     * path that is really a namespace ("admin"), "sys/..." would read namespace admin's sys API. It
+     * fails, rather than reading as missing: a later source would then answer for it.
      */
     @Test
-    void kvVersion1_ANameStartingWithVaultsOwnApi_IsMissing_UnlessReservedSegmentsAreAllowed() {
+    void kvVersion1_ANameStartingWithVaultsOwnApi_Fails_UnlessReservedSegmentsAreAllowed() {
         var v1 = track(new FakeVault("admin", VaultKvVersion.V1, ""));
         var cache = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("admin"), null, null);
         v1.setData("sys/policies/acl/root", Map.of("value", "policy"));
         v1.setData("system/db", Map.of("value", "fine"));
 
         for (var name : List.of("sys/policies/acl/root", "SYS/policies/acl/root", "auth/token/lookup-self", "identity/entity#value"))
-            assertEquals(0, cache.decrypt(name, new byte[16]), name);
+            assertThrows(IllegalArgumentException.class, () -> cache.decrypt(name, new byte[16]), name);
         assertEquals(List.of(), v1.reads());
         // Only the first segment, and only the whole segment.
         assertEquals("fine", decryptString(cache, "system/db"));
@@ -1139,6 +1140,41 @@ class HashiCorpVaultSecretCacheImplTest {
         assertFalse(held.contains(FakeVault.TOKEN));
         var revealed = new char[64];
         assertEquals(FakeVault.TOKEN, new String(revealed, 0, protector.decrypt(held, revealed)));
+    }
+
+    @Test
+    void aStaticToken_OutlivesTheKeyItWasProtectedUnder() {
+        var ring = track(new RetiringRing());
+        var protector = ring.createProtector(TOKEN_PURPOSE);
+        // Protected without the ring: the cache keeps it current.
+        var cache = track(new HashiCorpVaultSecretCacheImpl(vault.address(), StaticVaultToken.protect(protector, FakeVault.TOKEN), protector, ring,
+                options().build(), null));
+        vault.set("a", "1");
+        vault.set("b", "2");
+        assertEquals("1", decryptString(cache, "a"));
+
+        for (var i = 0; i < 2; i++) {
+            ring.rotate();
+            ring.retireSuperseded();
+        }
+
+        assertEquals("2", decryptString(cache, "b"));
+    }
+
+    @Test
+    void anotherProvidersToken_UnderARetiredKey_IsRefused_NamingTheCause() {
+        var ring = track(new RetiringRing());
+        var protector = ring.createProtector(TOKEN_PURPOSE);
+        var token = protector.encrypt(FakeVault.TOKEN);
+        var cache = track(new HashiCorpVaultSecretCacheImpl(vault.address(), () -> CompletableFuture.completedFuture(token), protector, ring,
+                options().build(), null));
+        ring.rotate();
+        ring.retireSuperseded();
+
+        var e = assertThrows(IllegalStateException.class, () -> cache.decrypt("item", new byte[16]));
+
+        assertTrue(e.getMessage().contains("no longer holds"), e.getMessage());
+        assertEquals(List.of(), vault.reads());
     }
 
     private static void awaitQuietly(CountDownLatch latch) {

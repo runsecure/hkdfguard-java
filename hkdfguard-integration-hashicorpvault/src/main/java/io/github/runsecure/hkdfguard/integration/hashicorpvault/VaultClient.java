@@ -244,7 +244,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * token, protected by the client's token protector: for {@link #setToken(VaultTokenProvider)} or
      * {@link VaultRequestOptions#token()}. token is read-only, so it isn't cleared here: pass a
      * {@code CharBuffer.wrap(char[])} to keep the token out of String, and clear the array once this
-     * returns.
+     * returns. With a ring that retires keys, call {@link StaticVaultToken#keepCurrent} on the result, or
+     * it stops decrypting when the key it was protected under retires.
      *
      * @throws IllegalArgumentException token is empty, or isn't printable ASCII without spaces
      */
@@ -1145,6 +1146,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * and an exception is logged, and travels, further than a request does. Null for null.
      */
     static URI forException(URI uri) {
+        if (uri != null && uri.getRawUserInfo() != null)
+            uri = withoutUserInfo(uri);
         var query = uri == null ? null : uri.getRawQuery();
         if (query == null || query.isEmpty())
             return uri;
@@ -1170,13 +1173,28 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         }
     }
 
+    // uri's authority without its user info, which a redirect's Location can hold: a password there
+    // must not reach a log or an exception.
+    private static String hostAndPort(URI uri) {
+        var authority = uri.getRawAuthority();
+        return authority == null ? "" : authority.substring(authority.lastIndexOf('@') + 1);
+    }
+
+    // uri, which has user info, without it.
+    private static URI withoutUserInfo(URI uri) {
+        var text = uri.toString();
+        var authority = uri.getRawAuthority();
+        var start = text.indexOf("//") + 2;
+        return URI.create(text.substring(0, start) + hostAndPort(uri) + text.substring(start + authority.length()));
+    }
+
     // uri's scheme, host and port: where it goes, without the path.
     private static String origin(URI uri) {
-        return uri.getScheme() + "://" + uri.getRawAuthority();
+        return uri.getScheme() + "://" + hostAndPort(uri);
     }
 
     private static String withoutQuery(URI uri) {
-        return uri.getScheme() + "://" + uri.getRawAuthority() + (uri.getRawPath() == null ? "" : uri.getRawPath());
+        return uri.getScheme() + "://" + hostAndPort(uri) + (uri.getRawPath() == null ? "" : uri.getRawPath());
     }
 
     private static CancellationException cancelled() {
