@@ -473,14 +473,15 @@ class VaultHttpTest {
         "{\"errors\":[\"permission denied\",\"2\"]}|permission denied;2",
         "{\"errors\":[1, {\"a\":true}]}|1;{\"a\":true}",
         "{\"errors\":[]}|''",
-        "{\"data\":null}|''"})
+        "{\"request_id\":\"x\",\"data\":{\"data\":null,\"metadata\":{\"version\":2}}}|''"})
     void readErrors_ReadsVaultsErrorList(String body, String expected) {
         var bytes = body.getBytes(StandardCharsets.UTF_8);
         assertEquals(expected.isEmpty() ? List.of() : List.of(expected.split(";")), VaultHttp.readErrors(bytes, bytes.length));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"{\"errors\":\"one\"}", "[\"x\"]", "<html>Bad gateway</html>", "", "{\"errors\":[]} trailing", "{\"errors\":["})
+    @ValueSource(strings = {"{\"errors\":\"one\"}", "[\"x\"]", "<html>Bad gateway</html>", "", "{\"errors\":[]} trailing", "{\"errors\":[",
+        "{}", "{\"message\":\"not found\"}", "{\"data\":null}", "{\"data\":{}}", "{\"data\":{\"metadata\":null}}", "{\"data\":{\"metadata\":[]}}", "{\"metadata\":{}}"})
     void readErrors_IsNullForAnythingButVaultsJson(String body) {
         var bytes = body.getBytes(StandardCharsets.UTF_8);
         assertNull(VaultHttp.readErrors(bytes, bytes.length));

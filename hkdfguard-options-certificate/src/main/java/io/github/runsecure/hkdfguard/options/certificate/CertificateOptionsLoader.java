@@ -56,6 +56,9 @@ import org.slf4j.LoggerFactory;
  * Pkcs12Policy). That iteration minimum is what OpenSSL writes by default: it refuses a weakened
  * file, and is no substitute for a long, random password.</li>
  * </ul>
+ * A PEM certificate file - {@code File.Path} or {@code Linux.CertificateFile} - that also holds a
+ * private key is refused: the key belongs in its own file or provider.
+ * <p>
  * <b>Where files are read from.</b> Every file - a certificate, a key, a PKCS#12 file, a Linux
  * provider's certificate - is read through {@link TrustedFile}: only from where no one but the
  * operating system's administrators and the loader's {@link KeyFileTrust} could have written or
@@ -430,7 +433,7 @@ public final class CertificateOptionsLoader {
     private LoadedCertificate fromProvider(LinuxOpenSslProviderOptions linux, boolean requirePrivateKey) {
         if (requirePrivateKey)
             throw new UnsupportedOperationException("An OpenSSL provider's key can't be opened from Java.");
-        var certificates = certificates(readFile(linux.getCertificateFile()), linux.getCertificateFile());
+        var certificates = certificateFile(linux.getCertificateFile(), "Linux.CertificateFile");
         return new LoadedCertificate(certificates.get(0), certificates, null);
     }
 
@@ -438,7 +441,7 @@ public final class CertificateOptionsLoader {
         if (file.getFormat() == CertificateFileFormat.PKCS12)
             return fromPkcs12(file.getPath(), requirePrivateKey, password);
 
-        var certificates = certificates(readFile(file.getPath()), file.getPath());
+        var certificates = certificateFile(file.getPath(), "File.Path");
         if (!requirePrivateKey)
             return new LoadedCertificate(certificates.get(0), certificates, null);
 
@@ -514,7 +517,21 @@ public final class CertificateOptionsLoader {
         return certificates;
     }
 
-    // Every certificate of a PEM (or DER) file, in order.
+    // Every certificate of the PEM (or DER) file setting names, in order. A file that also holds a
+    // private key - a combined certificate-and-key PEM - is refused: that key would sit, unnoticed,
+    // where only a certificate is expected and readable. The bytes read are zeroed either way.
+    private List<X509Certificate> certificateFile(String path, String setting) {
+        var contents = readFile(path);
+        try {
+            if (PemKeys.holdsPrivateKey(contents))
+                throw new CryptographicException(setting + " holds a private key. Give the certificate alone there, and the key in its own file or provider.");
+            return certificates(contents, path);
+        } finally {
+            ArrayUtility.zeroMemory(contents);
+        }
+    }
+
+    // Every certificate of a PEM (or DER) file's contents, in order.
     private static List<X509Certificate> certificates(byte[] contents, String path) {
         try {
             var certificates = new ArrayList<X509Certificate>();

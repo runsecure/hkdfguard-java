@@ -5,6 +5,8 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -13,7 +15,7 @@ import java.util.List;
 
 /**
  * Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load
- * - and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian
+ * - its DT_RPATH and DT_RUNPATH search paths, and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian
  * ELF file (x86-64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path,
  * the dynamic segment and its string table are read, each bounded. Anything malformed is refused:
  * the caller is deciding whether to trust what the file pulled into the process. A port of the .NET
@@ -37,6 +39,8 @@ final class ElfDependencies {
     private static final long DT_NEEDED = 1;
     private static final long DT_STRTAB = 5;
     private static final long DT_STRSZ = 10;
+    private static final long DT_RPATH = 15;
+    private static final long DT_RUNPATH = 29;
 
     /** Reads exactly {@code count} bytes at {@code offset}, or returns null if the file is shorter. */
     @FunctionalInterface
@@ -45,6 +49,13 @@ final class ElfDependencies {
     }
 
     private record Load(long virtualAddress, long fileSize, long offset) {
+    }
+
+    /** An ELF object's library search paths, as written in it; each null if it has none. */
+    record SearchPaths(String rpath, String runpath) {
+    }
+
+    private record Dynamic(List<String> needed, SearchPaths searchPaths) {
     }
 
     /** The program header table, little-endian, and the size and number of its entries. */
@@ -68,6 +79,16 @@ final class ElfDependencies {
      */
     static List<String> readNeeded(String path) {
         return parseFile(path, read -> readNeeded(path, read));
+    }
+
+    /**
+     * The DT_RPATH and DT_RUNPATH of the ELF file at {@code path}, each null if it has none.
+     *
+     * @throws SecurityException    the file is not a well-formed 64-bit little-endian ELF object
+     * @throws UncheckedIOException the file could not be read
+     */
+    static SearchPaths readSearchPaths(String path) {
+        return parseFile(path, read -> readSearchPaths(path, read));
     }
 
     /**
@@ -105,6 +126,20 @@ final class ElfDependencies {
      * @param read reads exactly count bytes at offset, or returns null if the file is shorter
      */
     static List<String> readNeeded(String path, RangeReader read) {
+        return readDynamic(path, read).needed();
+    }
+
+    /**
+     * @param path the file's name, for messages
+     * @param read reads exactly count bytes at offset, or returns null if the file is shorter
+     */
+    static SearchPaths readSearchPaths(String path, RangeReader read) {
+        return readDynamic(path, read).searchPaths();
+    }
+
+    // The dynamic segment's DT_NEEDED names, in file order, and its DT_RPATH and DT_RUNPATH.
+    private static Dynamic readDynamic(String path, RangeReader read) {
+        var none = new Dynamic(List.of(), new SearchPaths(null, null));
         var headers = readProgramHeaders(path, read);
         var programHeaders = headers.table();
         var programHeaderSize = headers.entrySize();
@@ -128,11 +163,13 @@ final class ElfDependencies {
         }
 
         if (dynamicOffset < 0)
-            return List.of();
+            return none;
 
         var neededOffsets = new ArrayList<Long>();
         Long stringTableAddress = null;
         Long stringTableSize = null;
+        Long rpathOffset = null;
+        Long runpathOffset = null;
         var entriesBytes = read(path, read, dynamicOffset, dynamicSize - dynamicSize % DYNAMIC_ENTRY_SIZE, "dynamic segment");
         var entries = littleEndian(entriesBytes);
         for (var at = 0; at + DYNAMIC_ENTRY_SIZE <= entriesBytes.length; at += DYNAMIC_ENTRY_SIZE) {
@@ -146,12 +183,16 @@ final class ElfDependencies {
                 stringTableAddress = value;
             else if (tag == DT_STRSZ)
                 stringTableSize = value;
+            else if (tag == DT_RPATH)
+                rpathOffset = value;
+            else if (tag == DT_RUNPATH)
+                runpathOffset = value;
         }
 
-        if (neededOffsets.isEmpty())
-            return List.of();
+        if (neededOffsets.isEmpty() && rpathOffset == null && runpathOffset == null)
+            return none;
         if (stringTableAddress == null || stringTableSize == null)
-            throw malformed(path, "it names dependencies but has no string table");
+            throw malformed(path, "it names dependencies or search paths but has no string table");
 
         // DT_STRTAB is a virtual address; the PT_LOAD segment containing it maps it to the file.
         // Addresses and sizes are unsigned 64-bit values.
@@ -170,23 +211,38 @@ final class ElfDependencies {
 
         var strings = read(path, read, stringsOffset, toSize(path, stringTableSize, "string table"), "string table");
         var names = new ArrayList<String>(neededOffsets.size());
-        for (long offset : neededOffsets) {
-            var end = -1;
-            if (Long.compareUnsigned(offset, strings.length) < 0) {
-                for (var i = (int) offset; i < strings.length; i++) {
-                    if (strings[i] == 0) {
-                        end = i;
-                        break;
-                    }
+        for (long offset : neededOffsets)
+            names.add(string(path, strings, offset, "a dependency name"));
+
+        return new Dynamic(List.copyOf(names), new SearchPaths(
+                rpathOffset == null ? null : string(path, strings, rpathOffset, "its DT_RPATH"),
+                runpathOffset == null ? null : string(path, strings, runpathOffset, "its DT_RUNPATH")));
+    }
+
+    // The NUL-terminated string at offset, an unsigned 64-bit value, in the string table.
+    private static String string(String path, byte[] strings, long offset, String what) {
+        var end = -1;
+        if (Long.compareUnsigned(offset, strings.length) < 0) {
+            for (var i = (int) offset; i < strings.length; i++) {
+                if (strings[i] == 0) {
+                    end = i;
+                    break;
                 }
             }
-            if (end < 0)
-                throw malformed(path, "a dependency name runs past its string table");
-
-            names.add(new String(strings, (int) offset, end - (int) offset, StandardCharsets.UTF_8));
         }
+        if (end < 0)
+            throw malformed(path, what + " runs past its string table");
 
-        return List.copyOf(names);
+        // Strictly: a lossy decoding would name some other file or folder than the linker reads.
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(strings, (int) offset, end - (int) offset))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw malformed(path, what + " isn't valid UTF-8");
+        }
     }
 
     /**

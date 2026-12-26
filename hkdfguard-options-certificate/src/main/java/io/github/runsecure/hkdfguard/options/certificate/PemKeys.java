@@ -151,6 +151,11 @@ final class PemKeys {
     private static final byte[] DASHES = "-----".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] PRIVATE_KEY = "PRIVATE KEY".getBytes(StandardCharsets.US_ASCII);
 
+    /** Whether any PEM block in {@code pem} is a private key: its label ends in "PRIVATE KEY". */
+    static boolean holdsPrivateKey(byte[] pem) {
+        return privateKeyBlocks(pem) > 0;
+    }
+
     // How many PEM blocks in pem are a private key of any kind - PRIVATE KEY, ENCRYPTED PRIVATE KEY,
     // RSA PRIVATE KEY, EC PRIVATE KEY... - by their BEGIN lines' labels, without decoding any.
     private static int privateKeyBlocks(byte[] pem) {

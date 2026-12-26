@@ -464,7 +464,8 @@ its certificate's. Before the JDK opens it - the JDK accepts whatever the file's
 file is held to the rules an encrypted PEM key is: it must carry a MAC over SHA-224/256/384/512
 (the PKCS#12 MAC, or PBMAC1), since the MAC is all that ties its certificates to its password; its
 key, and its certificates where they are encrypted, must be under PBES2 - PBKDF2 with an HMAC-SHA2,
-then AES-128 or AES-256; and every iteration count and salt must be in the range below. OpenSSL 3,
+then AES-128 or AES-256; and every iteration count and salt must be in the range below. A key in the
+clear (a keyBag) is refused, whether or not a key is required. OpenSSL 3,
 `keytool` and a Windows export with "AES256-SHA256" write such a file. OpenSSL 1.x's defaults and a
 Windows "TripleDES-SHA1" export (triple DES, 40-bit RC2, a SHA-1 MAC) don't, and a file written with
 BER's indefinite lengths can't be checked; both are refused, with the fix: export it again with
@@ -479,7 +480,9 @@ the password is used: re-encrypt such a key with
 `openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. The 2,048 minimum is what OpenSSL
 writes unless told otherwise (`-iter`): it refuses a file weakened on purpose, where one iteration
 used to pass as "encrypted", and is no substitute for a long, random password. Both must be PKCS#8: convert a PKCS#1 ("RSA PRIVATE KEY") or SEC1 key with
-`openssl pkcs8 -topk8`. The key must be the certificate's. The key file is read as bytes, never a
+`openssl pkcs8 -topk8`. The key must be the certificate's. A certificate file - `path`, or a Linux
+provider's `certificateFile` - that also holds a private key (any `PRIVATE KEY` PEM block) is
+refused with a `CryptographicException`: give the certificate alone there, and the key in its own file. The key file is read as bytes, never a
 String, and the DER and the PBE key are zeroed; the JDK's own copies, inside the key object, can't
 be. .NET re-imports a PEM key on Windows so SChannel can present it as a TLS server's; JSSE signs
 with any JDK key, so the Java loader doesn't. No third-party library is needed.
@@ -603,8 +606,9 @@ Installed locations:
 
 On **Windows**, after the location, ACL, signer and PE checks have all passed, a second
 Authenticode verification checks every certificate in the signer's chain for revocation, once per
-process, and may fetch revocation information over the network. Only a definite "revoked" refuses
-the load; if revocation servers can't be reached, or give no answer, the library loads, so a host
+process, and may fetch revocation information over the network. Only a definite "revoked", or a
+certificate this machine explicitly distrusts (one in an Untrusted Certificates store), refuses the
+load; if revocation servers can't be reached, or give no answer, the library loads, so a host
 with no network still starts. On a host whose network silently drops traffic rather than refusing
 it, the first load can stall once until the revocation lookup times out.
 
@@ -667,6 +671,14 @@ enforces. Before loading, it requires all of the following:
   service's environment: whatever `LD_PRELOAD` or `LD_AUDIT` loads runs when the process starts,
   before the check, and can hide from it. Protect the service's environment (its unit file,
   container spec or launch configuration) as carefully as its binaries.
+- The executable's own `DT_RPATH` is checked, unless it also has a `DT_RUNPATH`, which makes the
+  linker ignore it. The linker searches it for the dependencies of whatever `dlopen` loads, before
+  `LD_LIBRARY_PATH`, so every directory on it must pass the same path checks; `$ORIGIN` is the
+  executable's directory, and an empty or relative entry or any other token is refused.
+  **The JDK's `java` launcher has one**, `$ORIGIN:$ORIGIN/../lib`, so the JDK's `bin` and `lib`, and
+  every directory above them, must be owned by root and writable by no one else. A distribution's
+  package and the `eclipse-temurin` image are. A JDK unpacked in a user's home (SDKMAN, an IDE's, a
+  CI tool cache) isn't, and the library doesn't load under it: install the JDK as root.
 - The process's own dynamic linker (its `PT_INTERP`, which must pass the same ownership checks) is
   asked in list mode (`ld.so --list`, what `ldd` uses), under the `LD_LIBRARY_PATH` and
   `LD_PRELOAD` the process started with and nothing else, where it would find every library
@@ -675,11 +687,11 @@ enforces. Before loading, it requires all of the following:
   the load. Preloaded objects are listed too, including ones `LD_PRELOAD` names without a path.
 
 On macOS the loader also refuses while `DYLD_INSERT_LIBRARIES`, `DYLD_FRAMEWORK_PATH`,
-`DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH` or `DYLD_IMAGE_SUFFIX` is set: each
-makes dyld inject code or substitute a library the native library calls with every DEK and
-plaintext.
-`DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` may be set, but dyld looks in their
-directories, by file name, for the libraries the native library uses, so every directory they name
+`DYLD_VERSIONED_LIBRARY_PATH`, `DYLD_VERSIONED_FRAMEWORK_PATH`, `DYLD_IMAGE_SUFFIX`,
+`DYLD_FALLBACK_LIBRARY_PATH` or `DYLD_FALLBACK_FRAMEWORK_PATH` is set: each makes dyld inject code or
+substitute a library the native library calls with every DEK and plaintext.
+`DYLD_LIBRARY_PATH` may be set, but dyld looks in its
+directories, by file name, for the libraries the native library uses, so every directory it names
 must be as well protected as the install: an absolute path with no `.` or `..` component and no
 symbolic link, with it and every directory above it passing the ownership and write checks the
 install's own path must pass - owned by root, or by the current user when the per-user install is
@@ -1368,7 +1380,9 @@ be https - plain http is accepted only when the options set `allowLoopbackHttp`,
 loopback IP address such as `127.0.0.1`, never a name such as `localhost` - and the cache's own
 client follows no redirects, which would carry the token elsewhere; a client you supply that follows redirects is refused unless `allowRedirects` is
 set. A private CA or a client certificate is set with `tls`, the same `VaultTlsOptions` the
-pipeline writer takes. A failure that isn't "not found" throws `VaultRequestException` with Vault's status and
+pipeline writer takes. "Not found" is Vault's own 404 alone: an empty `errors` list, or the
+`data.metadata` of a secret whose latest version is deleted. A 404 with any other body (`{}`, a
+proxy's page, anything over 64 KiB) is a failure. A failure throws `VaultRequestException` with Vault's status and
 errors, never the token. Transient failures (no answer, a timed-out attempt, 429, a 5xx other than
 501) are retried `retryCount` times (3-10), backing off from `retryDelay` up to 10 seconds plus a
 random 0-100 ms.
@@ -1612,6 +1626,26 @@ This repository keeps no separate release notes; this section is the list of bre
   lacks Vault's envelope - an object at `data.metadata` for KV version 2, at `data` for version 1 -
   with an `InvalidSecretDataException`. It used to read as a missing secret, so a collection went on
   to its next source. `SecretJsonBody.captureKeys` takes such a required object too.
+- A 404 means a missing secret only when its body is Vault's: `{"errors":[]}`, or one without
+  `errors` that has an object at `data.metadata`. Any other - `{}`, `{"message":"not found"}`, a
+  body over 64 KiB - used to read as missing too, and now fails with a `VaultRequestException`.
+- `VaultTlsOptions` refuses a PKCS#12 trust store or client key store its password doesn't protect:
+  one with no MAC, or with a private key in the clear. JKS stores are unaffected.
+
+**Certificates**
+
+- `CertificateOptionsLoader` refuses a PEM certificate file that also holds a private key. Split a
+  combined certificate-and-key file in two. It also refuses a PKCS#12 file with a private key in the
+  clear, which the JDK passes over: export it again with the key encrypted, or without it.
+
+**Loading the native library**
+
+- **Linux: the `java` launcher's `DT_RPATH` is checked**, so a JDK installed where anyone but root
+  can write no longer loads the library. Install it as root (see [Native access](#native-access)).
+- macOS: `DYLD_FALLBACK_LIBRARY_PATH` and `DYLD_FALLBACK_FRAMEWORK_PATH` refuse the load whenever
+  they are set.
+- Windows: a signer's certificate the revocation provider reports revoked (`CRYPT_E_REVOKED`), or
+  this machine explicitly distrusts (`TRUST_E_EXPLICIT_DISTRUST`), refuses the load.
 
 **Telemetry**
 

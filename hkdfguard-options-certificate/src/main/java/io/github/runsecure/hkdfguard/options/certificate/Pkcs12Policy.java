@@ -16,7 +16,8 @@ import java.util.Set;
  * password: without one, whoever can write the file can put other certificates in it.</li>
  * <li>Every private key, and every encrypted set of certificates, must be encrypted under PBES2:
  * PBKDF2 with HMAC-SHA224/256/384/512, then AES-128 or AES-256 in CBC mode. Certificates that
- * aren't encrypted are accepted: they are public, and the MAC covers them.</li>
+ * aren't encrypted are accepted: they are public, and the MAC covers them. A private key in the clear
+ * (a keyBag, nested in a safeContentsBag or not) is refused, though the JDK would pass it over.</li>
  * <li>A PBMAC1 MAC must say how long its key is (RFC 9579 requires it), and that must be from its
  * HMAC's output length to 64 bytes: a shorter key would let whoever can write the file find a MAC
  * that passes by trying every key, without the password.</li>
@@ -36,7 +37,12 @@ final class Pkcs12Policy {
 
     private static final String DATA = "1.2.840.113549.1.7.1";
     private static final String ENCRYPTED_DATA = "1.2.840.113549.1.7.6";
+    private static final String KEY_BAG = "1.2.840.113549.1.12.10.1.1";
     private static final String SHROUDED_KEY_BAG = "1.2.840.113549.1.12.10.1.2";
+    private static final String SAFE_CONTENTS_BAG = "1.2.840.113549.1.12.10.1.6";
+    // How deep safeContentsBags may nest: real files don't nest them at all, and a deeper one is
+    // refused rather than read without bound.
+    private static final int MAX_NESTING = 8;
     private static final String PBES2 = "1.2.840.113549.1.5.13";
     private static final String PBKDF2 = "1.2.840.113549.1.5.12";
     private static final String PBMAC1 = "1.2.840.113549.1.5.14";
@@ -108,19 +114,35 @@ final class Pkcs12Policy {
             var contentInfo = sequence(item);
             var type = oid(contentInfo.get(0));
             if (type.equals(DATA)) {
-                // SafeContents ::= SEQUENCE OF SafeBag { bagId, [0] bagValue, attributes OPTIONAL }
-                for (var bag : sequence(inner(explicit(contentInfo.get(1))))) {
-                    var safeBag = sequence(bag);
-                    // EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm, encryptedData }
-                    if (oid(safeBag.get(0)).equals(SHROUDED_KEY_BAG))
-                        checkPbes2(sequence(sequence(explicit(safeBag.get(1))).get(0)), "a private key", path);
-                }
+                checkSafeContents(inner(explicit(contentInfo.get(1))), path, 0);
             } else if (type.equals(ENCRYPTED_DATA)) {
                 // EncryptedData ::= SEQUENCE { version, EncryptedContentInfo { contentType, contentEncryptionAlgorithm, [0] content } }
                 var encryptedContentInfo = sequence(sequence(explicit(contentInfo.get(1))).get(1));
                 checkPbes2(sequence(encryptedContentInfo.get(1)), "its certificates", path);
             } else {
                 throw refused(path, "it holds " + type + " content, which isn't protected by its password");
+            }
+        }
+    }
+
+    // SafeContents ::= SEQUENCE OF SafeBag { bagId, [0] bagValue, attributes OPTIONAL }. A
+    // safeContentsBag's value is itself a SafeContents, held to the same rules: whether the JDK
+    // honours a key nested there or not, the file's password must protect it.
+    private static void checkSafeContents(Der.Value safeContents, String path, int depth) {
+        for (var bag : sequence(safeContents)) {
+            var safeBag = sequence(bag);
+            switch (oid(safeBag.get(0))) {
+                case KEY_BAG -> throw refused(path, "it holds a private key in the clear (a keyBag), not encrypted under its password");
+                // EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm, encryptedData }
+                case SHROUDED_KEY_BAG -> checkPbes2(sequence(sequence(explicit(safeBag.get(1))).get(0)), "a private key", path);
+                case SAFE_CONTENTS_BAG -> {
+                    if (depth >= MAX_NESTING)
+                        throw refused(path, "its bags are nested too deeply to check");
+                    checkSafeContents(explicit(safeBag.get(1)), path, depth + 1);
+                }
+                default -> {
+                    // Certificates and CRLs are public.
+                }
             }
         }
     }

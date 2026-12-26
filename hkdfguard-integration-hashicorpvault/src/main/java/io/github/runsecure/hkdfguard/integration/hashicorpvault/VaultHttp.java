@@ -733,9 +733,12 @@ public final class VaultHttp {
 
     /**
      * The errors Vault listed in an error response body[0, length): its "errors" array, a string as
-     * its text and anything else as its JSON text; empty if the body is a JSON object without
-     * errors; null if it isn't Vault's JSON - a proxy's page, say. An error response holds no
-     * secret, so its errors may become Strings.
+     * its text and anything else as its JSON text. A body without "errors" is Vault's only as the
+     * answer for a KV version 2 secret whose latest version is deleted, with an object at
+     * data.metadata: it has none, so the list is empty. Null for anything else, which isn't Vault's
+     * answer - a proxy's page, {} or {"message":"not found"}, say - so that a 404 means a missing
+     * secret only when Vault says so. An error response holds no secret, so its errors may become
+     * Strings.
      */
     public static List<String> readErrors(byte[] body, int length) {
         var reader = new JsonReader(body, length);
@@ -743,7 +746,7 @@ public final class VaultHttp {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
                 return null;
 
-            List<String> found = List.of();
+            List<String> found = null;
             while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
                 var isErrors = reader.valueTextEquals("errors");
                 reader.read();
@@ -768,7 +771,9 @@ public final class VaultHttp {
             }
 
             // Anything after the object makes it not JSON.
-            return reader.read() ? null : found;
+            if (reader.read())
+                return null;
+            return found == null && JsonReader.hasObject(body, length, List.of("data", "metadata")) ? List.of() : found;
         } catch (JsonReader.Malformed e) {
             return null;
         }

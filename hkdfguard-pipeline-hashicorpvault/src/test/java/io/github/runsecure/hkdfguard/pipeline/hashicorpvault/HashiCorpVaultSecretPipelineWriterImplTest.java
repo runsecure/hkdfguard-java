@@ -138,6 +138,17 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"message\":\"not found\"}", "{\"data\":null}", "{\"data\":{\"metadata\":null}}", "[]", "", "<html>Not Found</html>"})
+    void a404ThatIsNotVaults_FailsThePull_AndIsNotAMissingSecret(String body) {
+        for (var answer : List.of(body, "{\"errors\":[]}" + " ".repeat(64 * 1024))) {
+            vault.answer = new Answer(404, answer);
+            try (var writer = create(protector, List.of("item"), null)) {
+                assertEquals(404, assertPullFails(VaultRequestException.class, writer).statusCode());
+            }
+        }
+    }
+
     /**
      * Security review I-14: an error response is judged by its status, whatever its size - a proxy's
      * large error page fails as that status, and is retried, not refused as invalid secret data.

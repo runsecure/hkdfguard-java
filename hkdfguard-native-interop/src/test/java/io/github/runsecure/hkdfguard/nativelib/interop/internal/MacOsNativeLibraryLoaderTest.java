@@ -555,14 +555,15 @@ class MacOsNativeLibraryLoaderTest {
     @ParameterizedTest
     @CsvSource(nullValues = "NULL", value = {
             "DYLD_LIBRARY_PATH,NULL", "DYLD_LIBRARY_PATH,''", "DYLD_LIBRARY_PATH,/opt/lib:/usr/local/lib", "DYLD_LIBRARY_PATH,/opt/lib/::/usr//local/lib",
-            "DYLD_LIBRARY_PATH,/", "DYLD_FALLBACK_LIBRARY_PATH,/usr/local/lib:/opt/lib"})
+            "DYLD_LIBRARY_PATH,/"})
     void refuseShadowing_AllowsLoading_WhenEverySearchDirectoryIsProtectedAndHoldsNoLibraryOfThatName(String variable, String searchPath) {
         assertDoesNotThrow(() -> shadowing(variable, searchPath));
     }
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX"})
+            "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX",
+            "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH"})
     void refuseShadowing_Refuses_WhenADyldVariableThatInjectsOrSubstitutesCodeIsSet(String variable) {
         var ex = assertThrows(SecurityException.class, () -> shadowing(variable, "/tmp/inject.dylib"));
 
@@ -576,7 +577,6 @@ class MacOsNativeLibraryLoaderTest {
     @CsvSource({
             "DYLD_LIBRARY_PATH,/opt/lib,/opt/lib/libhkdfguard.dylib",
             "DYLD_LIBRARY_PATH,/usr/local/lib:/opt/lib/,/opt/lib/libhkdfguard.dylib", // any entry; a trailing slash is fine
-            "DYLD_FALLBACK_LIBRARY_PATH,/opt/lib,/opt/lib/libhkdfguard.dylib",
     })
     void refuseShadowing_Refuses_WhenASearchDirectoryHoldsALibraryOfTheSameName(String variable, String searchPath, String decoy) {
         var fs = withSearchDirectories();
@@ -588,9 +588,9 @@ class MacOsNativeLibraryLoaderTest {
         assertTrue(ex.getMessage().contains(variable), ex.getMessage());
     }
 
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"})
-    void refuseShadowing_Refuses_ASearchDirectoryAnotherUserCanWrite(String variable) {
+    @Test
+    void refuseShadowing_Refuses_ASearchDirectoryAnotherUserCanWrite() {
+        var variable = "DYLD_LIBRARY_PATH";
         // dyld looks in these directories for the libraries the native library uses, by leaf name.
         var userOwned = withSearchDirectories();
         userOwned.put("/opt/homebrew", dir(USER, ADMIN, MODE_755));
@@ -666,9 +666,8 @@ class MacOsNativeLibraryLoaderTest {
         }, path -> true, path -> null, SYSTEM_OWNERS);
 
         var expected = new ArrayList<>(MacOsNativeLibraryLoader.REFUSED_DYLD_VARIABLES);
-        expected.addAll(MacOsNativeLibraryLoader.DYLD_SEARCH_PATH_VARIABLES);
+        expected.add("DYLD_LIBRARY_PATH");
         assertEquals(expected, asked);
-        assertEquals(List.of("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"), MacOsNativeLibraryLoader.DYLD_SEARCH_PATH_VARIABLES);
     }
 
     // --- The same file from the first check to the load ----------------------------------------

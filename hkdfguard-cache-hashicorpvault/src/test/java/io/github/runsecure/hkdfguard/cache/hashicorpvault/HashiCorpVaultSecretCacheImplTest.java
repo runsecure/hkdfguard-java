@@ -743,6 +743,25 @@ class HashiCorpVaultSecretCacheImplTest {
         assertEquals(0, cache.decrypt("item", new byte[16]));
     }
 
+    // Only Vault's own 404 is a missing secret, so a proxy's never sends a collection on to its next source.
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"message\":\"not found\"}", "{\"data\":null}", "{\"data\":{\"metadata\":null}}", "[]", "", "<html>Not Found</html>"})
+    void a404ThatIsNotVaults_Fails(String body) {
+        var cache = create();
+        vault.answer = new Answer(404, body);
+
+        var e = assertThrows(VaultRequestException.class, () -> cache.decrypt("item", new byte[16]));
+        assertEquals(404, e.statusCode());
+    }
+
+    @Test
+    void a404LongerThanVaultsAnswerCouldBe_Fails() {
+        var cache = create();
+        vault.answer = new Answer(404, "{\"errors\":[]}" + " ".repeat(64 * 1024));
+
+        assertEquals(404, assertThrows(VaultRequestException.class, () -> cache.decrypt("item", new byte[16])).statusCode());
+    }
+
     @Test
     void aDeletedLatestVersion_IsReportedMissing() {
         var cache = create();

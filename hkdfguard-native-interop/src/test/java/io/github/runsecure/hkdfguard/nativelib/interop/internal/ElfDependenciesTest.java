@@ -31,8 +31,18 @@ class ElfDependenciesTest {
 
     /** How a synthetic image departs from a well-formed one. */
     private record Options(boolean withDynamic, boolean withStringTable, Long stringTableAddressOverride, Long neededOffsetOverride,
-            int stringTableSizeAdjustment, boolean withStringTableSize) {
+            int stringTableSizeAdjustment, boolean withStringTableSize, int nameTag) {
         static final Options DEFAULT = new Options(true, true, null, null, 0, true);
+
+        Options(boolean withDynamic, boolean withStringTable, Long stringTableAddressOverride, Long neededOffsetOverride,
+                int stringTableSizeAdjustment, boolean withStringTableSize) {
+            this(withDynamic, withStringTable, stringTableAddressOverride, neededOffsetOverride, stringTableSizeAdjustment, withStringTableSize, 1);
+        }
+
+        /** The names are the entries of {@code tag} - 15 is DT_RPATH, 29 DT_RUNPATH - not DT_NEEDED's. */
+        static Options tagged(int tag) {
+            return new Options(true, true, null, null, 0, true, tag);
+        }
     }
 
     private static byte[] elf(String... needed) {
@@ -58,7 +68,7 @@ class ElfDependenciesTest {
 
         var dynamicEntries = new ArrayList<long[]>();
         for (var offset : offsets)
-            dynamicEntries.add(new long[] {1, offset});
+            dynamicEntries.add(new long[] {options.nameTag(), offset});
         var stringTableOffset = header + phdrs + (needed.length + 3) * 16;
         if (options.withStringTable()) {
             dynamicEntries.add(new long[] {5, options.stringTableAddressOverride() != null ? options.stringTableAddressOverride() : LOAD_ADDRESS + stringTableOffset});
@@ -104,6 +114,36 @@ class ElfDependenciesTest {
     private static List<String> parse(byte[] image) {
         return ElfDependencies.readNeeded("test.so",
                 (offset, count) -> offset + count <= image.length ? Arrays.copyOfRange(image, (int) offset, (int) offset + count) : null);
+    }
+
+    private static ElfDependencies.SearchPaths parseSearchPaths(byte[] image) {
+        return ElfDependencies.readSearchPaths("test",
+                (offset, count) -> offset + count <= image.length ? Arrays.copyOfRange(image, (int) offset, (int) offset + count) : null);
+    }
+
+    @Test
+    void readsTheSearchPaths_EachNullIfThereIsNone() {
+        assertEquals(new ElfDependencies.SearchPaths("$ORIGIN:$ORIGIN/../lib", null), parseSearchPaths(elf(Options.tagged(15), "$ORIGIN:$ORIGIN/../lib")));
+        assertEquals(new ElfDependencies.SearchPaths(null, "/opt/lib"), parseSearchPaths(elf(Options.tagged(29), "/opt/lib")));
+        assertEquals(new ElfDependencies.SearchPaths(null, null), parseSearchPaths(elf("libc.so.6")));
+        assertEquals(List.of(), parse(elf(Options.tagged(15), "/opt/lib")));
+    }
+
+    @Test
+    void aMalformedSearchPath_IsRefused() {
+        var pastTheTable = assertThrows(SecurityException.class,
+                () -> parseSearchPaths(elf(new Options(true, true, null, 999L, 0, true, 15), "/opt/lib")));
+        assertTrue(pastTheTable.getMessage().contains("its DT_RPATH runs past its string table"), pastTheTable.getMessage());
+
+        var noTable = assertThrows(SecurityException.class,
+                () -> parseSearchPaths(elf(new Options(true, false, null, null, 0, true, 15), "/opt/lib")));
+        assertTrue(noTable.getMessage().contains("no string table"), noTable.getMessage());
+
+        // Decoded loosely, it would name some other folder than the linker reads.
+        var image = elf(Options.tagged(15), "/opt/lib");
+        image[image.length - 2] = (byte) 0xFF;
+        var notUtf8 = assertThrows(SecurityException.class, () -> parseSearchPaths(image));
+        assertTrue(notUtf8.getMessage().contains("its DT_RPATH isn't valid UTF-8"), notUtf8.getMessage());
     }
 
     @Test

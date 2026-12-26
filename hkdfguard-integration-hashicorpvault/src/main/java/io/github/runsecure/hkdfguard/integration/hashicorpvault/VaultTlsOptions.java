@@ -212,7 +212,8 @@ public final class VaultTlsOptions {
     /**
      * A key store - PKCS#12 or JKS - of the CA certificates Vault's certificate must chain to, its
      * trusted-certificate entries; needs {@link #trustStorePassword()}. Can't be combined with the PEM
-     * CA certificates.
+     * CA certificates. A PKCS#12 file its password doesn't protect - one with no MAC, or with a
+     * private key in the clear - is refused.
      */
     public Path trustStoreFile() {
         return trustStoreFile;
@@ -226,6 +227,7 @@ public final class VaultTlsOptions {
     /**
      * A key store - PKCS#12 or JKS - holding the client certificate's private key and chain; needs
      * {@link #clientKeyStorePassword()}. Can't be combined with the PEM client certificate and key.
+     * A PKCS#12 file its password doesn't protect is refused, as for {@link #trustStoreFile()}.
      */
     public Path clientKeyStoreFile() {
         return clientKeyStoreFile;
@@ -462,7 +464,7 @@ public final class VaultTlsOptions {
         try {
             KeyStore store;
             try {
-                store = KeyStore.getInstance(file.toFile(), password);
+                store = loadKeyStore(file, password, what);
             } catch (IOException e) {
                 // A wrong password is reported as an IOException too.
                 throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': "
@@ -471,6 +473,35 @@ public final class VaultTlsOptions {
             return use.apply(store, password);
         } finally {
             ArrayUtility.zeroMemory(password);
+        }
+    }
+
+    private static final int JKS_MAGIC = 0xFEEDFEED;
+    private static final int JCEKS_MAGIC = 0xCECECECE;
+
+    // The store in file. KeyStore loads a PKCS#12 file with no MAC whatever the password, so what it
+    // holds is checked first (Pkcs12Protection), in the very bytes then loaded; they may hold a key
+    // in the clear, so are zeroed. A Java key store, known by its first four bytes, always carries a
+    // digest keyed by its password, which KeyStore checks.
+    private static KeyStore loadKeyStore(Path file, char[] password, String what) throws GeneralSecurityException, IOException {
+        var contents = Files.readAllBytes(file);
+        try {
+            var type = switch (contents.length < 4 ? 0 : ByteBuffer.wrap(contents).getInt()) {
+                case JKS_MAGIC -> "JKS";
+                case JCEKS_MAGIC -> "JCEKS";
+                default -> "PKCS12";
+            };
+            if (type.equals("PKCS12")) {
+                var reason = Pkcs12Protection.unprotected(contents);
+                if (reason != null)
+                    throw new IllegalArgumentException("Could not read the " + what + " '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH)
+                            + "': it isn't protected by its password: " + reason);
+            }
+            var store = KeyStore.getInstance(type);
+            store.load(new ByteArrayInputStream(contents), password);
+            return store;
+        } finally {
+            ArrayUtility.zeroMemory(contents);
         }
     }
 

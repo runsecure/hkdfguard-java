@@ -59,7 +59,11 @@ import java.util.Objects;
  * LD_AUDIT object must pass the same path checks, and none may be relative, empty (the working
  * directory) or use $ORIGIN-style substitutions. Both the environment the process started with
  * (/proc/self/environ, what the dynamic linker read) and the current one are checked; an unreadable
- * /proc/self/environ, or one of the three variables in it that isn't valid UTF-8, refuses the load.</li>
+ * /proc/self/environ, or one of the three variables in it that isn't valid UTF-8, refuses the load.
+ * So is the executable's own DT_RPATH, which the linker searches for the dependencies of what dlopen
+ * loads, before LD_LIBRARY_PATH: every directory on it must pass the same path checks
+ * ({@link #verifyExecutableSearchPath}). The JDK's java launcher has one, $ORIGIN:$ORIGIN/../lib, so
+ * the JDK itself must be installed where only root can modify it.</li>
  * <li><b>What would be loaded.</b> Before dlopen, the process's own dynamic linker (its PT_INTERP,
  * which must pass the path checks) is asked, in list mode (ld.so --list, the mechanism ldd uses),
  * where it would find every object the library pulls in, under the LD_LIBRARY_PATH and LD_PRELOAD
@@ -134,6 +138,9 @@ final class LinuxNativeLibraryLoader {
         var initialEnvironment = LinuxNative.readInitialEnvironment();
         var environment = readEnvironment(System::getenv, initialEnvironment);
         verifyEnvironment(environment, (p, type) -> resolveTrusted(p, type, LinuxNative::statusOrNull, LinuxNative::readLink, true));
+
+        verifyExecutableSearchPath(executablePath(), readExecutableSearchPaths(),
+                (p, type) -> resolveTrusted(p, type, LinuxNative::statusOrNull, LinuxNative::readLink, true));
 
         UnaryOperator<String> trusted = p -> resolveTrusted(p, UnixFileType.REGULAR_FILE, LinuxNative::statusOrNull, LinuxNative::readLink);
         verifyBeforeLoading(path, initialEnvironment, trusted);
@@ -412,6 +419,70 @@ final class LinuxNativeLibraryLoader {
     private static SecurityException untrusted(String variable, String value, String what) {
         return new SecurityException(variable + " ('" + value + "') contains " + what
                 + "; the dynamic linker could load the HkdfGuard native library's dependencies from there. Refusing to load it.");
+    }
+
+    /** The executable's real path, as the kernel gives it. */
+    static String executablePath() {
+        String executable;
+        try {
+            executable = LinuxNative.readLink(SELF_EXECUTABLE);
+        } catch (UncheckedIOException e) {
+            throw new SecurityException("Could not read which executable this process runs (" + SELF_EXECUTABLE + "): " + messageOf(e), e);
+        }
+        if (executable == null)
+            throw new SecurityException("Could not read which executable this process runs (" + SELF_EXECUTABLE + ").");
+        return executable;
+    }
+
+    static ElfDependencies.SearchPaths readExecutableSearchPaths() {
+        try {
+            return ElfDependencies.readSearchPaths(SELF_EXECUTABLE);
+        } catch (UncheckedIOException e) {
+            throw new SecurityException("Could not read this process's executable's library search path: " + messageOf(e), e);
+        }
+    }
+
+    /**
+     * Requires every directory on the executable's DT_RPATH to pass the path checks. When it has no
+     * DT_RUNPATH, the dynamic linker searches its DT_RPATH for the dependencies of every object
+     * without a DT_RUNPATH of its own - a library dlopen loads, and what that pulls in, included -
+     * before LD_LIBRARY_PATH; list mode, which runs the library as its own program, never sees it.
+     * $ORIGIN is the executable's directory; any other token, a relative directory or an empty entry
+     * (the working directory) is refused.
+     *
+     * @param executable     the executable's real path (/proc/self/exe)
+     * @param searchPaths    its DT_RPATH and DT_RUNPATH
+     * @param resolveTrusted {@link #resolveTrusted} with missing paths allowed: throws if the path is
+     *                       untrusted, returns null if nothing is there
+     * @throws SecurityException a directory on it isn't trusted
+     */
+    static void verifyExecutableSearchPath(String executable, ElfDependencies.SearchPaths searchPaths,
+            BiFunction<String, UnixFileType, String> resolveTrusted) {
+        // A DT_RUNPATH makes the linker ignore the object's DT_RPATH, for everything it loads.
+        var rpath = searchPaths.rpath();
+        if (searchPaths.runpath() != null || rpath == null || rpath.isEmpty())
+            return;
+
+        var slash = executable.lastIndexOf('/');
+        var origin = slash > 0 ? executable.substring(0, slash) : "/";
+        for (var raw : rpath.split(":", -1)) {
+            var entry = raw.replace("${ORIGIN}", origin).replace("$ORIGIN", origin);
+            var problem = entry.isEmpty() ? "an empty entry, which means the working directory"
+                    : entry.contains("$") ? "'" + raw + "', which uses a dynamic string token ($LIB or $PLATFORM) that can't be checked in advance"
+                    : !entry.startsWith("/") ? "'" + raw + "', which is relative to the working directory"
+                    : null;
+            if (problem != null)
+                throw new SecurityException("The executable '" + executable + "' has a library search path (DT_RPATH '" + rpath + "') with " + problem
+                        + "; the dynamic linker could load the HkdfGuard native library's dependencies from there. Refusing to load it.");
+
+            try {
+                resolveTrusted.apply(entry, UnixFileType.DIRECTORY);
+            } catch (SecurityException | UncheckedIOException e) {
+                throw new SecurityException("The executable '" + executable + "' has a library search path (DT_RPATH '" + rpath + "') naming '" + entry
+                        + "', which the dynamic linker could load the HkdfGuard native library's dependencies from: " + messageOf(e)
+                        + " Make it a location only root can modify.", e);
+            }
+        }
     }
 
     /**

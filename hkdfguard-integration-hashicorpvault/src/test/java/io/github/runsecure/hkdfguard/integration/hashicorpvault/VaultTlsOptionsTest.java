@@ -357,6 +357,20 @@ class VaultTlsOptionsTest {
         }
     }
 
+    // A PKCS#12 file KeyStore would load whatever the password: the MAC cut off, from a real one.
+    @Test
+    void aPkcs12StoreItsPasswordDoesNotProtect_IsRefused() throws Exception {
+        var passwords = passwords();
+        var file = TLS.directory.resolve("no-mac.p12");
+        Files.write(file, Pkcs12ProtectionTest.withoutMac(Files.readAllBytes(store("mac.p12", "PKCS12", true, "client"))));
+
+        for (var tls : List.of(VaultTlsOptions.builder().trustStoreFile(file).trustStorePassword(passwords.password()),
+                VaultTlsOptions.builder().clientKeyStoreFile(file).clientKeyStorePassword(passwords.password()))) {
+            var ex = assertRefused(tls.passwordProtector(passwords.protector()));
+            assertTrue(ex.getMessage().contains("store '" + file + "': it isn't protected by its password: it has no MAC"), ex.getMessage());
+        }
+    }
+
     @Test
     void aKeyStore_NeedsItsPassword_ProtectedByThePasswordProtector() throws Exception {
         var passwords = passwords();

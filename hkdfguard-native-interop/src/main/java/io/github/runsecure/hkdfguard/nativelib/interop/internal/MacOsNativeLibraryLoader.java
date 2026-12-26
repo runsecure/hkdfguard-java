@@ -47,11 +47,13 @@ import java.util.function.ToIntFunction;
  * dyld maps is decided by a header no signature covers.</li>
  * <li><b>What dyld loaded.</b> dlopen of an absolute path first looks for the path's leaf name in
  * every DYLD_LIBRARY_PATH directory, and dyld looks there, by leaf name, for the libraries the
- * native library itself uses. So every DYLD_LIBRARY_PATH and DYLD_FALLBACK_LIBRARY_PATH directory
+ * native library itself uses. So every DYLD_LIBRARY_PATH directory
  * must be as well protected as the install - an absolute path, no symbolic links, owned and
  * writable as the install's own path must be - and none may hold a {@link #FILE_NAME}. After
  * dlopen the loader asks dyld (dladdr) which file it mapped; anything but the verified path is
- * unloaded and refused.</li>
+ * unloaded and refused. Every other dyld variable that injects code or redirects a library or a
+ * framework ({@link #REFUSED_DYLD_VARIABLES}), the fallback search paths included, refuses the load
+ * outright.</li>
  * <li><b>The same file throughout.</b> The checks above are made on a path, and dlopen opens that
  * path again. So the file and its install directories are identified (device, inode, size, and
  * the times of last change) before the first check and again after dlopen; any difference unloads
@@ -422,17 +424,15 @@ final class MacOsNativeLibraryLoader {
      * the HkdfGuard native library calls with every DEK and every plaintext. None is set on a production host.
      */
     static final java.util.List<String> REFUSED_DYLD_VARIABLES = java.util.List.of(
-            "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX");
+            "DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX",
+            "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH");
+
+    /** The dyld variable naming directories dyld searches, by leaf name, before a library's own path. */
+    static final String LIBRARY_PATH_VARIABLE = "DYLD_LIBRARY_PATH";
 
     /**
-     * The dyld variables that name directories dyld searches by leaf name: DYLD_LIBRARY_PATH before
-     * a library's own path, DYLD_FALLBACK_LIBRARY_PATH when nothing is at it.
-     */
-    static final java.util.List<String> DYLD_SEARCH_PATH_VARIABLES = java.util.List.of("DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH");
-
-    /**
-     * Refuses, before anything is loaded, if one of {@link #REFUSED_DYLD_VARIABLES} is set, or one
-     * of {@link #DYLD_SEARCH_PATH_VARIABLES} names a directory that holds a file named
+     * Refuses, before anything is loaded, if one of {@link #REFUSED_DYLD_VARIABLES} is set, or
+     * {@link #LIBRARY_PATH_VARIABLE} names a directory that holds a file named
      * {@link #FILE_NAME} - dyld would load that in place of the verified path - or one that is less
      * well protected than the install itself: dyld looks there, by leaf name, for the libraries the
      * native library uses too, so whoever can write it can substitute one. Each directory must be
@@ -461,25 +461,23 @@ final class MacOsNativeLibraryLoader {
                 throw new SecurityException(name + " is set, so dyld may inject code into this process or substitute a library the HkdfGuard native library uses; refusing to load it. Unset " + name + ".");
         }
 
-        for (var variable : DYLD_SEARCH_PATH_VARIABLES) {
-            var searchPath = getEnvironmentVariable.apply(variable);
-            if (searchPath == null || searchPath.isEmpty())
+        var searchPath = getEnvironmentVariable.apply(LIBRARY_PATH_VARIABLE);
+        if (searchPath == null || searchPath.isEmpty())
+            return;
+
+        for (var directory : searchPath.split(":")) {
+            if (directory.isEmpty())
                 continue;
 
-            for (var directory : searchPath.split(":")) {
-                if (directory.isEmpty())
-                    continue;
+            verifySearchDirectory(LIBRARY_PATH_VARIABLE, directory, getStatusOrNull, trustedOwners);
 
-                verifySearchDirectory(variable, directory, getStatusOrNull, trustedOwners);
-
-                var candidate = stripTrailingSlashes(directory) + "/" + FILE_NAME;
-                if (exists.test(candidate))
-                    throw new SecurityException("'" + candidate + "' is on " + variable + " and would be loaded in place of the verified HkdfGuard native library; refusing to load. Remove it from " + variable + ".");
-            }
+            var candidate = stripTrailingSlashes(directory) + "/" + FILE_NAME;
+            if (exists.test(candidate))
+                throw new SecurityException("'" + candidate + "' is on " + LIBRARY_PATH_VARIABLE + " and would be loaded in place of the verified HkdfGuard native library; refusing to load. Remove it from " + LIBRARY_PATH_VARIABLE + ".");
         }
     }
 
-    // One DYLD_LIBRARY_PATH or DYLD_FALLBACK_LIBRARY_PATH directory: see refuseShadowing.
+    // One DYLD_LIBRARY_PATH directory: see refuseShadowing.
     private static void verifySearchDirectory(String variable, String directory, Function<String, UnixFileStatus> getStatusOrNull,
                                               Collection<Long> trustedOwners) {
         var remedy = " dyld looks there for the libraries the HkdfGuard native library uses, so it is not loaded. Remove the directory from " + variable
@@ -524,7 +522,7 @@ final class MacOsNativeLibraryLoader {
 
         if (!loadedPath.equals(expectedPath))
             throw new SecurityException("dyld loaded '" + loadedPath + "' in place of the verified '" + expectedPath
-                    + "' (DYLD_LIBRARY_PATH or DYLD_FALLBACK_LIBRARY_PATH, most likely); it has been unloaded and the HkdfGuard native library was not loaded.");
+                    + "' (DYLD_LIBRARY_PATH, most likely); it has been unloaded and the HkdfGuard native library was not loaded.");
     }
 
     /**

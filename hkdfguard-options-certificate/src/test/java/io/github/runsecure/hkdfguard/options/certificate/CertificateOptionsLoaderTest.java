@@ -35,6 +35,8 @@ import java.util.concurrent.CompletionException;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The loader against real certificates and key files the tests make, and in-memory stores standing in for the operating system's. */
 class CertificateOptionsLoaderTest {
@@ -611,6 +613,31 @@ class CertificateOptionsLoaderTest {
         linux.setKeyUri("handle:0x81000001");
         options.setRequirePrivateKey(true);
         assertThrows(CertificateOptionsValidationException.class, () -> loader(Platform.LINUX, MemoryKeyStore.of()).load(options));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"})
+    void aCertificateFile_ThatAlsoHoldsAPrivateKey_IsRefused(String label) throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)));
+        var keyPem = TestCertificates.pem(label, key.getPrivate().getEncoded());
+        var linux = new LinuxOpenSslProviderOptions();
+        var fromLinux = new CertificateOptions();
+        fromLinux.setLinux(linux);
+        fromLinux.setRequirePrivateKey(false);
+
+        for (var combined : List.of(certificate + keyPem, keyPem + certificate)) {
+            var path = write("combined.pem", combined);
+            var withKey = pem(path, path, null, true);
+            var ex = assertThrows(CryptographicException.class, () -> loader().load(withKey));
+            assertEquals("File.Path holds a private key. Give the certificate alone there, and the key in its own file or provider.", ex.getMessage());
+            withKey.setRequirePrivateKey(false);
+            assertThrows(CryptographicException.class, () -> loader().load(withKey));
+
+            linux.setCertificateFile(path);
+            ex = assertThrows(CryptographicException.class, () -> loader(Platform.LINUX, MemoryKeyStore.of()).load(fromLinux));
+            assertTrue(ex.getMessage().startsWith("Linux.CertificateFile holds a private key."), ex.getMessage());
+        }
     }
 
     // --- Validation and async --------------------------------------------------------------------

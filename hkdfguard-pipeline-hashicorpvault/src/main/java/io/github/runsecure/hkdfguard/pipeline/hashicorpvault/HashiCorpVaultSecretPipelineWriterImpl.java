@@ -279,14 +279,16 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         // error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is
         // one warning that the path is invalid for a versioned engine: the engine is KV version
         // 2, read as version 1, and every secret would otherwise be missing.
-        if (status == 404 && errors != null && errors.isEmpty()) {
+        // {}, {"message":"not found"} and the like aren't Vault's either (VaultHttp.readErrors).
+        if (status == 404 && (errors == null || errors.isEmpty())) {
             var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
             if (mismatch != null) {
                 var mismatched = "Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
                         + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2.";
                 throw new VaultRequestException(mismatched + " Vault warned: " + LogText.quote(mismatch, 512), mismatched, status);
             }
-            return Map.of();
+            if (errors != null)
+                return Map.of();
         }
 
         // Vault's errors are its own text: in the message, never in what HkdfGuard logs.

@@ -51,9 +51,10 @@ import org.bouncycastle.util.encoders.Hex;
  * <li>Its version resource - also covered by that signature - is at least
  * {@link #MINIMUM_LIBRARY_VERSION}, so an older release, though genuinely signed, can't be put in
  * place of a current one.</li>
- * <li>No certificate in the signer's chain has been revoked. Checked last, network allowed, and
- * refused only when Windows definitively reports a revocation ({@link WindowsRevocationPolicy}): a
- * host that can't reach the revocation servers still loads the library.</li>
+ * <li>No certificate in the signer's chain has been revoked, or is explicitly distrusted by this
+ * machine. Checked last, network allowed, and refused only when Windows definitively says so
+ * ({@link WindowsRevocationPolicy}): a host that can't reach the revocation servers still loads the
+ * library.</li>
  * </ol>
  * The library's own dependencies are then resolved from System32 only. After loading, the module
  * Windows actually mapped must be the file that was verified ({@link #verifyLoadedModule}), or it

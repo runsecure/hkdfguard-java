@@ -452,6 +452,47 @@ class LinuxNativeLibraryLoaderTest {
         assertTrue(ex.getMessage().contains(reason));
     }
 
+    // --- The executable's DT_RPATH ---------------------------------------------------------------
+
+    private static void verifySearchPath(String executable, String rpath, String runpath) {
+        LinuxNativeLibraryLoader.verifyExecutableSearchPath(executable, new ElfDependencies.SearchPaths(rpath, runpath),
+                (p, type) -> standardHost().resolve(p, type, true));
+    }
+
+    @ParameterizedTest
+    @CsvSource(nullValues = "NULL", value = {
+            "/usr/bin/app, NULL, NULL",
+            "/usr/bin/app, '', NULL",
+            "/usr/bin/app, /usr/lib/x86_64-linux-gnu:/usr/lib64, NULL",
+            "/usr/lib/app, $ORIGIN:$ORIGIN/../lib, NULL",       // as the JDK's launcher has
+            "/usr/lib/app, ${ORIGIN}/x86_64-linux-gnu, NULL",
+            "/app, $ORIGIN, NULL",                              // in the root directory
+            "/usr/bin/app, /opt/not/installed/yet, NULL",       // missing, but only root could create it
+            "/usr/bin/app, /home/dev/lib, /usr/lib",            // a DT_RUNPATH makes the linker ignore it
+            "/usr/bin/app, /home/dev/lib, ''",
+    })
+    void anExecutableSearchPathOfRootControlledDirectories_Passes(String executable, String rpath, String runpath) {
+        assertDoesNotThrow(() -> verifySearchPath(executable, rpath, runpath));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', value = {
+            "/usr/bin/app | /usr/lib:/home/dev/lib | naming '/home/dev/lib'",
+            "/usr/bin/app | /home/dev/lib/not-yet | naming '/home/dev/lib/not-yet'",
+            "/home/dev/lib/java | $ORIGIN/../lib | naming '/home/dev/lib/../lib'",  // a JDK in a user's folder
+            "/usr/bin/app | /tmp | naming '/tmp'",
+            "/usr/bin/app | /usr/lib: | the working directory",
+            "/usr/bin/app | lib | 'lib', which is relative",
+            "/usr/bin/app | /usr/$LIB | dynamic string token",
+            "/usr/bin/app | $ORIGIN/${PLATFORM} | dynamic string token",
+    })
+    void anyOtherExecutableSearchPath_IsRefused(String executable, String rpath, String reason) {
+        var ex = assertThrows(SecurityException.class, () -> verifySearchPath(executable, rpath, null));
+
+        assertTrue(ex.getMessage().contains(reason), ex.getMessage());
+        assertTrue(ex.getMessage().startsWith("The executable '" + executable + "' has a library search path (DT_RPATH '" + rpath + "')"), ex.getMessage());
+    }
+
     @Test
     void everyValueTheVariableHasHad_IsChecked() {
         // A clean current value must not hide what the process started with.

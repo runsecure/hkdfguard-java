@@ -214,7 +214,19 @@ class Pkcs12PolicyTest {
 
         static byte[] pfx(byte[] keyKdf, byte[] macData) {
             var pbes2 = algorithm("1.2.840.113549.1.5.13", seq(keyKdf, algorithm("2.16.840.1.101.3.4.1.42", octets(16))));
-            var bag = seq(oid("1.2.840.113549.1.12.10.1.2"), explicit(seq(pbes2, octets(48))));
+            return pfxOf(bag(2, seq(pbes2, octets(48))), macData);
+        }
+
+        // A SafeBag of PKCS#12's bag type number: 1 a key in the clear, 2 an encrypted one, 6 nested bags.
+        static byte[] bag(int type, byte[] value) {
+            return seq(oid("1.2.840.113549.1.12.10.1." + type), explicit(value));
+        }
+
+        static byte[] nested(int depth, byte[] bag) {
+            return depth == 0 ? bag : bag(6, seq(nested(depth - 1, bag)));
+        }
+
+        static byte[] pfxOf(byte[] bag, byte[] macData) {
             var data = seq(oid("1.2.840.113549.1.7.1"), explicit(octets(seq(bag))));
             var authSafe = seq(oid("1.2.840.113549.1.7.1"), explicit(octets(seq(data))));
             return seq(integer(3), authSafe, macData);
@@ -232,6 +244,27 @@ class Pkcs12PolicyTest {
         // The PRF may follow the salt and count directly, with no key length.
         var noKeyLength = Built.pbkdf2(Built.octets(16), Built.integer(10000), Built.hmacSha256());
         assertDoesNotThrow(() -> Pkcs12Policy.requireProtected(Built.pfx(noKeyLength, Built.shaMac()), "tls.pfx"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0", "1", "8"})
+    void aPrivateKeyInTheClear_IsRefused_HoweverItIsNested(int depth) {
+        var e = refused(Built.pfxOf(Built.nested(depth, Built.bag(1, Built.seq(Built.integer(0)))), Built.shaMac()));
+
+        assertTrue(e.getMessage().contains("it holds a private key in the clear"), e.getMessage());
+    }
+
+    @Test
+    void nestedBags_AreHeldToTheSameRules_AndMayNotNestWithoutBound() {
+        var certificate = Built.bag(3, Built.seq(Built.integer(0)));
+        assertDoesNotThrow(() -> Pkcs12Policy.requireProtected(Built.pfxOf(Built.nested(8, certificate), Built.shaMac()), "tls.pfx"));
+
+        var tooDeep = refused(Built.pfxOf(Built.nested(9, certificate), Built.shaMac()));
+        assertTrue(tooDeep.getMessage().contains("nested too deeply"), tooDeep.getMessage());
+
+        var tripleDes = Built.seq(Built.algorithm("1.2.840.113549.1.12.1.3", Built.seq()), Built.octets(48));
+        var legacy = refused(Built.pfxOf(Built.nested(1, Built.bag(2, tripleDes)), Built.shaMac()));
+        assertTrue(legacy.getMessage().contains("triple DES with SHA-1"), legacy.getMessage());
     }
 
     // The PRF is read where it stands, not from the end: an HMAC-SHA1 followed by an HMAC-SHA256

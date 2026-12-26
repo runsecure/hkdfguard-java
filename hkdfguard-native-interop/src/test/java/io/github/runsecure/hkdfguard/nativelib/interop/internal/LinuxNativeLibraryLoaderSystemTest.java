@@ -115,6 +115,28 @@ class LinuxNativeLibraryLoaderSystemTest {
     }
 
     @Test
+    void thisProcesssExecutable_HasItsSearchPathRead_AndIsTrustedOnlyWhereRootAloneCanWrite() {
+        // The JDK's launcher has DT_RPATH $ORIGIN:$ORIGIN/../lib, so what this finds depends on where
+        // this JDK is installed: it must agree with the path checks on the launcher's own folder.
+        var executable = LinuxNativeLibraryLoader.executablePath();
+        assertTrue(executable.startsWith("/"), executable);
+        var paths = LinuxNativeLibraryLoader.readExecutableSearchPaths();
+        Assumptions.assumeTrue(paths.runpath() == null && paths.rpath() != null && paths.rpath().startsWith("$ORIGIN"), "No $ORIGIN DT_RPATH: " + paths);
+
+        SecurityException untrusted = null;
+        try {
+            for (var folder : List.of("", "/../lib"))
+                resolve(Path.of(executable).getParent() + folder, UnixFileType.DIRECTORY, true);
+        } catch (SecurityException e) {
+            untrusted = e;
+        }
+        if (untrusted == null)
+            LinuxNativeLibraryLoader.verifyExecutableSearchPath(executable, paths, (p, type) -> resolve(p, type, true));
+        else
+            assertThrows(SecurityException.class, () -> LinuxNativeLibraryLoader.verifyExecutableSearchPath(executable, paths, (p, type) -> resolve(p, type, true)));
+    }
+
+    @Test
     void theLinkersVariables_AreReadFromProcEnviron() {
         // Whatever this process started with, /proc/self/environ must be readable for the loader
         // to see it - and parse to the same three variables.
