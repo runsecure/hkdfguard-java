@@ -173,7 +173,7 @@ final class SecretCapturePolicy implements HttpPipelinePolicy {
             if (response.getStatusCode() != 200) {
                 var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
                 return response.getBody().takeUntil(chunk -> !body.add(chunk)).then(Mono.fromSupplier(() -> {
-                    var error = new CapturedResponse(response, body.toArray());
+                    var error = new CapturedResponse(response, body.forClient(response.getStatusCode()));
                     capture.secretNotFound = error.status == 404 && KeyVaultResponses.isSecretNotFound(error.body);
                     return (HttpResponse) error;
                 })).doFinally(signal -> response.close());
@@ -196,14 +196,15 @@ final class SecretCapturePolicy implements HttpPipelinePolicy {
 
     // An error response with its body read up to ErrorResponseBody.MAX_BODY_LENGTH and the rest left
     // unread, for SecretClient's error handling: azure-core's buffer() would keep a body of any
-    // length, and SecretClient quotes the whole of it in the exception's message.
+    // length, and SecretClient quotes the whole of it in the exception's message - so one that isn't Key
+    // Vault's own error is withheld.
     private static CapturedResponse errorResponse(HttpResponse response) {
         try (response) {
             var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
             var data = response.getBodyAsBinaryData();
             if (data != null)
                 data.toFluxByteBuffer().takeUntil(chunk -> !body.add(chunk)).blockLast();
-            return new CapturedResponse(response, body.toArray());
+            return new CapturedResponse(response, body.forClient(response.getStatusCode()));
         }
     }
 
@@ -216,7 +217,7 @@ final class SecretCapturePolicy implements HttpPipelinePolicy {
         return capture;
     }
 
-    /** A response as received, with the body SecretClient may see: the secret blanked, or an error body cut at its limit. */
+    /** A response as received, with the body SecretClient may see: the secret blanked, or an error body Key Vault's own. */
     private static final class CapturedResponse extends HttpResponse {
         private final int status;
         private final HttpHeaders headers;

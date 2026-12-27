@@ -6,6 +6,7 @@ import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
@@ -56,6 +57,29 @@ final class KeyVaultResponses {
                 }
             }
             return found && !reader.read();
+        } catch (JsonReader.Malformed e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether body is exactly {@code {"error":{...}}}, Key Vault's error shape: a single top-level
+     * property, whose value is an object.
+     */
+    static boolean isKeyVaultError(byte[] body) {
+        if (body.length == 0)
+            return false;
+
+        var reader = new JsonReader(body, body.length);
+        try {
+            if (!reader.read() || reader.token() != Token.START_OBJECT)
+                return false;
+            if (!reader.read() || reader.token() != Token.PROPERTY_NAME || !reader.valueTextEquals("error"))
+                return false;
+            if (!reader.read() || reader.token() != Token.START_OBJECT)
+                return false;
+            reader.skip();
+            return reader.read() && reader.token() == Token.END_OBJECT && !reader.read();
         } catch (JsonReader.Malformed e) {
             return false;
         }
@@ -195,8 +219,9 @@ final class KeyVaultResponses {
      * The first maxLength bytes of an error response's body, collected from the pieces a response
      * delivers; once it holds that many, no more is asked for. azure-core's own buffering
      * (HttpResponse.buffer) keeps a body of any length, and SecretClient quotes the whole of it in
-     * its HttpResponseException's message - a proxy's page, say, logged with every failure. An error
-     * body holds no secret, so it isn't zeroed.
+     * its HttpResponseException's message, which is logged - so a body that held a value, a 203 from
+     * an intermediary, say, would put the secret in a log. SecretClient is given what
+     * {@link #forClient} makes of it instead.
      */
     static final class ErrorBody {
         private static final int INITIAL_BUFFER_LENGTH = 4 * 1024;
@@ -213,16 +238,30 @@ final class KeyVaultResponses {
         /** Appends what fits of chunk; false once the body is maxLength bytes, so nothing more need be read. */
         boolean add(ByteBuffer chunk) {
             var count = Math.min(chunk.remaining(), maxLength - length);
-            if (count > buffer.length - length)
-                buffer = Arrays.copyOf(buffer, Math.min(Math.max(buffer.length * 2, length + count), maxLength));
+            if (count > buffer.length - length) {
+                var larger = Arrays.copyOf(buffer, Math.min(Math.max(buffer.length * 2, length + count), maxLength));
+                ArrayUtility.zeroMemory(buffer);
+                buffer = larger;
+            }
             chunk.get(buffer, length, count);
             length += count;
             return length < maxLength;
         }
 
-        /** The body collected, cut at maxLength. */
-        byte[] toArray() {
-            return Arrays.copyOf(buffer, length);
+        /**
+         * What SecretClient may see of the body, which is zeroed: Key Vault's own error as it came,
+         * for its code and message; in place of anything else, or of a body maxLength bytes or
+         * longer, an error naming only the status.
+         */
+        byte[] forClient(int status) {
+            var body = Arrays.copyOf(buffer, length);
+            ArrayUtility.zeroMemory(buffer);
+            if (length < maxLength && isKeyVaultError(body))
+                return body;
+
+            ArrayUtility.zeroMemory(body);
+            return ("{\"error\":{\"code\":\"ResponseWithheld\",\"message\":\"HkdfGuard withheld the body of this " + status
+                    + " response to a secret request: it wasn't a Key Vault error, and could hold the secret.\"}}").getBytes(StandardCharsets.UTF_8);
         }
     }
 }

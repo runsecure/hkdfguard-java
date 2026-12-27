@@ -68,6 +68,61 @@ final class UnixKeyFileChecks {
         };
     }
 
+    /**
+     * Fails unless the folder at {@code path} is one only {@code effectiveUserId} and root can
+     * change: owned by one of them, writable by neither its group nor others, with no access control
+     * list entry letting anyone else modify it, and not a symbolic link, since the files would go
+     * wherever it points. Every folder above it is held to the same rule, but for a root-owned sticky
+     * one (/tmp), where nobody else can rename or remove what the user owns; and a symbolic link on
+     * the way is followed only if one of them owns it. Nobody else can then swap the folder, or one
+     * above it, between this check and the writes that follow it.
+     *
+     * @throws NoSuchFileException   nothing is at the path, or a directory on it is missing
+     * @throws AccessDeniedException the folder, or one above it, could be changed by someone else
+     * @throws IOException           a component could not be examined
+     */
+    static void verifyPrivateFolder(String path, long effectiveUserId, UnixPathResolver.StatusReader getStatus,
+                                    UnixPathResolver.LinkReader readLink) throws IOException {
+        var trust = KeyFileTrust.ADMINISTRATORS_ONLY.withUnixUserIds(effectiveUserId);
+        var named = getStatus.statusOrNull(path);
+        if (named != null && named.type() == UnixFileType.SYMBOLIC_LINK)
+            throw notPrivate(path, "it is a symbolic link; write to the folder itself");
+
+        var resolution = UnixPathResolver.resolve(path, getStatus, readLink, status -> isSharedSticky(status) || whyUntrusted(status, trust) == null,
+                uid -> isTrustedUser(uid, trust));
+        switch (resolution) {
+            case Resolution.Resolved(var resolved, var type) -> {
+                if (type != UnixFileType.DIRECTORY)
+                    throw notPrivate(path, "'" + resolved + "' is not a folder");
+                // The folder itself has no sticky allowance: it is where the files go.
+                var status = getStatus.statusOrNull(resolved);
+                if (status == null)
+                    throw new NoSuchFileException(path);
+                var why = whyUntrusted(status, trust);
+                if (why != null)
+                    throw notPrivate(path, "'" + resolved + "' " + why);
+            }
+            case Resolution.RootUnreadable() -> throw new AccessDeniedException(path, null, "'/' could not be examined.");
+            case Resolution.Missing(var component) ->
+                    throw new NoSuchFileException(path, null, "'" + path + "' was not found ('" + component + "' does not exist).");
+            case Resolution.NotADirectory(var component) ->
+                    throw new NoSuchFileException(path, null, "'" + path + "' runs through '" + component + "', which is not a directory.");
+            case Resolution.UntrustedComponent(var component, var status) -> throw notPrivate(path, "'" + component + "' " + whyUntrusted(status, trust));
+            case Resolution.UntrustedLink(var component, var status) -> throw notPrivate(path, "'" + component
+                    + "' is a symbolic link owned by uid " + status.ownerId() + ", and only links owned by root or this user are followed");
+            case Resolution.TooManyLinks() -> throw notPrivate(path, "it follows more than " + UnixPathResolver.MAX_SYMBOLIC_LINKS + " symbolic links");
+            case Resolution.UnreadableLink(var component) -> throw notPrivate(path, "'" + component + "' could not be read as a symbolic link");
+        }
+    }
+
+    private static boolean isSharedSticky(UnixFileStatus status) {
+        return status.type() == UnixFileType.DIRECTORY && status.ownerId() == 0 && (status.mode() & UnixFileStatus.STICKY) != 0;
+    }
+
+    private static AccessDeniedException notPrivate(String path, String why) {
+        return new AccessDeniedException(path, null, "it isn't a folder only this user can change, so nothing was written: " + why);
+    }
+
     // Why a directory or the file may not be on a trusted file's path, or null if it may.
     private static String whyUntrusted(UnixFileStatus status, KeyFileTrust trust) {
         if (!isTrustedUser(status.ownerId(), trust))

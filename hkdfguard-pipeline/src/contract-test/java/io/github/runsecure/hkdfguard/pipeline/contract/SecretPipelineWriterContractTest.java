@@ -59,6 +59,14 @@ public abstract class SecretPipelineWriterContractTest {
     @TempDir
     Path temp;
 
+    /** Creates a folder only its owner can write, whatever the umask: a writer refuses any other. */
+    protected static Path createFolder(Path path) throws IOException {
+        return path.getFileSystem().supportedFileAttributeViews().contains("posix")
+                ? Files.createDirectories(path, java.nio.file.attribute.PosixFilePermissions
+                        .asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x")))
+                : Files.createDirectories(path);
+    }
+
     @BeforeEach
     void createProtector() {
         protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
@@ -334,7 +342,7 @@ public abstract class SecretPipelineWriterContractTest {
             assertThrows(IllegalArgumentException.class, () -> writer.writeJsonSecrets(Path.of("")));
             assertFalse(Files.exists(folder));
 
-            Files.createDirectories(folder);
+            createFolder(folder);
             Files.writeString(path, "{\"stale\":\"value\",\"padding\":\"making the old file longer than the new one\"}");
             setText("item", "new");
             pull(writer);
@@ -409,7 +417,7 @@ public abstract class SecretPipelineWriterContractTest {
 
     @Test
     void writeProtectedSecretFiles_ReplacesOnlyItsOwnFiles() throws IOException {
-        Files.createDirectories(folder);
+        createFolder(folder);
         Files.writeString(folder.resolve("item"), "old");
         Files.writeString(folder.resolve("unrelated"), "untouched");
         setText("item", "new");
@@ -447,7 +455,7 @@ public abstract class SecretPipelineWriterContractTest {
     void writingWithoutReplacing_IntoAFolderAlreadyHoldingOneOfTheFiles_WritesNothing() throws IOException {
         setText("api-key", "mine");
         setText("db-login", "mine");
-        Files.createDirectories(folder);
+        createFolder(folder);
         Files.writeString(folder.resolve("db-login"), "theirs");
         try (SecretPipelineWriter writer = createWriter("api-key", "db-login")) {
             pull(writer);
@@ -463,7 +471,7 @@ public abstract class SecretPipelineWriterContractTest {
     @Test
     void writingWithoutReplacing_RefusesAFileDifferingOnlyInCase() throws IOException {
         setText("api-key", "mine");
-        Files.createDirectories(folder);
+        createFolder(folder);
         Files.writeString(folder.resolve("API-KEY"), "theirs");
         try (SecretPipelineWriter writer = createWriter("api-key")) {
             pull(writer);

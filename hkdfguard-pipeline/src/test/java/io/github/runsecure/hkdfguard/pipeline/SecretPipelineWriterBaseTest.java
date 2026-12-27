@@ -28,7 +28,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -242,6 +244,44 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
         }
     }
 
+    @Test
+    void aFolderOthersCanWrite_IsRefused_AndNothingIsWritten(@TempDir java.nio.file.Path temp) throws IOException {
+        Assumptions.assumeFalse(System.getProperty("os.name").startsWith("Windows"));
+        var shared = createFolder(temp.resolve("shared"));
+        var below = createFolder(shared.resolve("below"));
+        java.nio.file.Files.setPosixFilePermissions(shared, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
+
+        writeItem(writer -> {
+            for (var folder : List.of(shared, below)) {
+                assertThrows(java.nio.file.AccessDeniedException.class, () -> writer.writeProtectedSecretFiles(folder));
+                assertThrows(java.nio.file.AccessDeniedException.class, () -> writer.writeJsonSecrets(folder.resolve("secrets.json")));
+            }
+        });
+
+        try (var entries = java.nio.file.Files.walk(shared)) {
+            assertEquals(2, entries.count());
+        }
+        java.nio.file.Files.setPosixFilePermissions(shared, java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x"));
+        writeItem(writer -> writeFiles(writer, below));
+        assertTrue(java.nio.file.Files.exists(below.resolve("item")));
+    }
+
+    @Test
+    void aFolderThatIsALink_IsRefused(@TempDir java.nio.file.Path temp) throws IOException {
+        var folder = createFolder(temp.resolve("folder"));
+        var link = temp.resolve("link");
+        try {
+            java.nio.file.Files.createSymbolicLink(link, folder);
+        } catch (IOException | UnsupportedOperationException e) {
+            Assumptions.abort("symbolic links are not available: " + e);
+        }
+
+        writeItem(writer -> assertThrows(java.nio.file.AccessDeniedException.class, () -> writer.writeProtectedSecretFiles(link)));
+        try (var entries = java.nio.file.Files.list(folder)) {
+            assertEquals(0, entries.count());
+        }
+    }
+
     private void writeItem(java.util.function.Consumer<FakeWriter> write) {
         store.set("item", "s3cret");
         try (var writer = new FakeWriter(protector, List.of("item"), store)) {
@@ -269,7 +309,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void aSymbolicLinkPlantedUnderASecretsName_IsReplaced_NotWrittenThrough() throws IOException {
         var victim = victim();
-        Files.createDirectories(folder);
+        createFolder(folder);
         symbolicLink(folder.resolve("item"), victim);
 
         writeItem(writer -> writeFiles(writer, folder));
@@ -283,7 +323,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void aHardLinkPlantedUnderASecretsName_IsReplaced_NotWrittenThrough() throws IOException {
         var victim = victim();
-        Files.createDirectories(folder);
+        createFolder(folder);
         Files.createLink(folder.resolve("item"), victim);
 
         writeItem(writer -> writeFiles(writer, folder));
@@ -295,7 +335,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void aLinkPlantedAtTheJsonFilesPath_IsReplaced_NotWrittenThrough() throws IOException {
         var victim = victim();
-        Files.createDirectories(folder);
+        createFolder(folder);
         var path = folder.resolve("secrets.json");
         Files.createLink(path, victim);
 
@@ -309,7 +349,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void aWriteThatCanNotBeRenamedIntoPlace_LeavesNothingBehind() throws IOException {
         // A folder by the secret's name, not empty: nothing can replace it.
-        Files.createDirectories(folder.resolve("item"));
+        createFolder(folder.resolve("item"));
         Files.writeString(folder.resolve("item").resolve("keep"), "kept");
 
         store.set("item", "s3cret");
@@ -327,7 +367,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     void aReplacedFile_KeepsItsReadPermissions() throws IOException {
-        Files.createDirectories(folder);
+        createFolder(folder);
         var path = folder.resolve("item");
         Files.writeString(path, "old");
         var permissions = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r-----");
@@ -349,7 +389,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
             "r--r--r--,rw-r--r--"})
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     void aReplacedFile_NeverPassesOnWritePermissionForAnyoneButItsOwner(String planted, String written) throws IOException {
-        Files.createDirectories(folder);
+        createFolder(folder);
         var path = folder.resolve("item");
         Files.writeString(path, "old");
         Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString(planted));
@@ -546,7 +586,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
     @Test
     void writingWithoutReplacing_RefusesAFolderOrALinkByAFilesName_AndNamesEveryOneThere() throws IOException {
-        Files.createDirectories(folder.resolve("Db-Login"));
+        createFolder(folder.resolve("Db-Login"));
         Files.writeString(folder.resolve("unrelated"), "untouched");
         symbolicLink(folder.resolve("api-key"), folder.resolveSibling("nowhere"));
         store.set("api-key", "mine");
@@ -564,7 +604,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
     @Test
     void aRenameWithoutReplacing_FailsIfAFileAppearedInTheMeantime_AndRemovesItsTemporaryFile() throws IOException {
-        Files.createDirectories(folder);
+        createFolder(folder);
         var path = folder.resolve("api-key");
 
         assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> SecretPipelineWriterBase.replaceFile(path, channel -> {
@@ -583,7 +623,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void aNameOfTheLongestLengthTheCacheAccepts_CanBeWritten(boolean replace) throws IOException {
-        Files.createDirectories(folder);
+        createFolder(folder);
         var name = "a".repeat(io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl.MAX_NAME_LENGTH);
         var path = folder.resolve(name);
 

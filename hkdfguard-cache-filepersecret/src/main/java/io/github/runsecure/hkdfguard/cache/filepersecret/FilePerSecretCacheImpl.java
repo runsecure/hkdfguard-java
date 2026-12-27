@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -61,8 +62,9 @@ import org.slf4j.LoggerFactory;
  * is loaded, rather than decrypting as that name's value. The binding ignores ASCII case, as
  * {@link ProtectedConfigurationPurpose} does on every port: names that differ only in the case of
  * ASCII letters ("db-password", "DB-Password") share one binding, so a file copied from one such
- * name to the other does authenticate. Treat them as one secret, and never keep two files whose
- * names differ only that way. A file that fails is not cached, so it is read again on the next
+ * name to the other does authenticate. Treat them as one secret: a folder holding two files whose
+ * names differ only that way - possible on Linux - is refused for that name with an
+ * {@link InvalidSecretDataException}, since either would read as the other. A file that fails is not cached, so it is read again on the next
  * lookup.
  * <p>
  * A name is a file name: 1-{@link #MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', neither
@@ -313,6 +315,8 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
 
             try {
                 var encrypted = read(name);
+                // Checked on a miss too: a spelling with no file of its own still matches the others.
+                refuseCaseTwins(name);
                 if (encrypted == null) {
                     logLoaded(name);
                     recordOperation("not_found");
@@ -362,6 +366,29 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         } catch (IOException | SecurityException e) {
             return name;
         }
+    }
+
+    // Refuses name while the folder holds more than one entry with it, ignoring ASCII case. Only names
+    // are listed, after the trusted read. A missing folder holds none.
+    private void refuseCaseTwins(String name) {
+        var found = 0;
+        try (var entries = Files.newDirectoryStream(folderPath)) {
+            for (var entry : entries) {
+                // name is ASCII, but equalsIgnoreCase alone would match the Kelvin sign to 'k'.
+                var other = entry.getFileName().toString();
+                if (other.equalsIgnoreCase(name) && other.chars().allMatch(c -> c < 0x80))
+                    found++;
+            }
+        } catch (NoSuchFileException e) {
+            return;
+        } catch (DirectoryIteratorException e) {
+            throw new UncheckedIOException(e.getCause());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        if (found > 1)
+            throw new InvalidSecretDataException("The secrets folder holds more than one file with this name in different cases. A value is"
+                    + " bound to its name ignoring case, so either would read as the other; remove all but one.");
     }
 
     // The secret's formatted value from its trusted file, trimmed; null if the file or folder

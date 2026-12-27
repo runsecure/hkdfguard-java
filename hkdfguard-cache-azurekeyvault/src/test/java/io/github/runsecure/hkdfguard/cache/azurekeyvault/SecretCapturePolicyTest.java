@@ -152,23 +152,25 @@ class SecretCapturePolicyTest {
     }
 
     @Test
-    void bothPipelines_CutAnErrorBodyAtTheLimit() {
+    void bothPipelines_WithholdAnErrorBodyThatIsNotKeyVaults() {
         var pipeline = pipeline();
         vault.notFoundBody = "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH);
-        var lengths = new ArrayList<Integer>();
+        var bodies = new ArrayList<String>();
         var cache = new SinkProbeCache(ring, (name, sink) -> {
             var context = SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink));
             try (var response = pipeline.send(getSecret(name), context).block()) {
-                lengths.add(response.getBodyAsBinaryData().toBytes().length);
+                bodies.add(response.getBodyAsBinaryData().toString());
             }
             try (var response = pipeline.sendSync(getSecret(name), context)) {
-                lengths.add(response.getBodyAsBinaryData().toBytes().length);
+                bodies.add(response.getBodyAsBinaryData().toString());
             }
         });
 
         assertEquals(0, cache.decrypt("item", new byte[16]));
 
-        assertEquals(List.of(ErrorResponseBody.MAX_BODY_LENGTH, ErrorResponseBody.MAX_BODY_LENGTH), lengths);
+        assertEquals(2, bodies.size());
+        for (var body : bodies)
+            assertTrue(body.contains("ResponseWithheld") && !body.contains("xxx"), body);
     }
 
     @Test

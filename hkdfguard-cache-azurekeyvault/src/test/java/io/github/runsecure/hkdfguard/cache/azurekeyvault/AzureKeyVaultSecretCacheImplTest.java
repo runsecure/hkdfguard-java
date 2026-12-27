@@ -311,16 +311,15 @@ class AzureKeyVaultSecretCacheImplTest {
     }
 
     @Test
-    void anOversizedErrorBody_IsCutAtTheLimit_BeforeSecretClientQuotesIt() {
+    void anErrorBodyThatIsNotKeyVaults_IsWithheld_BeforeSecretClientQuotesIt() {
         var cache = create();
-        vault.notFoundBody = "<html>" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
+        vault.notFoundBody = "<html>S3CRET" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
 
         var thrown = assertThrows(HttpResponseException.class, () -> cache.decrypt("item", new byte[16]));
 
         assertEquals(404, thrown.getResponse().getStatusCode());
-        assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, thrown.getResponse().getBodyAsBinaryData().toBytes().length);
-        assertTrue(thrown.getMessage().length() < ErrorResponseBody.MAX_BODY_LENGTH + 256, "message length " + thrown.getMessage().length());
-        assertFalse(thrown.getMessage().contains("</html>"));
+        assertTrue(thrown.getMessage().contains("ResponseWithheld"), thrown.getMessage());
+        assertFalse(thrown.getMessage().contains("S3CRET"));
     }
 
     @ParameterizedTest

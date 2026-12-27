@@ -162,6 +162,7 @@ public final class UnixFiles {
         static final MethodHandle OPEN = bindOpen(LIBRARY);
         static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
         static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle GETEUID = NativeCalls.bind(LIBRARY, "C library", "geteuid", FunctionDescriptor.of(JAVA_INT));
     }
 
     private static final class MacOs {
@@ -173,6 +174,7 @@ public final class UnixFiles {
         static final MethodHandle FSTAT = bind(LIBRARY, "fstat", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
         static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle GETEUID = NativeCalls.bind(LIBRARY, "C library", "geteuid", FunctionDescriptor.of(JAVA_INT));
     }
 
     // The macOS ACL calls, bound only when an ACL is read. Every one but acl_get_link_np reports
@@ -207,6 +209,15 @@ public final class UnixFiles {
 
     private static RuntimeException rethrow(Throwable t) {
         return NativeCalls.rethrow(t, "A system call failed.");
+    }
+
+    /** {@return the user id this process acts as: geteuid} */
+    public static long effectiveUserId() {
+        try {
+            return Integer.toUnsignedLong(isLinux() ? (int) Linux.GETEUID.invokeExact() : (int) MacOs.GETEUID.invokeExact());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     /**

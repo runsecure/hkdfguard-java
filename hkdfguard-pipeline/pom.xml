@@ -32,6 +32,8 @@
 
   <properties>
     <maven.compiler.release>25</maven.compiler.release>
+    <!-- The folder written into is checked through hkdfguard-securefile, whose system calls need it. -->
+    <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>
   </properties>
 
   <dependencies>
@@ -48,6 +50,10 @@
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-remote-common</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-securefile</artifactId>
     </dependency>
 
     <!-- The tests protect values with a real AES-256-GCM pipeline protector, in the default format. -->

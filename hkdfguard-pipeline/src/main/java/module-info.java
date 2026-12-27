@@ -10,6 +10,7 @@ module io.github.runsecure.hkdfguard.pipeline {
     requires transitive io.github.runsecure.hkdfguard.cache;
     requires io.github.runsecure.hkdfguard.cache.filepersecret;
     requires io.github.runsecure.hkdfguard.remote;
+    requires io.github.runsecure.hkdfguard.securefile;
 
     exports io.github.runsecure.hkdfguard.pipeline;
 }

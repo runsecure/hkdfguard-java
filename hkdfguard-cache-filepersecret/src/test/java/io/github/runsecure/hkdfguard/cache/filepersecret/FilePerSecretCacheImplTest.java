@@ -376,6 +376,25 @@ class FilePerSecretCacheImplTest {
         assertThrows(CryptographicException.class, () -> cache.decrypt("db_password", new char[16]));
     }
 
+    @Test
+    void filesWhoseNamesDifferOnlyInCase_AreRefused_WithoutNamingThem() throws IOException {
+        var ring = newRing();
+        write(ring, "db-password", "one");
+        org.junit.jupiter.api.Assumptions.assumeFalse(Files.exists(folder().resolve("DB-Password")), "The test folder's filesystem ignores case.");
+        write(ring, "DB-Password", "two");
+        write(ring, "other", "v");
+        var cache = createCache(ring);
+
+        for (var name : new String[] {"db-password", "DB-Password", "DB-PASSWORD"}) {
+            var e = assertThrows(InvalidSecretDataException.class, () -> decryptString(cache, name));
+            assertTrue(!e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("db-password"), e.getMessage());
+        }
+        assertEquals("v", decryptString(cache, "other"));
+
+        Files.delete(folder().resolve("DB-Password"));
+        assertEquals("one", decryptString(cache, "db-password"));
+    }
+
     /**
      * Security review L-11: on a filesystem that ignores case, every spelling of a name is one cache
      * entry, so the file is read once - not once per spelling, which an attacker choosing names

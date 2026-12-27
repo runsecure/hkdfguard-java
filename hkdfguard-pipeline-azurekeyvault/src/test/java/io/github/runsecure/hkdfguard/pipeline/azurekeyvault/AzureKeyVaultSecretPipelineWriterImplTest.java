@@ -191,15 +191,14 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
     }
 
     @Test
-    void anOversizedErrorBody_IsCutAtTheLimit_InBothPipelines_AndBeforeSecretClientQuotesIt() {
+    void anErrorBodyThatIsNotKeyVaults_IsWithheld_InBothPipelines_AndBeforeSecretClientQuotesIt() {
         vault.set("Item", "s3cret");
-        vault.notFoundBody = "<html>" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
+        vault.notFoundBody = "<html>S3CRET" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
         try (var writer = createWriter("Item")) {
             var e = assertPullFails(HttpResponseException.class, writer);
 
-            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, e.getResponse().getBodyAsBinaryData().toBytes().length);
-            assertTrue(e.getMessage().length() < ErrorResponseBody.MAX_BODY_LENGTH + 256, "message length " + e.getMessage().length());
-            assertFalse(e.getMessage().contains("</html>"));
+            assertTrue(e.getMessage().contains("ResponseWithheld"), e.getMessage());
+            assertFalse(e.getMessage().contains("S3CRET"));
         }
 
         var pipeline = pipeline();
@@ -207,10 +206,10 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
             throw new AssertionError("An error body is never handed over.");
         }));
         try (var response = pipeline.send(getSecret("Item"), context).block()) {
-            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, response.getBodyAsBinaryData().toBytes().length);
+            assertTrue(response.getBodyAsBinaryData().toString().contains("ResponseWithheld"));
         }
         try (var response = pipeline.sendSync(getSecret("Item"), context)) {
-            assertEquals(ErrorResponseBody.MAX_BODY_LENGTH, response.getBodyAsBinaryData().toBytes().length);
+            assertTrue(response.getBodyAsBinaryData().toString().contains("ResponseWithheld"));
         }
     }
 

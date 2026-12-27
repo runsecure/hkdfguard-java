@@ -9,6 +9,7 @@ import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
+import io.github.runsecure.hkdfguard.securefile.SecureFileSystem;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -243,8 +244,11 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * <p>
      * Only encrypted values are written, but FilePerSecretCacheImpl refuses a folder or file anyone
      * but administrators and the principals it trusts can modify: write them where the deployment
-     * can set that, or set it once they're written. The folder itself is trusted as given, so it
-     * must not be one an untrusted account can replace.
+     * can set that, or set it once they're written. The folder must be one only this user and the
+     * administrators can change: on Linux and macOS owned by this user or root and writable by no one
+     * else, as every folder above it must be (a root-owned sticky one such as /tmp aside); and nowhere
+     * a symbolic link or junction. The check makes system calls, so grant hkdfguard-securefile and
+     * hkdfguard-platform native access ({@code --enable-native-access}).
      *
      * @param folderPath      the folder to write to, absolute or relative to the working directory
      * @param replaceExisting whether a file already there by a secret's name is replaced (what
@@ -254,6 +258,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @throws IllegalStateException      no pull has completed
      * @throws FileAlreadyExistsException replaceExisting is false and something is already there by
      *                                    a file's name; the files already there are named
+     * @throws java.nio.file.AccessDeniedException the folder, or one above it, could be changed by
+     *                                    someone else, or it is a link; nothing was written
      * @throws IOException                the folder or a file couldn't be written
      */
     @Override
@@ -264,7 +270,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         requirePulled();
 
         var folder = folderPath.toAbsolutePath().normalize();
-        Files.createDirectories(folder);
+        createPrivateFolder(folder);
         if (!replaceExisting) {
             // Checked first, so a refused run writes nothing; each file's link below refuses one that
             // appears in the meantime.
@@ -285,6 +291,19 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
         for (var secret : writableProtectedSecrets.entrySet())
             replaceFile(folder.resolve(secret.getKey()), secret.getValue().getBytes(StandardCharsets.UTF_8), replaceExisting);
+    }
+
+    // Creates folder if it doesn't exist, and refuses one anyone but this user and the administrators
+    // could change, or swap for another: whoever could would replace what is written there.
+    private static void createPrivateFolder(Path folder) throws IOException {
+        // Asked for as 0755, which the umask can only narrow: one that leaves the group's write
+        // permission (002) would otherwise have the check below refuse the folder just created. An
+        // existing symbolic link to a folder is accepted here, and refused by the check.
+        var asked = folder.getFileSystem().supportedFileAttributeViews().contains("posix")
+                ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))}
+                : new FileAttribute<?>[0];
+        Files.createDirectories(folder, asked);
+        SecureFileSystem.verifyPrivateFolder(folder);
     }
 
     private static boolean isAscii(String name) {
@@ -430,7 +449,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
         // An absolute path always has a parent: at the least, its root.
         var path = filePath.toAbsolutePath().normalize();
-        Files.createDirectories(path.getParent());
+        createPrivateFolder(path.getParent());
         replaceFile(path, JsonSecretsText.of(inFileNameOrder()), true);
     }
 

@@ -19,6 +19,9 @@ import java.util.List;
  *                   is, so a file opened afterwards can be shown to be the one checked
  */
 public record UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType type, List<UnixAclWriter> aclWriters, long device, long inode) {
+    /** S_ISVTX: in a directory, only an entry's owner (or the directory's) may rename or remove it. */
+    public static final int STICKY = 0_1000; // octal
+
     /** S_IWGRP: writable by the file's group. */
     public static final int GROUP_WRITE = 0_020; // octal
 

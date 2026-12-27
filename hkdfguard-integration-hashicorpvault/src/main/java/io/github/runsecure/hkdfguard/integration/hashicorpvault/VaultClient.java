@@ -975,6 +975,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             List<String> states, String protectedToken, long deadline, boolean hasDeadline, String timedOut)
             throws IOException, InterruptedException {
         var retry = options.retry();
+        var replayable = retry.replayWrites() && !isSingleUse(path);
         for (var attempt = 0; ; attempt++) {
             var builder = createRequest(method, uri, body, bodyLength, modifiers, states, deadline, hasDeadline, timedOut);
             for (var callback : modifiers.requestCallbacks())
@@ -991,12 +992,13 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                 // A send that was interrupted fails as an IOException, the interrupt status set.
                 if (Thread.currentThread().isInterrupted())
                     throw new InterruptedException();
-                if (attempt >= retry.retryMax() || !mayResend(method, e) || !checkRetry.shouldRetry(0, e))
+                if (attempt >= retry.retryMax() || !(replayable || mayResend(method, e)) || !checkRetry.shouldRetry(0, e))
                     throw e;
                 failure = e;
             }
 
-            if (failure == null && (attempt >= retry.retryMax() || !checkRetry.shouldRetry(response.statusCode(), null)))
+            if (failure == null && (attempt >= retry.retryMax() || !(replayable || mayResend(method, response.statusCode()))
+                    || !checkRetry.shouldRetry(response.statusCode(), null)))
                 return new Sent(described, response);
 
             var status = response == null ? 0 : response.statusCode();
@@ -1037,10 +1039,31 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     // a token created, a secret written - before the connection failed, so it is sent again only
     // when it certainly never left: the connection was refused or never made.
     static boolean mayResend(String method, IOException e) {
+        return !isWrite(method) || e instanceof java.net.ConnectException || e instanceof java.net.http.HttpConnectTimeoutException;
+    }
+
+    // Whether a request answered statusCode may be sent again: a write only on an answer that means
+    // Vault turned it away before acting on it - a replication state it hadn't reached yet, or a rate
+    // limit. After a 5xx, a proxy's 502 or 503 among them, it may have been made.
+    static boolean mayResend(String method, int statusCode) {
+        return !isWrite(method) || statusCode == 412 || statusCode == 429;
+    }
+
+    private static boolean isWrite(String method) {
         return switch (method) {
-            case "GET", "HEAD", "DELETE", "LIST" -> true;
-            default -> e instanceof java.net.ConnectException || e instanceof java.net.http.HttpConnectTimeoutException;
+            case "GET", "HEAD", "DELETE", "LIST" -> false;
+            default -> true;
         };
+    }
+
+    // Whether path (under /v1/) uses up the token it is sent with - sys/wrapping/unwrap or rewrap - as
+    // Vault reads it: percent-decoded, with empty segments ignored, under any namespace given in it.
+    static boolean isSingleUse(String path) {
+        var decoded = java.net.URLDecoder.decode(path.replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8);
+        var segments = java.util.Arrays.stream(decoded.split("/")).filter(s -> !s.isEmpty()).toList();
+        var count = segments.size();
+        return count >= 4 && segments.getFirst().equals("v1") && segments.get(count - 3).equals("sys") && segments.get(count - 2).equals("wrapping")
+                && (segments.getLast().equals("unwrap") || segments.getLast().equals("rewrap"));
     }
 
     // Sends the request with the token, if any, in its header (VaultHttp.withToken).

@@ -34,7 +34,8 @@ class VaultClientResilienceTest {
     @ParameterizedTest
     @ValueSource(ints = {500, 502, 503, 429, 412})
     void aRetryableStatus_IsRetried_EachAttemptWithTheTokenAndBody(int status) {
-        try (var t = TestClient.create()) {
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryWaitMin(Duration.ZERO).retryWaitMax(Duration.ZERO)
+                .replayWrites(true).build()))) {
             t.vault().then(status, "{\"errors\":[\"busy\"]}");
 
             await(t.client().writeAsync("a", Map.of("k", "v")));
@@ -114,6 +115,30 @@ class VaultClientResilienceTest {
 
         assertEquals(expected, VaultClient.mayResend(method, failure));
         assertTrue(VaultClient.mayResend("POST", new java.net.http.HttpConnectTimeoutException("timed out")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"412,3", "429,3", "500,1", "502,1", "503,1"})
+    void aWrite_IsRetried_OnlyOnAStatusVaultAnswersBeforeActing(int status, int sent) {
+        try (var t = TestClient.create()) {
+            t.vault().respond = r -> new FakeVault.Answer(status, "");
+
+            assertFailsWith(VaultResponseException.class, t.client().writeAsync("auth/token/create", Map.of()));
+            assertEquals(sent, t.vault().requests().size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"a,3", "sys/wrapping/unwrap,1", "ns1/sys/wrapping/rewrap,1"})
+    void replayWrites_SendsAWriteAgain_ButNeverAnUnwrap(String path, int sent) {
+        var retry = VaultRetryOptions.builder().retryWaitMin(Duration.ZERO).retryWaitMax(Duration.ZERO).replayWrites(true).build();
+        assertTrue(retry.toBuilder().build().replayWrites());
+        try (var t = TestClient.create(o -> o.retry(retry))) {
+            t.vault().respond = r -> new FakeVault.Answer(503, "");
+
+            assertFailsWith(VaultResponseException.class, t.client().writeAsync(path, Map.of()));
+            assertEquals(sent, t.vault().requests().size());
+        }
     }
 
     @Test

@@ -18,6 +18,42 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** What is checked about a Key Vault response before it is trusted. */
 class KeyVaultResponsesTest {
+    private static String forClient(String body) {
+        var error = new KeyVaultResponses.ErrorBody(1024);
+        error.add(java.nio.ByteBuffer.wrap(body.getBytes(StandardCharsets.UTF_8)));
+        return new String(error.forClient(403), StandardCharsets.UTF_8);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "{\"error\":{\"code\":\"Forbidden\",\"message\":\"m\",\"innererror\":{\"code\":\"AccessDenied\"}}}",
+        " {\"error\" : {} } "})
+    void keyVaultsOwnError_IsLeftForTheClient(String body) {
+        assertEquals(body, forClient(body));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "",
+        "S3CRET",
+        "{\"value\":\"S3CRET\"}",
+        "{\"error\":{\"code\":\"Forbidden\"},\"value\":\"S3CRET\"}",
+        "{\"value\":\"S3CRET\",\"error\":{\"code\":\"Forbidden\"}}",
+        "{\"error\":\"S3CRET\"}",
+        "{\"error\":{\"code\":\"S3CRET\"}",
+        "{\"error\":{}} S3CRET"})
+    void anyOtherErrorBody_IsWithheld(String body) {
+        var shown = forClient(body);
+
+        assertFalse(shown.contains("S3CRET"));
+        assertTrue(shown.contains("\"code\":\"ResponseWithheld\"") && shown.contains("403"), shown);
+    }
+
+    @Test
+    void anErrorBodyAtTheLimit_IsWithheld() {
+        assertTrue(forClient("{\"error\":{\"message\":\"" + "x".repeat(2000) + "\"}}").contains("ResponseWithheld"));
+    }
+
     private static boolean isSecretNotFound(String body) {
         return KeyVaultResponses.isSecretNotFound(body.getBytes(StandardCharsets.UTF_8));
     }

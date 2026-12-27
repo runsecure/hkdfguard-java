@@ -1560,7 +1560,7 @@ Each says what can happen, when, and what to do about it.
 
 The PEM key scheme allowlist, the Vault `redirectOrigins` list, the Vault
 response size cap, the KV version mismatch error, the Vault TLS skip-verify warning, the Unix ACL
-checks, the stricter Vault client retry, 3xx and path rules, and ASCII-only case folding in
+checks, the stricter Vault client 3xx and path rules, and ASCII-only case folding in
 certificate subjects are in this library and not yet in .NET's.
 
 ## Upgrading from 0.9.2

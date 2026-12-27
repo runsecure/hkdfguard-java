@@ -317,4 +317,59 @@ class UnixKeyFileChecksTest {
         assertEquals(KEY_FILE, fs.resolve(KEY_FILE, KeyFileTrust.ADMINISTRATORS_ONLY.withUnixGroupIds(ROOT)));
     }
 
+    // --- A folder written into -----------------------------------------------------------------
+
+    // /home/app/out, APP's from /home/app down, and /tmp, root's and sticky.
+    private static FileSystem writerFiles() {
+        return new FileSystem().dir("/").dir("/home").dir("/home/app", APP, MODE_755, APP).dir("/home/app/out", APP, MODE_755, APP)
+                .dir("/tmp", ROOT, MODE_1777, ROOT).dir("/tmp/out", APP, MODE_755, APP);
+    }
+
+    private static void verifyFolder(FileSystem fs, String folder) throws IOException {
+        UnixKeyFileChecks.verifyPrivateFolder(folder, APP, fs.entries::get, fs.links::get);
+    }
+
+    private static void assertNotPrivate(FileSystem fs, String folder, String why) {
+        var ex = assertThrows(AccessDeniedException.class, () -> verifyFolder(fs, folder));
+        assertTrue(ex.getMessage().contains(why), ex.getMessage());
+    }
+
+    @Test
+    void aFolderOnlyTheWriterAndRootCanChange_IsPrivate() throws IOException {
+        var fs = writerFiles().link("/work", "/home/app");
+        for (var folder : List.of("/home/app/out", "/home", "/tmp/out", "/work/out"))
+            verifyFolder(fs, folder);
+    }
+
+    @Test
+    void aFolderSomeoneElseCouldChange_IsNotPrivate() {
+        assertNotPrivate(writerFiles().dir("/home/app/out", DEPLOYER, MODE_755, DEPLOYER), "/home/app/out", "uid " + DEPLOYER);
+        assertNotPrivate(writerFiles().dir("/home/app/out", APP, MODE_775, APP), "/home/app/out", "writable by group");
+        assertNotPrivate(writerFiles().dir("/home/app/out", APP, 0757, APP), "/home/app/out", "writable by every user");
+        assertNotPrivate(writerFiles(), "/tmp", "writable by every user");
+        assertNotPrivate(writerFiles().file("/home/app/file", APP, MODE_640, APP), "/home/app/file", "not a folder");
+
+        var granted = writerFiles();
+        granted.entries.put("/home/app/out", withAcl(granted.entries.get("/home/app/out"), new UnixAclWriter(UnixAclWriter.Kind.USER, DEPLOYER)));
+        assertNotPrivate(granted, "/home/app/out", "access control list");
+    }
+
+    @Test
+    void aFolderUnderOneSomeoneElseCouldChange_IsNotPrivate() {
+        assertNotPrivate(writerFiles().dir("/home/app", DEPLOYER, MODE_755, DEPLOYER), "/home/app/out", "'/home/app'");
+        assertNotPrivate(writerFiles().dir("/home/app", APP, MODE_775, APP), "/home/app/out", "'/home/app' is writable by group");
+        // Sticky, but its owner isn't root.
+        assertNotPrivate(writerFiles().dir("/home/app", APP, MODE_1777, APP), "/home/app/out", "'/home/app' is writable by every user");
+    }
+
+    @Test
+    void aLinkedFolder_IsNotPrivate_NorOneThroughAnothersLink() {
+        assertNotPrivate(writerFiles().link("/home/app/link", "/home/app/out", APP), "/home/app/link", "symbolic link");
+        assertNotPrivate(writerFiles().link("/tmp/link", "/home/app", DEPLOYER), "/tmp/link/out", "uid " + DEPLOYER);
+    }
+
+    @Test
+    void aMissingFolder_IsNotFound() {
+        assertThrows(NoSuchFileException.class, () -> verifyFolder(writerFiles(), "/home/app/none"));
+    }
 }
