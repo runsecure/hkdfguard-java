@@ -6,6 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.IOException;
 import java.io.InputStream;
@@ -266,7 +267,8 @@ public final class VaultHttp {
         var builder = newHttpClientBuilder();
         if (hasTls) {
             if (tls.insecureSkipVerify())
-                logger.warn("TLS certificate verification is off for HashiCorp Vault (insecureSkipVerify, or VAULT_SKIP_VERIFY): anyone between"
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 3).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "CertificateVerificationSkipped")
+                        .log("TLS certificate verification is off for HashiCorp Vault (insecureSkipVerify, or VAULT_SKIP_VERIFY): anyone between"
                         + " this process and Vault can read every token and secret sent. Use it only against a throwaway dev server.");
             builder.sslContext(tls.createSslContext());
         }

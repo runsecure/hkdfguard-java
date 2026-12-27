@@ -103,7 +103,7 @@ Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
 | `hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriterImpl`: `id` for the latest version's whole payload or `id#key` for a member of a JSON object payload, read with AccessSecretVersion; each payload checked against its CRC32C and the secret it names, encrypted straight from the parsed bytes and zeroed, as is gRPC's receive buffer (Java 25+) |
 | `hkdfguard-pipeline-hashicorpvault`   | HkdfGuard.Pipeline.HashiCorpVault    | `HashiCorpVaultSecretPipelineWriterImpl` over one HashiCorp Vault KV engine, version 1 or 2, through `java.net.http`: `path` or `path#key`, a name without a key reading `HashiCorpVaultPipelineOptions.defaultKey`; the token comes from a `VaultTokenSource`, in plaintext zeroed once sent, so no key ring is needed (Java 25+) |
 | `hkdfguard-options`                   | HkdfGuard.Options                    | `HkdfGuardOptions`, `KeyFileOptions` (a version, a path and an optional algorithm), `OptionsValidationException` |
-| `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache`; files are read through `TrustedFile` (see [Loading a certificate](#loading-a-certificate)) (Java 25+) |
+| `hkdfguard-options-certificate`       | HkdfGuard.Options.Certificate        | `CertificateOptions` (with `CertificateStoreOptions`, `LinuxOpenSslProviderOptions`, `CertificateFileOptions`), `CertificateOptionsValidator`, `CertificateOptionsLoader` (`load`/`loadAsync`), `LoadedCertificate`, `CertificateOptionsValidationException`: where one certificate and its private key are opened from - the Windows store or the macOS keychain through the JDK's `KeyStore`, chosen by subject or thumbprint, or a password-protected PKCS#12 or PEM file whose password comes from a `ProtectedReadOnlyCache`; files are read through `TrustedFile` (see [Loading a certificate](#loading-a-certificate)) (Java 25+) |
 | `hkdfguard-integration-configurationresolver` | HkdfGuard.Integration.ConfigurationResolver (and the parts of ConfigurationResolver it uses) | `ProtectedCacheValueProvider`: a value provider over any `ProtectedReadOnlyCache`, so `${name}` items in a template resolve from the protected caches, each value decrypted into a scratch array copied into the resolver's buffer and zeroed, never a string; `ResolvingProtectedCacheCollection`: a cache collection whose values may be templates, resolved on first lookup, then cached encrypted until invalidated or the ring retires the key it is under. Ported alongside them: `ConfigurationItemResolver`, `ConfigurationItemReaderImpl`, `DefaultToken`, `ValueProviderBase`, `CompositeValueProvider`, `ConfigurationResolverBuilderImpl` (see [docs/how-to/resolve-configuration-templates.md](docs/how-to/resolve-configuration-templates.md)) |
 | `hkdfguard-spring-boot-starter`       | HkdfGuard.DependencyInjection, HkdfGuard.EncryptedConfiguration | Spring Boot 4 auto-configuration of the key ring, `ProtectedEnvironment`, and an Actuator health indicator |
 
@@ -224,8 +224,9 @@ older configuration values were written under), `HkdfGuard.Integration.*` and `H
   are off-heap and zeroed before release. Process hardening, which blocks core dumps, debugger
   attachment and the JVM's attach and JDWP channels, is what keeps such copies out of reach.
 - **Logging**: a null logger means the class's own SLF4J logger. .NET's Critical level is ERROR
-  with the `CRITICAL` marker; the event id travels as the `hkdfguard.event_id` key-value. The ids
-  are .NET's, plus three of Java's own: event 11, `BackgroundTaskTerminated`; event 20,
+  with the `CRITICAL` marker; the event id and name travel as the `event.id` and
+  `event.name` key-values, the same keys as the other ports' (the id was `hkdfguard.event_id` before). The ids and
+  names are .NET's, plus event 22, `BackgroundTaskTerminated` (11 before), which Python shares; and two of Java's own: event 20,
   `SensitiveLoggingChanged` - a warning whenever sensitive logging is turned on, information when
   it is turned off, since any code in the process can call `setSensitiveLoggingEnabled`; and event
   21, `UnprotectedPrivateKeyLoaded`, a warning each time a certificate's private key is read from
@@ -383,8 +384,8 @@ setting it by hand where the three could drift apart (see
 
 `hkdfguard-options-certificate` describes one certificate and its private key as configuration, and
 opens it. `CertificateOptions` sets exactly one source - `windows` or `macOS` (a store location,
-store name and the certificate's subject), `linux` (an OpenSSL provider certificate), or `file` (a
-PKCS#12 or PEM file) - and `requirePrivateKey` (true by default). It is a JavaBean, and
+store name and the certificate's subject, unless `thumbprint` pins it), `linux` (an OpenSSL provider certificate), or `file` (a
+PKCS#12 or PEM file) - with `requirePrivateKey` (true by default) and, optionally, `thumbprint`. It is a JavaBean, and
 `CertificateOptions.fromMap` reads the same `appsettings.json` section .NET binds, matching keys and
 enum values ignoring case, `_` and `-`. A file's password is never in the options:
 `passwordSecretName` names the secret a `ProtectedReadOnlyCache` holds it under - a
@@ -420,8 +421,20 @@ case): never as a substring, so `CN=api` doesn't match
 (it leaves DC, emailAddress and serialNumber as hex). Whitespace inside a value isn't folded, as in
 .NET. Only the chosen certificate's key is asked for, and only when it is required. The loader
 never writes to the store, though the JDK opens it with whatever access the account has. Matching by
-subject trusts whoever can add a certificate to the store to choose it: keep it to a store only
-administrators can write, such as LocalMachine's My.
+subject alone trusts whoever can add a certificate to the store to choose it: keep it to a store only
+administrators can write, such as LocalMachine's My, or pin the certificate by its thumbprint.
+
+**`thumbprint` pins one certificate**, whichever source it comes from: its SHA-1 (40 hex digits, as
+Windows and macOS show it) or SHA-256 (64 hex digits) hash, ignoring case, spaces, colons, hyphens and
+the invisible marks Windows' certificate dialog copies along. From a store, only that certificate is
+chosen, and `subject` becomes optional (with both, both must match); from a file, a certificate with
+any other thumbprint is refused. A renewed certificate has a new thumbprint, so change this with it.
+Binding with Spring instead of `fromMap`, set `ignoreUnknownFields = false`: a misspelled
+`thumbprint` is otherwise dropped without a word, and the pin with it.
+
+```json
+"Certificate": { "Thumbprint": "3A1F...C9", "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My" } }
+```
 
 | Configured | Windows (SunMSCAPI, JDK 19+) | macOS (Apple provider) |
 |---|---|---|
@@ -1637,6 +1650,8 @@ This repository keeps no separate release notes; this section is the list of bre
 - `CertificateOptionsLoader` refuses a PEM certificate file that also holds a private key. Split a
   combined certificate-and-key file in two. It also refuses a PKCS#12 file with a private key in the
   clear, which the JDK passes over: export it again with the key encrypted, or without it.
+- New: `CertificateOptions.Thumbprint` pins the certificate to load, by SHA-1 or SHA-256, wherever it
+  comes from (see [Loading a certificate](#loading-a-certificate)).
 
 **Loading the native library**
 
@@ -1678,7 +1693,10 @@ This repository keeps no separate release notes; this section is the list of bre
   `hkdfguard.key_access_suspended` event (`EventNames.KEY_ACCESS_SUSPENDED`) and the
   `consecutive_failures` and `key_file.path` attributes are gone with what produced them.
 - Log events 3-5 (refresh), 12-13 (key file age), `FailOpenEnabled` and `KeyWrapperWithoutContext`
-  are gone. Event 14 is now `EphemeralKeyRotationStarted`, and 15-19 report native key state (see
+  are gone. An entry's event id is the `event.id` key-value (was `hkdfguard.event_id`), and its
+  name the new `event.name`: update any log query or alert that uses them.
+  `BackgroundTaskTerminated` is event 22 (was 11). The Vault client's entries carry them too:
+  `Retrying` (1), `FollowingRedirect` (2) and `CertificateVerificationSkipped` (3). Event 14 is now `EphemeralKeyRotationStarted`, and 15-19 report native key state (see
   [Differences from .NET, by design](#differences-from-net-by-design)).
 
 ## Building

@@ -39,8 +39,8 @@ import org.slf4j.LoggerFactory;
  * {@link LoadedCertificate} the caller owns and closes.
  * <ul>
  * <li>A store ({@link CertificateOptions#getWindows() windows}, {@link CertificateOptions#getMacOS()
- * macOS}) is opened through the JDK's KeyStore for it, and of the certificates whose subject is the
- * one named, the one valid now - with its private key, when one is required - that expires last is
+ * macOS}) is opened through the JDK's KeyStore for it, and of the certificates with the subject and
+ * thumbprint configured, the one valid now - with its private key, when one is required - that expires last is
  * returned. Only that one's key is asked for, and the store hands over a handle to it (on Windows,
  * SunMSCAPI's CNG or CryptoAPI handle), never the key itself. The loader never writes to the store,
  * though the JDK opens it with whatever access the account has; it has no read-only mode.</li>
@@ -69,8 +69,9 @@ import org.slf4j.LoggerFactory;
  * the deployment's to do. Grant hkdfguard-securefile and hkdfguard-platform native access.
  *
  * <p>
- * Whatever the source, a certificate that isn't valid now, or that has no private key when one is
- * required, is refused. The result holds a private key only when one is required.
+ * Whatever the source, a certificate that isn't valid now, that has no private key when one is
+ * required, or that doesn't have {@link CertificateOptions#getThumbprint()}'s thumbprint when one is
+ * set, is refused. The result holds a private key only when one is required.
  *
  * <p>.NET moves a PEM key on Windows out of the ephemeral key it imports as, so SChannel can present
  * it as a TLS server's; JSSE signs with any JDK key, so there is nothing to move and the Java loader
@@ -181,7 +182,8 @@ public final class CertificateOptionsLoader {
      * @throws CryptographicException                a file isn't a certificate or key, its password
      *                                               encryption isn't one accepted, the password is
      *                                               wrong or longer than {@link #MAX_PASSWORD_LENGTH},
-     *                                               or a store couldn't be opened
+     *                                               a store couldn't be opened, or the certificate
+     *                                               doesn't have the thumbprint pinned
      * @throws UncheckedIOException                  a file couldn't be read: it doesn't exist
      *                                               (NoSuchFileException), its location isn't trusted
      *                                               or this account may not read it
@@ -367,11 +369,12 @@ public final class CertificateOptionsLoader {
     // Opens the one source options sets, which validation has made sure of, and checks the result.
     private LoadedCertificate open(CertificateOptions options, char[] password) {
         var require = options.isRequirePrivateKey();
+        var thumbprint = Thumbprints.normalize(options.getThumbprint());
         LoadedCertificate certificate;
         if (options.getWindows() != null)
-            certificate = fromStore(StoreTypes.windows(options.getWindows().getStoreLocation(), options.getWindows().getStoreName()), options.getWindows(), require);
+            certificate = fromStore(StoreTypes.windows(options.getWindows().getStoreLocation(), options.getWindows().getStoreName()), options.getWindows(), require, thumbprint);
         else if (options.getMacOS() != null)
-            certificate = fromStore(StoreTypes.macOS(options.getMacOS().getStoreLocation(), options.getMacOS().getStoreName()), options.getMacOS(), require);
+            certificate = fromStore(StoreTypes.macOS(options.getMacOS().getStoreLocation(), options.getMacOS().getStoreName()), options.getMacOS(), require, thumbprint);
         else if (options.getLinux() != null)
             certificate = fromProvider(options.getLinux(), require);
         else
@@ -379,6 +382,9 @@ public final class CertificateOptionsLoader {
 
         try {
             var leaf = certificate.getCertificate();
+            if (thumbprint != null && !Thumbprints.matches(leaf, thumbprint))
+                throw new CryptographicException("The certificate '" + quoted(leaf.getSubjectX500Principal()) + "' (thumbprint " + Thumbprints.of(leaf)
+                        + ") isn't the one Thumbprint pins (" + quoted(options.getThumbprint()) + ").");
             if (require && !certificate.hasPrivateKey())
                 throw new IllegalStateException("The certificate '" + quoted(leaf.getSubjectX500Principal()) + "' has no private key.");
             if (!isValidNow(leaf))
@@ -394,32 +400,37 @@ public final class CertificateOptionsLoader {
     private record Candidate(String alias, X509Certificate certificate, boolean hasKey) {
     }
 
-    private LoadedCertificate fromStore(String type, CertificateStoreOptions store, boolean requirePrivateKey) {
+    private LoadedCertificate fromStore(String type, CertificateStoreOptions store, boolean requirePrivateKey, String thumbprint) {
         if (type == null)
             throw new IllegalStateException("The JDK has no KeyStore for the " + StoreTypes.display(store.getStoreLocation()) + " "
                     + StoreTypes.display(store.getStoreName()) + " store.");
-        var subject = new X500Principal(store.getSubject());
+        var subject = store.getSubject() == null ? null : new X500Principal(store.getSubject());
         var where = "The " + StoreTypes.display(store.getStoreLocation()) + " " + StoreTypes.display(store.getStoreName()) + " store";
         try {
             var keyStore = openStore.open(type);
 
             // Compared decoded, as each certificate states its subject, so how either side encodes its
-            // strings doesn't matter; ignoring case, as distinguished names compare.
+            // strings doesn't matter; ignoring case, as distinguished names compare. A thumbprint, when
+            // pinned, narrows that to the one certificate no other can stand in for.
             var named = new ArrayList<Candidate>();
             for (var alias : Collections.list(keyStore.aliases())) {
                 if (keyStore.getCertificate(alias) instanceof X509Certificate certificate
-                        && DistinguishedNames.sameName(certificate.getSubjectX500Principal(), subject))
+                        && (subject == null || DistinguishedNames.sameName(certificate.getSubjectX500Principal(), subject))
+                        && (thumbprint == null || Thumbprints.matches(certificate, thumbprint)))
                     named.add(new Candidate(alias, certificate, keyStore.isKeyEntry(alias)));
             }
             var chosen = named.stream()
                     .filter(c -> isValidNow(c.certificate()) && (!requirePrivateKey || c.hasKey()))
                     .max(Comparator.comparing(c -> c.certificate().getNotAfter()))
                     .orElse(null);
-            if (chosen == null)
+            if (chosen == null) {
+                var wanted = subject == null ? "whose thumbprint is " + thumbprint
+                        : "whose subject is '" + quoted(store.getSubject()) + "'" + (thumbprint == null ? "" : " and thumbprint " + thumbprint);
                 throw new IllegalStateException(named.isEmpty()
-                        ? where + " holds no certificate whose subject is '" + quoted(store.getSubject()) + "'."
-                        : where + "'s " + named.size() + " certificate(s) whose subject is '" + quoted(store.getSubject()) + "' are all "
+                        ? where + " holds no certificate " + wanted + "."
+                        : where + "'s " + named.size() + " certificate(s) " + wanted + " are all "
                                 + (requirePrivateKey ? "expired, not yet valid, or without a private key." : "expired or not yet valid."));
+            }
 
             // Only the chosen one's key, and only when it is required: on Windows a handle to the key
             // in CNG or CryptoAPI.

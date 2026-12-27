@@ -231,6 +231,71 @@ class CertificateOptionsLoaderTest {
     }
 
     @Test
+    void aThumbprint_PinsAStoresCertificate_WithOrWithoutItsSubject() {
+        var pinned = entry(-200, 100);
+        var renewed = entry(-5, 400);
+        for (var algorithm : List.of("SHA-1", "SHA-256")) {
+            var options = store(null, true);
+            options.setThumbprint(thumbprint(pinned.chain()[0], algorithm));
+            try (var certificate = loader(renewed, pinned).load(options)) {
+                assertEquals(pinned.chain()[0], certificate.getCertificate());
+            }
+            options.getWindows().setSubject(SUBJECT);
+            try (var certificate = loader(renewed, pinned).load(options)) {
+                assertEquals(pinned.chain()[0], certificate.getCertificate());
+            }
+        }
+    }
+
+    @Test
+    void aStoreWithoutTheCertificatePinned_SaysWhichWasMeant() {
+        var pinned = entry(-1, 100);
+        var thumbprint = thumbprint(pinned.chain()[0], "SHA-1");
+        var options = store(null, true);
+        options.setThumbprint(thumbprint.toLowerCase(java.util.Locale.ROOT));
+        assertEquals("The LocalMachine My store holds no certificate whose thumbprint is " + thumbprint + ".",
+                assertThrows(IllegalStateException.class, () -> loader(entry(-1, 100)).load(options)).getMessage());
+
+        options.getWindows().setSubject("CN=other");
+        assertEquals("The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint " + thumbprint + ".",
+                assertThrows(IllegalStateException.class, () -> loader(pinned).load(options)).getMessage());
+
+        var expired = entry(-400, -1);
+        var expiredOptions = store(null, true);
+        expiredOptions.setThumbprint(thumbprint(expired.chain()[0], "SHA-1"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> loader(expired, entry(-1, 100)).load(expiredOptions)).getMessage()
+                .contains("1 certificate(s) whose thumbprint is"));
+    }
+
+    @Test
+    void aFilesCertificate_MustHaveTheThumbprintPinned() throws Exception {
+        var key = TestCertificates.ec();
+        var original = TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300));
+        var options = pfx(write("tls.pfx", pkcs12(key, original, PASSWORD.toCharArray())));
+        options.setThumbprint(thumbprint(original, "SHA-256"));
+        try (var loaded = loader().load(options); var loadedAsync = loader().loadAsync(options).join()) {
+            assertEquals(original, loaded.getCertificate());
+            assertEquals(original, loadedAsync.getCertificate());
+        }
+
+        var other = "00".repeat(20);
+        options.setThumbprint(other);
+        var ex = assertThrows(CryptographicException.class, () -> loader().load(options));
+        assertEquals("The certificate '" + SUBJECT + "' (thumbprint " + thumbprint(original, "SHA-1") + ") isn't the one Thumbprint pins (" + other + ").",
+                ex.getMessage());
+        assertInstanceOf(CryptographicException.class, failure(loader().loadAsync(options)));
+    }
+
+    private static String thumbprint(X509Certificate certificate, String algorithm) {
+        try {
+            return java.util.HexFormat.of().withUpperCase()
+                    .formatHex(java.security.MessageDigest.getInstance(algorithm).digest(certificate.getEncoded()));
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
     void eachWindowsStore_OpensItsSunMscapiKeyStore() {
         var options = store();
         var expected = List.of("Windows-MY-CURRENTUSER", "Windows-ROOT-CURRENTUSER", "Windows-MY-LOCALMACHINE", "Windows-ROOT-LOCALMACHINE");

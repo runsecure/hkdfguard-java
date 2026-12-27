@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import java.io.IOException;
@@ -896,10 +897,10 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             // Paths, which can name secrets, only while sensitive logging is on; else the method
             // and where the redirect goes.
             if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
-                logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
+                logger.atInfo().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 2).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "FollowingRedirect")
                         .log("Vault redirected {} '{}' to {}; following it.", method, VaultResponseException.quote(path, 256), withoutQuery(target));
             else
-                logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
+                logger.atInfo().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 2).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "FollowingRedirect")
                         .log("Vault redirected {} to {}; following it.", method, origin(target));
             VaultHttp.closeQuietly(response.body());
             uri = target;
@@ -1018,10 +1019,12 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                     : sensitive ? shownWithSensitiveLogging(failure) : RedactedException.describe(failure);
             // The path, which can name a secret, only while sensitive logging is on.
             if (sensitive)
-                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} '{}' failed ({}); retry {} of {} in {}.", method, VaultResponseException.quote(path, 256),
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 1).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "Retrying")
+                        .log("Vault request {} '{}' failed ({}); retry {} of {} in {}.", method, VaultResponseException.quote(path, 256),
                         reason, attempt + 1, retry.retryMax(), delay);
             else
-                logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} failed ({}); retry {} of {} in {}.", method,
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 1).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "Retrying")
+                        .log("Vault request {} failed ({}); retry {} of {} in {}.", method,
                         reason, attempt + 1, retry.retryMax(), delay);
             Thread.sleep(delay);
         }

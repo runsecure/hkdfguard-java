@@ -7,7 +7,7 @@ import org.slf4j.MarkerFactory;
 /**
  * The log messages every component that accepts an SLF4J {@link Logger} shares - the counterpart
  * of the .NET library's HkdfGuardLoggerExtensions, with the same event ids and messages. Each entry
- * carries its event id as the {@link #EVENT_ID_KEY} key-value, so a structured backend can filter
+ * carries its event id and name as the {@link #EVENT_ID_KEY} and {@link #EVENT_NAME_KEY} key-values, so a structured backend can filter
  * on it exactly as on a .NET EventId. A null logger is accepted and ignored.
  * <p>
  * Mirrors logSensitiveOperation/recordException's gating: {@link #sensitiveOperationLogged} is only
@@ -19,8 +19,11 @@ import org.slf4j.MarkerFactory;
  * sent.
  */
 public final class HkdfGuardLog {
-    /** The key-value every entry carries its event id under. */
-    public static final String EVENT_ID_KEY = "hkdfguard.event_id";
+    /** The key-value every entry carries its event id under, the same key in every port. */
+    public static final String EVENT_ID_KEY = "event.id";
+
+    /** The key-value every entry carries its event's name under - .NET's, "OperationFailed" say. */
+    public static final String EVENT_NAME_KEY = "event.name";
 
     /**
      * Marks entries .NET logs at Critical, which SLF4J has no level for: they are logged at ERROR
@@ -31,7 +34,7 @@ public final class HkdfGuardLog {
     public static final int SENSITIVE_OPERATION_LOGGED = 1;
     public static final int OPERATION_FAILED = 2;
     // Event ids 3-5 (the refresh loop's KeyRefreshFailed, KeyAccessSuspended, KeyAccessResumed)
-    // and 12-13 (the key-file age entries) were removed with what logged them and are not reused.
+    // and 11-13 (the key-file age entries) were removed with what logged them and are not reused.
     // Java's own FailOpenEnabled (14) and KeyWrapperWithoutContext (15) went with them: 14 is now
     // EphemeralKeyRotationStarted, and 15-19 are the native key-state events, as in .NET.
     public static final int EPHEMERAL_KEY_ROTATED = 6;
@@ -39,8 +42,6 @@ public final class HkdfGuardLog {
     public static final int EPHEMERAL_KEY_RETIRED = 8;
     public static final int EPHEMERAL_KEY_RETIREMENT_FAILED = 9;
     public static final int ENCRYPTION_BUDGET_WARNING = 10;
-    /** Java's own: .NET's timers can't die with an exception the way a Java scheduled task does. */
-    public static final int BACKGROUND_TASK_TERMINATED = 11;
     public static final int EPHEMERAL_KEY_ROTATION_STARTED = 14;
     public static final int NATIVE_KEY_ACCESS_SUSPENDED = 15;
     public static final int NATIVE_KEY_ACCESS_RESUMED = 16;
@@ -51,6 +52,11 @@ public final class HkdfGuardLog {
     public static final int SENSITIVE_LOGGING_CHANGED = 20;
     /** Java's own: a certificate's private key was read from a file without a password. */
     public static final int UNPROTECTED_PRIVATE_KEY_LOADED = 21;
+    /**
+     * Java's and Python's: .NET's timers can't die with an exception the way a scheduled task does.
+     * It was 11 in Java, a number .NET had used for a key-file age entry.
+     */
+    public static final int BACKGROUND_TASK_TERMINATED = 22;
 
     private HkdfGuardLog() {
     }
@@ -76,6 +82,7 @@ public final class HkdfGuardLog {
 
         logger.atDebug()
                 .addKeyValue(EVENT_ID_KEY, SENSITIVE_OPERATION_LOGGED)
+                .addKeyValue(EVENT_NAME_KEY, "SensitiveOperationLogged")
                 .log("{} completed for {}.", operationName, name);
     }
 
@@ -86,6 +93,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, OPERATION_FAILED)
+                .addKeyValue(EVENT_NAME_KEY, "OperationFailed")
                 .setCause(loggable(exception))
                 .log("{} failed.", operationName);
     }
@@ -97,6 +105,7 @@ public final class HkdfGuardLog {
 
         logger.atInfo()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_ROTATED)
+                .addKeyValue(EVENT_NAME_KEY, "EphemeralKeyRotated")
                 .log("Ephemeral key rotated: version {} is now current.", keyVersion);
     }
 
@@ -110,6 +119,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_ROTATION_FAILED)
+                .addKeyValue(EVENT_NAME_KEY, "EphemeralKeyRotationFailed")
                 .setCause(loggable(exception))
                 .log("Ephemeral key rotation failed; version {} stays current until the next attempt.", keyVersion);
     }
@@ -124,6 +134,7 @@ public final class HkdfGuardLog {
 
         logger.atInfo()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_RETIRED)
+                .addKeyValue(EVENT_NAME_KEY, "EphemeralKeyRetired")
                 .log("Ephemeral key retired: version {} has been removed and its key zeroed; values encrypted under it no longer decrypt.", keyVersion);
     }
 
@@ -134,6 +145,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_RETIREMENT_FAILED)
+                .addKeyValue(EVENT_NAME_KEY, "EphemeralKeyRetirementFailed")
                 .setCause(loggable(exception))
                 .log("Ephemeral key version {} was removed from the ring, but disposing it failed.", keyVersion);
     }
@@ -149,6 +161,7 @@ public final class HkdfGuardLog {
 
         logger.atInfo()
                 .addKeyValue(EVENT_ID_KEY, EPHEMERAL_KEY_ROTATION_STARTED)
+                .addKeyValue(EVENT_NAME_KEY, "EphemeralKeyRotationStarted")
                 .log("Early ephemeral key rotation started: version {} can no longer encrypt ({}).", keyVersion, reason);
     }
 
@@ -162,6 +175,7 @@ public final class HkdfGuardLog {
 
         logger.atWarn()
                 .addKeyValue(EVENT_ID_KEY, ENCRYPTION_BUDGET_WARNING)
+                .addKeyValue(EVENT_NAME_KEY, "EncryptionBudgetWarning")
                 .log("This key has performed {} encryptions of its {} limit; rotate it before the limit, when it stops encrypting.",
                         encryptionCount, encryptionLimit);
     }
@@ -176,6 +190,7 @@ public final class HkdfGuardLog {
 
         (enabled ? logger.atWarn() : logger.atInfo())
                 .addKeyValue(EVENT_ID_KEY, SENSITIVE_LOGGING_CHANGED)
+                .addKeyValue(EVENT_NAME_KEY, "SensitiveLoggingChanged")
                 .log(enabled ? "Sensitive logging was turned on for {}: exceptions are now logged and recorded with their messages."
                         : "Sensitive logging was turned off for {}.", component);
     }
@@ -193,11 +208,13 @@ public final class HkdfGuardLog {
         if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
             logger.atWarn()
                     .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
+                    .addKeyValue(EVENT_NAME_KEY, "UnprotectedPrivateKeyLoaded")
                     .log("The private key in '{}' was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.",
                             LogText.quote(keyPath, LogText.MAX_QUOTED_PATH_LENGTH));
         else
             logger.atWarn()
                     .addKeyValue(EVENT_ID_KEY, UNPROTECTED_PRIVATE_KEY_LOADED)
+                    .addKeyValue(EVENT_NAME_KEY, "UnprotectedPrivateKeyLoaded")
                     .log("A private key was loaded without a password (File.AllowUnprotectedPrivateKey), which is for development only.");
     }
 
@@ -213,6 +230,7 @@ public final class HkdfGuardLog {
         logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, BACKGROUND_TASK_TERMINATED)
+                .addKeyValue(EVENT_NAME_KEY, "BackgroundTaskTerminated")
                 .setCause(loggable(exception))
                 .log("The {} stopped unexpectedly and will not run again until the process restarts. {}", taskName, consequence);
     }
@@ -228,6 +246,7 @@ public final class HkdfGuardLog {
         logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ACCESS_SUSPENDED)
+                .addKeyValue(EVENT_NAME_KEY, "NativeKeyAccessSuspended")
                 .log("Key access suspended for {}: the native library could not refresh it and its policy fails closed. Calls fail until a "
                         + "refresh succeeds; see the native audit log.", key);
     }
@@ -239,6 +258,7 @@ public final class HkdfGuardLog {
 
         logger.atInfo()
                 .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ACCESS_RESUMED)
+                .addKeyValue(EVENT_NAME_KEY, "NativeKeyAccessResumed")
                 .log("Key access resumed for {}.", key);
     }
 
@@ -249,6 +269,7 @@ public final class HkdfGuardLog {
 
         logger.atError()
                 .addKeyValue(EVENT_ID_KEY, NATIVE_ENCRYPTION_LIMIT_REACHED)
+                .addKeyValue(EVENT_NAME_KEY, "NativeEncryptionLimitReached")
                 .log("{} has reached its encryption limit: it no longer encrypts; values under it still decrypt.", key);
     }
 
@@ -264,6 +285,7 @@ public final class HkdfGuardLog {
         logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, NATIVE_KEY_ROTATION_REQUIRED)
+                .addKeyValue(EVENT_NAME_KEY, "NativeKeyRotationRequired")
                 .log("{} has passed the native policy's encrypt_max_age_seconds and no longer encrypts; values under it still decrypt. {}",
                         key, remedy);
     }
@@ -279,6 +301,7 @@ public final class HkdfGuardLog {
         logger.atError()
                 .addMarker(CRITICAL)
                 .addKeyValue(EVENT_ID_KEY, NATIVE_PAYLOAD_EXPIRED)
+                .addKeyValue(EVENT_NAME_KEY, "NativePayloadExpired")
                 .log("{} has passed the native policy's max_age_seconds, or its DEK is dated in the future: it no longer encrypts or decrypts.",
                         key);
     }

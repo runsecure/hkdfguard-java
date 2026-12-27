@@ -169,6 +169,7 @@ class VaultTlsOptionsTest {
         try (var insecure = VaultHttp.httpClient(null, VaultTlsOptions.builder().insecureSkipVerify(true).build(), logger)) {
             assertEquals(1, logger.entries().size());
             assertEquals(Level.WARN, logger.entries().get(0).level());
+            assertEquals(3, logger.entries().get(0).eventId());
             assertTrue(logger.entries().get(0).message().contains("VAULT_SKIP_VERIFY"), logger.entries().get(0).message());
         }
 

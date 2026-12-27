@@ -9,7 +9,7 @@ import org.slf4j.helpers.LegacyAbstractLogger;
 import org.slf4j.helpers.MessageFormatter;
 import org.slf4j.spi.LoggingEventAware;
 
-/** An SLF4J logger that records every entry, with the fluent API's hkdfguard.event_id. Thread-safe. */
+/** An SLF4J logger that records every entry, with the fluent API's event.id. Thread-safe. */
 final class RecordingLogger extends LegacyAbstractLogger implements LoggingEventAware {
     private static final long serialVersionUID = 1L;
 
@@ -31,7 +31,7 @@ final class RecordingLogger extends LegacyAbstractLogger implements LoggingEvent
         Object eventId = null;
         if (event.getKeyValuePairs() != null) {
             for (var pair : event.getKeyValuePairs()) {
-                if ("hkdfguard.event_id".equals(pair.key))
+                if ("event.id".equals(pair.key))
                     eventId = pair.value;
             }
         }
