@@ -53,6 +53,13 @@ public final class WindowsAccessRules {
      */
     public static final int GUARDED_ROOT_RIGHTS = DELETE_SUBDIRECTORIES_AND_FILES | CHANGE_PERMISSIONS | TAKE_OWNERSHIP | GENERIC_ALL;
 
+    /**
+     * On a folder above one being written into, what lets a principal delete or rename that folder,
+     * or an entry in it, or take over the ACL to grant it: {@link #GUARDED_ROOT_RIGHTS} and Delete,
+     * which a drive root, never deleted or renamed, may grant.
+     */
+    public static final int GUARDED_PARENT_RIGHTS = GUARDED_ROOT_RIGHTS | DELETE;
+
     // How describeRights names an access mask's bits: .NET's FileSystemRights names, then the generic bits.
     private static final String[] RIGHT_NAMES = {
             "ReadData", "WriteData", "AppendData", "ReadExtendedAttributes", "WriteExtendedAttributes", "ExecuteFile",

@@ -244,9 +244,11 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * <p>
      * Only encrypted values are written, but FilePerSecretCacheImpl refuses a folder or file anyone
      * but administrators and the principals it trusts can modify: write them where the deployment
-     * can set that, or set it once they're written. The folder must be one only this user and the
+     * can set that. The folder must already be one only this user and the
      * administrators can change: on Linux and macOS owned by this user or root and writable by no one
-     * else, as every folder above it must be (a root-owned sticky one such as /tmp aside); and nowhere
+     * else, as every folder above it must be (a root-owned sticky one such as /tmp aside); on Windows by
+     * its owner and access control list, and those of the folders above it, so one made directly under a
+     * drive's root, which usually lets every signed-in user modify it, is refused; and nowhere
      * a symbolic link or junction. The check makes system calls, so grant hkdfguard-securefile and
      * hkdfguard-platform native access ({@code --enable-native-access}).
      *

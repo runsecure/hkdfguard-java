@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.securefile;
 
 import io.github.runsecure.hkdfguard.platform.unix.UnixFiles;
+import io.github.runsecure.hkdfguard.platform.windows.WindowsSecurity;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
@@ -9,6 +10,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Locale;
 
 /** Checks a folder files are about to be written into. */
@@ -23,8 +25,10 @@ public final class SecureFileSystem {
      * with no access control list entry letting anyone else change it; every folder above it is held
      * to the same rule, but for a root-owned sticky one such as /tmp; and a symbolic link on the way
      * is followed only if root or the user owns it. The folder itself must not be a symbolic link. On
-     * Windows: the folder isn't a symbolic link, junction or other reparse point. Its access control
-     * list isn't checked there.
+     * Windows: the folder and every folder above it are owned by the user, SYSTEM, Administrators or
+     * TrustedInstaller; the folder grants no one else the right to change it or what is in it; no folder
+     * above it grants anyone else the right to delete or rename what is in it, or to take control of it;
+     * and none is a symbolic link, junction or other reparse point.
      *
      * @param folder the folder, absolute or relative to the working directory
      * @throws NoSuchFileException           the folder, or one above it, doesn't exist
@@ -48,5 +52,12 @@ public final class SecureFileSystem {
                     + " Write to the folder itself");
         if (!attributes.isDirectory())
             throw new NotDirectoryException(full.toString());
+
+        var folders = new ArrayList<String>();
+        for (var item = full; item != null; item = item.getParent())
+            folders.addFirst(item.toString());
+        WindowsFolderChecks.verifyPrivateFolder(folders, WindowsSecurity.currentUserSid(),
+                item -> WindowsSecurity.securityDescriptorOf(WindowsFolderChecks.extendedLength(item)),
+                item -> WindowsSecurity.fileAttributes(WindowsFolderChecks.extendedLength(item)), WindowsSecurity::accountName);
     }
 }
