@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.platform.unix;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * What lstat reports about one path: who owns it, its permissions, and its type - and who else its
@@ -17,8 +18,11 @@ import java.util.List;
  *                   bits, the minor in the low); 0 when not known
  * @param inode      its inode number ({@code st_ino}); 0 when not known. With device, which file it
  *                   is, so a file opened afterwards can be shown to be the one checked
+ * @param filesystem the filesystem it is on; {@link UnixFilesystem#LOCAL} when not read, as for a
+ *                   symbolic link, which is stored in a directory that is itself checked
  */
-public record UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType type, List<UnixAclWriter> aclWriters, long device, long inode) {
+public record UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType type, List<UnixAclWriter> aclWriters, long device, long inode,
+                             UnixFilesystem filesystem) {
     /** S_ISVTX: in a directory, only an entry's owner (or the directory's) may rename or remove it. */
     public static final int STICKY = 0_1000; // octal
 
@@ -28,9 +32,15 @@ public record UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType 
     /** S_IWOTH: writable by every other user. */
     public static final int OTHER_WRITE = 0_002; // octal
 
-    /** @throws NullPointerException aclWriters is null, or holds a null */
+    /** @throws NullPointerException aclWriters or filesystem is null, or aclWriters holds a null */
     public UnixFileStatus {
         aclWriters = List.copyOf(aclWriters);
+        Objects.requireNonNull(filesystem, "filesystem");
+    }
+
+    /** A status on a local filesystem. */
+    public UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType type, List<UnixAclWriter> aclWriters, long device, long inode) {
+        this(ownerId, groupId, mode, type, aclWriters, device, inode, UnixFilesystem.LOCAL);
     }
 
     /** A status with no ACL writers, and no device or inode. */
@@ -45,7 +55,12 @@ public record UnixFileStatus(long ownerId, long groupId, int mode, UnixFileType 
 
     /** The same status, with these ACL writers. */
     public UnixFileStatus withAclWriters(List<UnixAclWriter> writers) {
-        return new UnixFileStatus(ownerId, groupId, mode, type, writers, device, inode);
+        return new UnixFileStatus(ownerId, groupId, mode, type, writers, device, inode, filesystem);
+    }
+
+    /** The same status, on this filesystem. */
+    public UnixFileStatus withFilesystem(UnixFilesystem on) {
+        return new UnixFileStatus(ownerId, groupId, mode, type, aclWriters, device, inode, on);
     }
 
     /**

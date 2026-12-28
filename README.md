@@ -1500,9 +1500,12 @@ Each says what can happen, when, and what to do about it.
   descriptor is the very file (device, inode, owner, group, permissions) that was checked. The
   contents go through a native buffer zeroed after each read. Replace secret and certificate files
   by renaming a new file into place, as the pipeline writer does, rather than rewriting them.
-- **Linux: NFSv4 ACLs aren't read.** POSIX ACLs are checked (see [Native access](#native-access)),
-  but an NFSv4 ACL (`system.nfs4_acl`) granting write to an untrusted account isn't. Don't keep
-  secret or certificate files on NFS.
+- **Linux and macOS: trusted files must be on a local filesystem.** A network filesystem (NFS, SMB, a
+  virtual machine's shared folder) or a FUSE mount shows whatever owner and permissions its server
+  chooses, and an NFSv4 ACL (`system.nfs4_acl`) isn't read, so a secret or certificate file on one is
+  refused. FUSE is accepted when root or a `KeyFileTrust` user mounted it. On macOS, so is a volume; one
+  that ignores ownership is refused. Docker Desktop's bind mounts, which show every file as root's,
+  are accepted for development.
 
 **Memory**
 

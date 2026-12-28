@@ -110,7 +110,7 @@ class StaticVaultTokenRotationTest {
 
     @Test
     void fromEnvironment_WithTheRing_KeepsVaultTokenDecrypting() {
-        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_TOKEN", "hvs.from-env")::get, protector, ring);
+        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_TOKEN", "hvs.from-env")::get, protector, ring, false);
 
         rotateAndRetire();
 

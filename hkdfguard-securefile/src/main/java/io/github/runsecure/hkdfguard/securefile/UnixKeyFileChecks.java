@@ -17,7 +17,10 @@ import java.nio.file.NoSuchFileException;
  * group. Its access control list may let only root, trusted users and trusted groups modify it: a
  * POSIX ACL (Linux) or extended ACL (macOS) entry granting anyone else write - or, on macOS, any
  * right that changes it, or an entry whose principal maps to no uid or gid - fails it (see
- * {@link io.github.runsecure.hkdfguard.platform.unix.UnixFiles}). A symbolic link is followed only if a trusted user owns it, and its target is then checked
+ * {@link io.github.runsecure.hkdfguard.platform.unix.UnixFiles}). Each must also be on a filesystem whose
+ * owners and permissions mean what they say here: not a network filesystem or a folder shared by a virtual
+ * machine's host, not a macOS volume mounted with ownership ignored, and not a FUSE filesystem or macOS
+ * volume that anyone but root or a trusted user mounted. A symbolic link is followed only if a trusted user owns it, and its target is then checked
  * in turn - so macOS's root-owned /etc to private/etc works, and a link anyone else made doesn't.
  * Nothing under /tmp, /var/tmp or another world-writable directory passes, sticky or not.
  * <p>
@@ -45,7 +48,7 @@ final class UnixKeyFileChecks {
      */
     static String resolveTrusted(String path, KeyFileTrust trust, UnixPathResolver.StatusReader getStatus,
                                  UnixPathResolver.LinkReader readLink) throws IOException {
-        var resolution = UnixPathResolver.resolve(path, getStatus, readLink, status -> whyUntrusted(status, trust) == null,
+        var resolution = UnixPathResolver.resolve(path, getStatus, readLink, status -> whyFileUntrusted(status, trust) == null,
                 uid -> isTrustedUser(uid, trust));
 
         return switch (resolution) {
@@ -60,7 +63,7 @@ final class UnixKeyFileChecks {
             case Resolution.NotADirectory(var component) ->
                     throw new NoSuchFileException(path, null, "'" + path + "' runs through '" + component + "', which is not a directory.");
             case Resolution.UntrustedComponent(var component, var status) ->
-                    throw untrusted(path, "'" + component + "' " + whyUntrusted(status, trust));
+                    throw untrusted(path, "'" + component + "' " + whyFileUntrusted(status, trust));
             case Resolution.UntrustedLink(var component, var status) -> throw untrusted(path, "'" + component
                     + "' is a symbolic link owned by uid " + status.ownerId() + ", and only links owned by root or a trusted user are followed");
             case Resolution.TooManyLinks() -> throw untrusted(path, "it follows more than " + UnixPathResolver.MAX_SYMBOLIC_LINKS + " symbolic links");
@@ -75,7 +78,8 @@ final class UnixKeyFileChecks {
      * wherever it points. Every folder above it is held to the same rule, but for a root-owned sticky
      * one (/tmp), where nobody else can rename or remove what the user owns; and a symbolic link on
      * the way is followed only if one of them owns it. Nobody else can then swap the folder, or one
-     * above it, between this check and the writes that follow it.
+     * above it, between this check and the writes that follow it. The filesystem's kind isn't checked, as
+     * {@link #resolveTrusted} checks it: what is written is ciphertext, which a reader checks again.
      *
      * @throws NoSuchFileException   nothing is at the path, or a directory on it is missing
      * @throws AccessDeniedException the folder, or one above it, could be changed by someone else
@@ -124,6 +128,24 @@ final class UnixKeyFileChecks {
     }
 
     // Why a directory or the file may not be on a trusted file's path, or null if it may.
+    private static String whyFileUntrusted(UnixFileStatus status, KeyFileTrust trust) {
+        // First: on these, the owner and permissions checked next aren't what decides who can write.
+        var filesystem = status.filesystem();
+        var why = switch (filesystem.kind()) {
+            case LOCAL -> null;
+            case NETWORK -> "is on a network or host-shared filesystem (" + filesystem.name()
+                    + "), where another machine decides who may write a file, whatever owner and mode it shows here";
+            case OWNERS_IGNORED -> "is on a volume (" + filesystem.name()
+                    + ") mounted with ownership ignored, where whoever asks is treated as each file's owner";
+            case USER_MOUNTED -> filesystem.mountedBy() != null && isTrustedUser(filesystem.mountedBy(), trust) ? null
+                    : "is on a filesystem (" + filesystem.name() + ") mounted by "
+                            + (filesystem.mountedBy() == null ? "an unknown account" : "uid " + filesystem.mountedBy())
+                            + ", not root or a trusted user, and whoever mounts one decides the owners and modes it shows";
+        };
+        return why != null ? why : whyUntrusted(status, trust);
+    }
+
+    // Why its owner, permissions or access control list let someone else change it, or null if they don't.
     private static String whyUntrusted(UnixFileStatus status, KeyFileTrust trust) {
         if (!isTrustedUser(status.ownerId(), trust))
             return "is owned by uid " + status.ownerId() + ", not root or a trusted user";

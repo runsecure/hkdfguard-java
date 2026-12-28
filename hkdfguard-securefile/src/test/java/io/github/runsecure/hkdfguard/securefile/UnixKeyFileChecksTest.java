@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.platform.unix.UnixFileStatus;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFileType;
+import io.github.runsecure.hkdfguard.platform.unix.UnixFilesystem;
 import io.github.runsecure.hkdfguard.platform.unix.UnixPathResolver;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
@@ -323,6 +324,42 @@ class UnixKeyFileChecksTest {
     private static FileSystem writerFiles() {
         return new FileSystem().dir("/").dir("/home").dir("/home/app", APP, MODE_755, APP).dir("/home/app/out", APP, MODE_755, APP)
                 .dir("/tmp", ROOT, MODE_1777, ROOT).dir("/tmp/out", APP, MODE_755, APP);
+    }
+
+    // P-9 (27 December 2026 review): a filesystem whose owners and permissions someone else chooses.
+
+    private static FileSystem on(String path, UnixFilesystem filesystem) {
+        var fs = standard().file(KEY_FILE);
+        fs.entries.computeIfPresent(path, (p, status) -> status.withFilesystem(filesystem));
+        return fs;
+    }
+
+    @Test
+    void anUnreliableFilesystem_IsRefused_ForTheFileAndEveryFolder() {
+        var refused = Map.of(
+                new UnixFilesystem(UnixFilesystem.Kind.NETWORK, "nfs", null), "network or host-shared filesystem (nfs)",
+                new UnixFilesystem(UnixFilesystem.Kind.OWNERS_IGNORED, "exfat", null), "ownership ignored",
+                new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", APP), "mounted by uid 1002",
+                new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", null), "mounted by an unknown account");
+        refused.forEach((filesystem, why) -> {
+            for (var path : List.of("/", "/etc/hkdfguard", KEY_FILE)) {
+                var e = assertThrows(AccessDeniedException.class, () -> on(path, filesystem).resolve(KEY_FILE, DEPLOYER_TRUST));
+                assertTrue(e.getMessage().contains("'" + path + "' is on a") && e.getMessage().contains(why), e.getMessage());
+            }
+        });
+    }
+
+    @Test
+    void aFilesystemRootOrATrustedUserMounted_IsAccepted() throws IOException {
+        for (var user : List.of(ROOT, DEPLOYER))
+            assertEquals(KEY_FILE, on(KEY_FILE, new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", user)).resolve(KEY_FILE, DEPLOYER_TRUST));
+    }
+
+    @Test
+    void aFolderWrittenInto_MayBeOnANetworkFilesystem() throws IOException {
+        var fs = writerFiles();
+        fs.entries.replaceAll((p, status) -> status.withFilesystem(new UnixFilesystem(UnixFilesystem.Kind.NETWORK, "nfs", null)));
+        verifyFolder(fs, "/home/app/out");
     }
 
     private static void verifyFolder(FileSystem fs, String folder) throws IOException {

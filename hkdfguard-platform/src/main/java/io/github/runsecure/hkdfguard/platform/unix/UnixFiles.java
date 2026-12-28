@@ -20,6 +20,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -44,6 +46,9 @@ import java.util.Locale;
  * the ACL or the owner - by the uid or gid its GUID maps to (mbr_uuid_to_id), or as
  * {@link UnixAclWriter.Kind#UNKNOWN} when it maps to neither. Deny entries are ignored: they can only
  * take rights away.
+ * <p>
+ * So is the filesystem it is on (statfs; on Linux, for FUSE, /proc/self/mountinfo too), since a network
+ * or FUSE filesystem shows whatever owner and permissions its server chooses.
  */
 @SuppressWarnings("restricted") // Native access is this class's purpose; the module requires --enable-native-access.
 public final class UnixFiles {
@@ -64,6 +69,10 @@ public final class UnixFiles {
 
     // macOS arm64 struct stat: st_mode u16 @4, st_uid u32 @16, st_gid u32 @20; 144 bytes.
     private static final int STAT_BUFFER_SIZE = 256;
+
+    // struct statfs is 120 bytes on 64-bit Linux and 2168 on macOS. Linux: f_type is a long @0, of which
+    // the kernel sets 32 bits. macOS arm64: f_owner u32 @56, f_flags u32 @64, f_fstypename char[16] @72.
+    private static final int STATFS_BUFFER_SIZE = 4096;
 
     private static final int FILE_TYPE_MASK = 0xF000; // S_IFMT
     private static final int REGULAR_FILE = 0x8000;   // S_IFREG
@@ -158,6 +167,7 @@ public final class UnixFiles {
         static final SymbolLookup LIBRARY = LINKER.defaultLookup();
         static final MethodHandle STATX = bind(LIBRARY, "statx", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
+        static final MethodHandle STATFS = bind(LIBRARY, "statfs", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle LGETXATTR = bind(LIBRARY, "lgetxattr", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG));
         static final MethodHandle OPEN = bindOpen(LIBRARY);
         static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
@@ -168,6 +178,7 @@ public final class UnixFiles {
     private static final class MacOs {
         // By name: system libraries live in the dyld shared cache, not as files on disk.
         static final SymbolLookup LIBRARY = SymbolLookup.libraryLookup(MAC_OS_LIB_SYSTEM, Arena.global());
+        static final MethodHandle STATFS = bind(LIBRARY, "statfs", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle LSTAT = bind(LIBRARY, "lstat", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
         static final MethodHandle OPEN = bindOpen(LIBRARY);
@@ -232,7 +243,7 @@ public final class UnixFiles {
         var status = new UnixFileStatus[1];
         var errno = status(path, status);
         return switch (errno) {
-            case 0 -> withAcl(path, status[0]);
+            case 0 -> withFilesystem(path, withAcl(path, status[0]));
             case ENOENT, ENOTDIR -> null;
             case EACCES -> throw new AccessDeniedException(path, null, "This account may not look up '" + path + "' (EACCES).");
             default -> throw new IOException("Could not look up '" + path + "' (errno " + errno + ").");
@@ -355,6 +366,45 @@ public final class UnixFiles {
             return status;
         var writers = isLinux() ? linuxAclWriters(path) : macOsAclWriters(path);
         return writers.isEmpty() ? status : status.withAclWriters(writers);
+    }
+
+    // The status with the filesystem it is on; a symbolic link's as it is, since statfs would follow it.
+    private static UnixFileStatus withFilesystem(String path, UnixFileStatus status) throws IOException {
+        if (status.type() == UnixFileType.SYMBOLIC_LINK)
+            return status;
+
+        int errno;
+        UnixFilesystem filesystem = null;
+        try (var arena = Arena.ofConfined()) {
+            var capture = arena.allocate(CAPTURE_LAYOUT);
+            var buffer = arena.allocate(STATFS_BUFFER_SIZE, 8);
+            var name = arena.allocateFrom(path);
+            var statfs = isLinux() ? Linux.STATFS : MacOs.STATFS;
+            do {
+                errno = (int) statfs.invokeExact(capture, name, buffer) == 0 ? 0 : (int) ERRNO.get(capture, 0L);
+            } while (errno == EINTR);
+            if (errno == 0)
+                filesystem = isLinux() ? UnixFilesystem.fromLinux((int) buffer.get(JAVA_LONG, 0), () -> fuseMountUser(status.device()))
+                        : UnixFilesystem.fromMacOs(buffer.get(JAVA_INT, 64), buffer.getString(72), Integer.toUnsignedLong(buffer.get(JAVA_INT, 56)));
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+
+        if (filesystem == null)
+            throw new IOException("Could not examine the filesystem '" + path + "' is on (errno " + errno + ").");
+        return status.withFilesystem(filesystem);
+    }
+
+    // The uid that mounted the FUSE filesystem with this device (linuxDevice's form), or null if that
+    // can't be found - no /proc - which the checks refuse.
+    private static Long fuseMountUser(long device) {
+        try {
+            // ISO 8859-1: a mount point's name may be any bytes, and what is looked for is ASCII.
+            var mountinfo = Files.readString(Path.of("/proc/self/mountinfo"), StandardCharsets.ISO_8859_1);
+            return UnixFilesystem.fuseMountUser(mountinfo, device >>> 32, device & 0xFFFFFFFFL);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static List<UnixAclWriter> linuxAclWriters(String path) throws IOException {
