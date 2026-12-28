@@ -12,13 +12,14 @@ step below that guards the release exists to keep a mistake from becoming one.
 - **No secret outside one job.** The signing key and the Central token are secrets of the `release`
   environment. Only the `publish` job runs there, and only after a reviewer approves it. The build
   and test jobs, CI, and pull requests from forks can't read them.
-- **What is signed is what was tested.** The `publish` job builds once, with a Maven repository of
-  its own, and stops unless its jars are byte-identical to the ones the test jobs built.
-- **No build code sees the signing key.** Maven builds the bundle unsigned, with no secret in its
-  environment. A separate step that runs only the runner's `gpg`, in a keyring of its own that is
-  deleted afterwards, signs every file in the checked bundle and verifies each signature.
-- **Maven never holds the Central token.** Maven builds the bundle and stops (`skipUpload` in the
-  POM). The workflow uploads that checked bundle itself.
+- **What is signed is what was tested.** The `bundle` job builds the release once more, with a Maven
+  repository of its own. The `check` job stops the release unless the bundle holds exactly the files
+  the test jobs built, byte for byte: jars, sources, javadoc, SBOMs and POMs.
+- **No build code runs where the secrets are.** Maven runs only in jobs with no secret and no OIDC
+  token, each on a runner of its own. The `publish` job checks out nothing and runs no Maven: it takes
+  the bundle whose SHA-256 the `check` job recorded, and signs every file in it with the runner's
+  `gpg`, in a keyring of its own that is deleted afterwards. It uploads that bundle to Central itself
+  (`skipUpload` in the POM stops Maven from doing so).
 - **Releases come from `main` only.** A tag on a commit that isn't on `main` fails before anything
   is built.
 - **Provenance.** Every jar and POM gets a GitHub build-provenance attestation, signed through
@@ -124,7 +125,7 @@ variable in **Settings > Secrets and variables > Actions > Variables**.
    git push origin v1.2.3
    ```
 
-4. Wait for the `build` job, then approve the `publish` job when GitHub asks. Check the tag and the
+4. Wait for the `check` job, then approve the `publish` job when GitHub asks. Check the tag and the
    commit, and that the pull request records the three native test runs, before approving.
 5. The job waits until Central reports the version published (usually minutes; it gives up after
    40). The GitHub Release is created afterwards.

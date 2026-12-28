@@ -617,9 +617,9 @@
     <!-- Gathers every artifact into the bundle Maven Central takes
          (target/central-publishing/central-bundle.zip), unsigned. Run only by
          .github/workflows/release.yml, together with dist. No Maven plugin signs anything and no
-         Maven process holds the signing key or the Portal token: the workflow first checks the
-         bundle's jars are the ones that were tested, then signs the bundle's files with gpg in a
-         step that runs nothing else, then uploads it. -->
+         Maven process holds the signing key or the Portal token: the workflow first checks, in
+         a job that runs no Maven, that the bundle holds exactly the files that were tested, then
+         signs them with gpg and uploads the bundle in another that runs none. -->
     <profile>
       <id>release</id>
       <build>

@@ -4,10 +4,12 @@
 #
 # Builds and tests on Linux, Windows and macOS: the native loaders' Win32 and
 # macOS bindings only run on their own platform. Every leg builds with the dist
-# profile (sources and javadoc jars), so a javadoc error fails here rather than
-# in a release. The Linux leg uploads the main jars as "build-output"; the
-# release workflow rebuilds and checks its jars are byte-identical to these
-# before publishing anything. Holds no signing key or Central token.
+# and release profiles (sources and javadoc jars, SBOMs), so an error in any of
+# them fails here rather than in a release. The Linux leg uploads everything a
+# release publishes - jars, sources, javadoc, SBOMs and POMs - as
+# "build-output"; the release workflow rebuilds and checks that every file of
+# its bundle is byte-identical to these before signing anything. Holds no
+# signing key or Central token.
 #
 # Native integration tests run only when HKDFGUARD_TEST_SERVICE names a
 # provisioned KEK, which a hosted runner never has, so they report as skipped.
@@ -78,9 +80,10 @@ jobs:
 
       # install, not just verify: the Java 21 step below runs a subset of the
       # modules, which resolves their siblings from the local repository.
-      # hkdfguard-test-support is installed but never published.
+      # hkdfguard-test-support is installed but never published. The release
+      # profile adds the SBOMs; what it does in deploy is not run here.
       - name: Build and test
-        run: ./mvnw -B -ntp -Pdist install
+        run: ./mvnw -B -ntp -Pdist,release install
 
       # Every module but hkdfguard-platform, hkdfguard-native-interop,
       # hkdfguard-native, hkdfguard-securefile, hkdfguard-cache-filepersecret,
@@ -104,6 +107,22 @@ jobs:
             -pl hkdfguard-diagnostics,hkdfguard-abstractions,hkdfguard-remote-common,hkdfguard-integration-hashicorpvault,hkdfguard-cryptoprovider-managed,hkdfguard-dataencryptionkey,hkdfguard-cache,hkdfguard-cache-awssecretsmanager,hkdfguard-cache-azurekeyvault,hkdfguard-cache-googlesecretmanager,hkdfguard-cache-hashicorpvault \
             surefire:test -Djvm="$java21"
 
+      # Every file install wrote, in the layout of a Maven repository, which is
+      # also the layout of the bundle release.yml builds: what it compares its
+      # own rebuild against, file for file. Not the two modules that are never
+      # published, nor Maven's own bookkeeping.
+      - name: Collect what a release publishes
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/build-output"
+          cd ~/.m2/repository
+          find io/github/runsecure -type f \
+            ! -path '*/hkdfguard-test-support/*' \
+            ! -path '*/hkdfguard-integration-hashicorpvault-generator/*' \
+            ! -name _remote.repositories ! -name 'maven-metadata-*.xml' \
+            -exec cp --parents {} "$RUNNER_TEMP/build-output/" \;
+
       # Keeps this project's own just-installed jars out of the Maven cache
       # setup-java saves at the end of the job: the cache is for third-party
       # dependencies, and a later run must never pick up a stale build of ours.
@@ -119,18 +138,11 @@ jobs:
           path: "*/target/surefire-reports/"
           retention-days: 7
 
-      # The main jars only: what release.yml compares its own rebuild against.
-      # hkdfguard-test-support is test code that is never published, so it is
-      # not part of what a release ships or compares.
       - name: Upload the build output
         if: matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-output
-          path: |
-            */target/*.jar
-            !*/target/*-sources.jar
-            !*/target/*-javadoc.jar
-            !hkdfguard-test-support/target/*.jar
+          path: ${{ runner.temp }}/build-output/
           if-no-files-found: error
           retention-days: 3
