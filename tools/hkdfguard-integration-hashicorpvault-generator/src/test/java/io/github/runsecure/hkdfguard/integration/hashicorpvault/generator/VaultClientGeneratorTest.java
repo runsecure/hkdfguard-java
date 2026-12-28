@@ -548,7 +548,7 @@ class VaultClientGeneratorTest {
         Files.writeString(output.resolve(P + "Handwritten.java"), "class Handwritten {}");
         Files.writeString(output.resolve("keep.txt"), "not generated");
 
-        var left = "Left " + output.resolve(P + "Handwritten.java") + ": not one the generator wrote.\n";
+        var left = "Left " + output.resolve(P + "Handwritten.java") + ": not one the generator wrote." + System.lineSeparator();
         assertEquals(new Result(0, left + "2 files from " + spec + ": 2 written, 0 unchanged, 1 stale deleted, in " + output + "."),
                 run(directory, "--spec", spec.toString(), "--output", output.toString()));
         var written = Files.getLastModifiedTime(output.resolve(P + "SystemApi.java"));
