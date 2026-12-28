@@ -1,10 +1,16 @@
 package io.github.runsecure.hkdfguard.cache.azurekeyvault;
 
+import com.azure.core.http.HttpHeaderName;
+import com.azure.core.http.HttpResponse;
+import com.azure.core.util.CoreUtils;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -106,6 +112,71 @@ final class KeyVaultResponses {
         if (segments.length < 3 || segments.length > 4 || !segments[0].isEmpty() || !"secrets".equals(segments[1]) || segments[2].isEmpty())
             return null;
         return segments[2];
+    }
+
+    /**
+     * Refuses a vault URL that isn't a vault's https address alone. SecretClient puts each request's
+     * path after it, so a path, query or fragment would send requests, and the bearer token, somewhere
+     * other than the vault's API.
+     *
+     * @throws IllegalStateException    vaultUrl is null: the builder has none of its own
+     * @throws IllegalArgumentException vaultUrl isn't https, or holds credentials, a path, a query or
+     *                                  a fragment. It isn't quoted, since it may hold credentials.
+     */
+    static void requireVaultAddress(String vaultUrl) {
+        if (vaultUrl == null)
+            throw new IllegalStateException("The builder has no vault URL; set one with vaultUrl.");
+
+        URI vault;
+        try {
+            vault = new URI(vaultUrl);
+        } catch (URISyntaxException e) {
+            vault = null; // not chained: its message quotes the URL
+        }
+        if (vault == null || !"https".equalsIgnoreCase(vault.getScheme()) || vault.getHost() == null || vault.getRawUserInfo() != null
+                || !(vault.getRawPath().isEmpty() || vault.getRawPath().equals("/")) || vault.getRawQuery() != null || vault.getRawFragment() != null)
+            throw new IllegalArgumentException("The builder's vault URL must be https://{vault}.vault.azure.net/ (or a sovereign cloud's) alone,"
+                    + " with no path, query, fragment or credentials.");
+    }
+
+    /**
+     * Refuses a 401 whose challenge asks for a token to anything but the service the vault asked is
+     * part of: each resource and scope it names must be on a parent domain of the request's host, as
+     * vault.azure.net is of myvault.vault.azure.net. SecretClient checks this too unless its builder
+     * had disableChallengeResourceVerification called, which can't be read back; the credential's
+     * token for whatever the server named would then be sent to that server. SecretClient's
+     * authentication policy runs outside the capture policy that calls this, so nothing has asked
+     * for that token yet.
+     *
+     * @throws CryptographicException the challenge names another resource, or one that isn't a URI
+     */
+    static void requireVaultsChallenge(HttpResponse response) {
+        var header = response.getStatusCode() == 401 ? response.getHeaders().getValue(HttpHeaderName.WWW_AUTHENTICATE) : null;
+        if (header == null)
+            return;
+
+        var host = response.getRequest().getUrl().getHost();
+        // Parsed as SecretClient parses it.
+        for (var challenge : CoreUtils.parseAuthenticateHeader(header)) {
+            for (var parameter : challenge.getParameters().entrySet()) {
+                var isTarget = "resource".equalsIgnoreCase(parameter.getKey()) || "scope".equalsIgnoreCase(parameter.getKey());
+                if (isTarget && !isParentDomain(parameter.getValue(), host))
+                    throw new CryptographicException("Key Vault's challenge asks for a token to '" + LogText.quote(parameter.getValue(), 512)
+                            + "', which the vault asked isn't part of, so none was requested.");
+            }
+        }
+    }
+
+    private static boolean isParentDomain(String resource, String host) {
+        try {
+            var domain = new URI(resource).getHost();
+            if (domain == null)
+                return false;
+            var suffix = "." + domain;
+            return host.length() > suffix.length() && equalsIgnoreAsciiCase(host.substring(host.length() - suffix.length()), suffix);
+        } catch (URISyntaxException e) {
+            return false;
+        }
     }
 
     /**

@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -79,6 +80,12 @@ final class SecretsHttpStub implements HttpClient {
     /** When set, an authorized Get Secret is answered 404 with this body, as something that isn't Key Vault would. */
     volatile String notFoundBody;
 
+    /** What the 401 challenge asks for a token to. */
+    volatile String challenge = "resource=\"https://vault.azure.net\"";
+
+    /** How many requests came with an Authorization header. */
+    final AtomicInteger authorized = new AtomicInteger();
+
     /** Runs inside every authorized Get Secret before it answers, e.g. to hold it open. */
     volatile Runnable onGet;
 
@@ -118,9 +125,10 @@ final class SecretsHttpStub implements HttpClient {
         var authorization = request.getHeaders().getValue(HttpHeaderName.AUTHORIZATION);
         if (authorization == null) {
             return new StubResponse(request, 401, new HttpHeaders().set(HttpHeaderName.WWW_AUTHENTICATE,
-                    "Bearer authorization=\"https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000\", resource=\"https://vault.azure.net\""),
+                    "Bearer authorization=\"https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000\", " + challenge),
                     new byte[0], true);
         }
+        authorized.incrementAndGet();
         if (!("Bearer " + TOKEN).equals(authorization))
             return error(request, 401, "Unauthorized");
 

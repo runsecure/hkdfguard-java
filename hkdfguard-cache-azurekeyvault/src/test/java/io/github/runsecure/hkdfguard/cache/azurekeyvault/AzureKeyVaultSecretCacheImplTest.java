@@ -10,8 +10,10 @@ import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.assertFa
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.await;
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.TestRings.text;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -565,6 +567,57 @@ class AzureKeyVaultSecretCacheImplTest {
 
         // An invalid name never reaches the client, so this needs no network or credential.
         assertEquals(0, cache.decrypt("not:a:secret", new byte[16]));
+    }
+
+    // Hosts of their own: SecretClient keeps each host's last accepted challenge for the whole process.
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://management.azure.com\"", "scope=\"https://graph.microsoft.com/.default\"", "resource=\"https://azure.net.evil.example\"",
+            "resource=\"https://ault.azure.net\"", "resource=\"https://refused.vault.azure.net\"", "resource=\"vault.azure.net\"", "resource=\"not a uri\"",
+            "resource=\"https://vault.azure.net\", scope=\"https://management.azure.com/.default\""})
+    void aChallengeForAnotherResource_IsRefused_BeforeATokenIsRequested_EvenWithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var tokens = new AtomicInteger();
+        var builder = vault.builder().vaultUrl("https://refused.vault.azure.net").disableChallengeResourceVerification().credential(request -> {
+            tokens.incrementAndGet();
+            return SecretsHttpStub.CREDENTIAL.getToken(request);
+        });
+
+        var cache = new AzureKeyVaultSecretCacheImpl(builder, ring);
+        var e = assertThrows(CryptographicException.class, () -> decryptString(cache, "Item"));
+        assertTrue(e.getMessage().contains("asks for a token to"), e.getMessage());
+        assertEquals(0, tokens.get());
+        assertEquals(0, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://vault.azure.net\"", "scope=\"https://VAULT.azure.net/.default\""})
+    void theVaultsOwnChallenge_IsAnswered_WithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var builder = vault.builder().vaultUrl("https://accepted-" + challenge.charAt(0) + ".vault.azure.net").disableChallengeResourceVerification();
+
+        // Authorized, then answered 403: the stub holds another vault's secrets.
+        assertThrows(HttpResponseException.class, () -> decryptString(new AzureKeyVaultSecretCacheImpl(builder, ring), "Item"));
+        assertEquals(1, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://x.vault.azure.net/", "https://user:hunter2@x.vault.azure.net/", "https://@x.vault.azure.net/", "https://x.vault.azure.net/hunter2",
+            "https://x.vault.azure.net//", "https://x.vault.azure.net/?sig=hunter2", "https://x.vault.azure.net?", "https://x.vault.azure.net/#hunter2",
+            "https://x.vault.azure.net/#", "https:///", "https://x.vault.azure.net/hunter2 {"})
+    void aVaultUrlThatIsMoreThanAVault_IsRefused_AndNotQuoted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        var e = assertThrows(IllegalArgumentException.class, () -> new AzureKeyVaultSecretCacheImpl(builder, ring));
+        assertFalse(e.toString().contains("hunter2"), e.toString());
+        assertNull(e.getCause());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://x.vault.azure.net", "https://x.vault.azure.net/", "HTTPS://X.vault.azure.net:443/"})
+    void aVaultsOwnUrl_IsAccepted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        assertDoesNotThrow(() -> new AzureKeyVaultSecretCacheImpl(builder, ring));
     }
 
     @Test

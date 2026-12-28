@@ -35,7 +35,9 @@ import reactor.core.publisher.Mono;
  * it over as an array this policy can reach, and that array is zeroed once the capture has it. Any
  * other status's body is read up to {@link ErrorResponseBody#MAX_BODY_LENGTH} bytes, the rest left
  * unread, and handed to SecretClient for its error handling - which quotes it whole in the
- * exception's message, so azure-core's own buffering, which has no limit, isn't used. A 404 is also looked at, to tell the read whether it is Key Vault's own (see
+ * exception's message, so azure-core's own buffering, which has no limit, isn't used. A 401
+ * whose challenge asks for a token to anything but the vault's own service is refused first (see
+ * {@link KeyVaultResponses#requireVaultsChallenge}). A 404 is also looked at, to tell the read whether it is Key Vault's own (see
  * {@link KeyVaultResponses#isSecretNotFound}). The asynchronous pipeline, which the writer's own
  * client never takes, collects the body under the same size limit.
  */
@@ -143,6 +145,12 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
 
         return next.process().flatMap(response -> {
             if (response.getStatusCode() != 200) {
+                try {
+                    KeyVaultResponses.requireVaultsChallenge(response);
+                } catch (RuntimeException e) {
+                    response.close();
+                    throw e;
+                }
                 var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
                 return response.getBody().takeUntil(chunk -> !body.add(chunk)).then(Mono.fromSupplier(() -> {
                     var error = new CapturedResponse(response, body.forClient(response.getStatusCode()));
@@ -173,6 +181,7 @@ final class PipelineSecretCapturePolicy implements HttpPipelinePolicy {
     // Vault's own error is withheld.
     private static CapturedResponse errorResponse(HttpResponse response) {
         try (response) {
+            KeyVaultResponses.requireVaultsChallenge(response);
             var body = new KeyVaultResponses.ErrorBody(ErrorResponseBody.MAX_BODY_LENGTH);
             var data = response.getBodyAsBinaryData();
             if (data != null)

@@ -1,9 +1,11 @@
 package io.github.runsecure.hkdfguard.pipeline.azurekeyvault;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +29,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -290,6 +294,15 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
     }
 
     @Test
+    void theAsyncPipeline_RefusesAChallengeForAnotherResource() {
+        vault.challenge = "resource=\"https://management.azure.com\"";
+        var request = new HttpRequest(HttpMethod.GET, SecretsHttpStub.VAULT + "/secrets/Item/");
+        var capture = new PipelineSecretCapturePolicy.Capture((body, length) -> { });
+
+        assertThrows(CryptographicException.class, () -> pipeline().send(request, PipelineSecretCapturePolicy.context(capture)).block());
+    }
+
+    @Test
     void aRequestWithoutACapture_PassesThroughUntouched() {
         var pipeline = pipeline();
         vault.set("item", "value");
@@ -322,6 +335,61 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
         assertFalse(AzureKeyVaultSecretPipelineWriterImpl.isValidSecretName("a".repeat(AzureKeyVaultSecretPipelineWriterImpl.MAX_SECRET_NAME_LENGTH + 1)));
         assertFalse(AzureKeyVaultSecretPipelineWriterImpl.isValidSecretName(""));
         assertFalse(AzureKeyVaultSecretPipelineWriterImpl.isValidSecretName(null));
+    }
+
+    // Hosts of their own: SecretClient keeps each host's last accepted challenge for the whole process.
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://management.azure.com\"", "scope=\"https://graph.microsoft.com/.default\"", "resource=\"https://azure.net.evil.example\"",
+            "resource=\"https://ault.azure.net\"", "resource=\"https://refused.vault.azure.net\"", "resource=\"vault.azure.net\"", "resource=\"not a uri\"",
+            "resource=\"https://vault.azure.net\", scope=\"https://management.azure.com/.default\""})
+    void aChallengeForAnotherResource_IsRefused_BeforeATokenIsRequested_EvenWithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var tokens = new AtomicInteger();
+        var builder = vault.builder().vaultUrl("https://refused.vault.azure.net").disableChallengeResourceVerification().credential(request -> {
+            tokens.incrementAndGet();
+            return SecretsHttpStub.CREDENTIAL.getToken(request);
+        });
+
+        try (var writer = new AzureKeyVaultSecretPipelineWriterImpl(builder, protector, List.of("Item"))) {
+            var e = assertThrows(CompletionException.class, () -> writer.pullSecretsAsync().join());
+            assertInstanceOf(CryptographicException.class, e.getCause());
+            assertTrue(e.getCause().getMessage().contains("asks for a token to"), e.getCause().getMessage());
+        }
+        assertEquals(0, tokens.get());
+        assertEquals(0, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://vault.azure.net\"", "scope=\"https://VAULT.azure.net/.default\""})
+    void theVaultsOwnChallenge_IsAnswered_WithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var builder = vault.builder().vaultUrl("https://accepted-" + challenge.charAt(0) + ".vault.azure.net").disableChallengeResourceVerification();
+
+        // Authorized, then answered 403: the stub holds another vault's secrets.
+        try (var writer = new AzureKeyVaultSecretPipelineWriterImpl(builder, protector, List.of("Item"))) {
+            assertThrows(CompletionException.class, () -> writer.pullSecretsAsync().join());
+        }
+        assertEquals(1, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://x.vault.azure.net/", "https://user:hunter2@x.vault.azure.net/", "https://@x.vault.azure.net/", "https://x.vault.azure.net/hunter2",
+            "https://x.vault.azure.net//", "https://x.vault.azure.net/?sig=hunter2", "https://x.vault.azure.net?", "https://x.vault.azure.net/#hunter2",
+            "https://x.vault.azure.net/#", "https:///", "https://x.vault.azure.net/hunter2 {"})
+    void aVaultUrlThatIsMoreThanAVault_IsRefused_AndNotQuoted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        var e = assertThrows(IllegalArgumentException.class, () -> new AzureKeyVaultSecretPipelineWriterImpl(builder, protector, List.of("Item")));
+        assertFalse(e.toString().contains("hunter2"), e.toString());
+        assertNull(e.getCause());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://x.vault.azure.net", "https://x.vault.azure.net/", "HTTPS://X.vault.azure.net:443/"})
+    void aVaultsOwnUrl_IsAccepted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        assertDoesNotThrow(() -> new AzureKeyVaultSecretPipelineWriterImpl(builder, protector, List.of("Item")));
     }
 
     @Test

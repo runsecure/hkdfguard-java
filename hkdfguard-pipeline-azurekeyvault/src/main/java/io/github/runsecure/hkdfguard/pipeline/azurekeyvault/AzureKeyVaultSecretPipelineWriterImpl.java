@@ -87,6 +87,9 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
      * <li>It clears any HttpPipeline the caller set, which would otherwise replace the builder's
      * whole pipeline - the capture policy and the log options with it.</li>
      * </ul>
+     * A 401 whose challenge asks for a token to anything but the vault's own service fails the pull with
+     * a {@link CryptographicException}, before a token is requested, even if the builder had
+     * {@code disableChallengeResourceVerification} called.
      *
      * @param builder     sets up the writer's Key Vault client; changed as described above
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
@@ -96,7 +99,9 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name Key Vault can't
      *                                  hold (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
-     *                                  name, in any case
+     *                                  name, in any case; or the builder's vault URL isn't
+     *                                  https, or holds more than a host: credentials, a path,
+     *                                  a query or a fragment
      * @throws IllegalStateException    the builder has no vault URL or credential
      */
     public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames) {
@@ -107,6 +112,7 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
                 .httpLogOptions(withoutBodies(new HttpLogOptions()))
                 .addPolicy(PipelineSecretCapturePolicy.INSTANCE)
                 .buildClient();
+        KeyVaultResponses.requireVaultAddress(client.getVaultUrl());
     }
 
     /** Whether Key Vault accepts name as a secret name: 1-127 ASCII letters, digits and hyphens. */

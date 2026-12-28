@@ -59,6 +59,8 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
      *
      * @throws NullPointerException  builder or keyRing is null
      * @throws IllegalStateException the builder has no vault URL or credential
+     * @throws IllegalArgumentException the builder's vault URL isn't https, or holds more than a host:
+     *                               credentials, a path, a query or a fragment
      */
     public AzureKeyVaultSecretCacheImpl(SecretClientBuilder builder, KeyRing keyRing) {
         this(builder, keyRing, null);
@@ -86,6 +88,9 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
      * <li>It clears any HttpPipeline the caller set, which would otherwise replace the builder's
      * whole pipeline - the capture policy and the log options with it.</li>
      * </ul>
+     * A 401 whose challenge asks for a token to anything but the vault's own service fails the lookup with
+     * a {@link CryptographicException}, before a token is requested, even if the builder had
+     * {@code disableChallengeResourceVerification} called.
      * Changes made to the builder after the constructor returns don't reach the cache's client.
      *
      * @param builder sets up the cache's Key Vault client; changed as described above
@@ -94,6 +99,8 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
      * @param logger  optional; see {@link RemoteSecretCache}
      * @throws NullPointerException  builder or keyRing is null
      * @throws IllegalStateException the builder has no vault URL or credential
+     * @throws IllegalArgumentException the builder's vault URL isn't https, or holds more than a host:
+     *                               credentials, a path, a query or a fragment
      */
     public AzureKeyVaultSecretCacheImpl(SecretClientBuilder builder, KeyRing keyRing, Logger logger) {
         this(builder, keyRing, logger, null);
@@ -107,6 +114,8 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
      *                null for {@link RemoteSecretCacheOptions#defaults()}
      * @throws NullPointerException  builder or keyRing is null
      * @throws IllegalStateException the builder has no vault URL or credential
+     * @throws IllegalArgumentException the builder's vault URL isn't https, or holds more than a host:
+     *                               credentials, a path, a query or a fragment
      */
     public AzureKeyVaultSecretCacheImpl(SecretClientBuilder builder, KeyRing keyRing, Logger logger, RemoteSecretCacheOptions options) {
         super(keyRing, SecretNameMatching.IGNORE_ASCII_CASE, logger, options);
@@ -116,6 +125,7 @@ public final class AzureKeyVaultSecretCacheImpl extends RemoteSecretCache {
                 .httpLogOptions(withoutBodies(new HttpLogOptions()))
                 .addPolicy(SecretCapturePolicy.INSTANCE)
                 .buildClient();
+        KeyVaultResponses.requireVaultAddress(client.getVaultUrl());
     }
 
     /** Whether Key Vault accepts name as a secret name: 1-127 ASCII letters, digits and hyphens. */

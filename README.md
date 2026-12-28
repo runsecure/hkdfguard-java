@@ -1342,7 +1342,11 @@ builder you pass - set the HTTP client, retry options and so on there - and chan
 it adds its capture policy, clears any `HttpPipeline` set on it (which would replace that policy),
 and sets HTTP log options that never log bodies (the environment's level, with `BODY` becoming
 `NONE` and `BODY_AND_HEADERS` becoming `HEADERS`), since the logging policy sees the response before
-the capture does.
+the capture does. The builder's vault URL must be `https://{vault}...` alone: with a path, query,
+fragment or credentials it is refused with an `IllegalArgumentException`. The bearer token is
+requested only for the service the vault is part of: a challenge naming any other resource is refused
+with a `CryptographicException` before a token is requested, even if the builder had
+`disableChallengeResourceVerification()` called. The pipeline writer does the same.
 
 ### Google Cloud Secret Manager
 
