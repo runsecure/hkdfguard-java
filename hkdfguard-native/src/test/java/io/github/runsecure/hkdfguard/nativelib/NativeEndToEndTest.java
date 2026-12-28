@@ -31,6 +31,8 @@ import org.junit.jupiter.api.Test;
  * that opens a key file stays within max_sessions alongside the other classes'.
  */
 class NativeEndToEndTest {
+    private static final int KEK_FINGERPRINT_LENGTH = 32;
+
     private Path directory;
 
     @AfterEach
@@ -58,10 +60,12 @@ class NativeEndToEndTest {
     void aTamperedKeyFile_RefusesToBuild() throws Exception {
         var service = NativeHost.assumeKeyFiles();
         var path = NativeHost.newKeyFile(directory(), service);
-        // The last byte is part of the wrapped DEK's tag, which only the KEK can check: the file
-        // reads as well formed, and the open fails at unwrap.
+        // The last byte of the wrapped DEK's tag, which only the KEK can check: the file reads as
+        // well formed, and the open fails at unwrap. The tag ends the file on macOS; elsewhere the
+        // KEK's fingerprint follows it, and altering that is reported as another KEK's file.
         var bytes = Files.readAllBytes(path);
-        bytes[bytes.length - 1] ^= 0x01;
+        var afterTag = NativeErrors.Platform.CURRENT == NativeErrors.Platform.MAC_OS ? 0 : KEK_FINGERPRINT_LENGTH;
+        bytes[bytes.length - afterTag - 1] ^= 0x01;
         NativeTestEnvironment.writeKeyFile(path, bytes);
 
         var e = buildFailure(builder(service).withKeyFile(1, path));
