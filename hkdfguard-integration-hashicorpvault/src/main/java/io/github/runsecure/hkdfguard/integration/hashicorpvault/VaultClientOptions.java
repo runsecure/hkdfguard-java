@@ -190,13 +190,17 @@ public final class VaultClientOptions {
      * <li>VAULT_TOKEN - {@link #token()}, protected with tokenProtector; ignored without one</li>
      * <li>VAULT_NAMESPACE - {@link #namespace()}</li>
      * <li>VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
-     * VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - {@link #tls()}</li>
+     * VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - {@link #tls()}. VAULT_SKIP_VERIFY turning
+     * verification off is refused here: unlike vault-client-go, a variable alone never turns off the
+     * check that the server is Vault. For development,
+     * {@link #fromEnvironment(DataProtector, KeyRing, boolean)} can allow it.</li>
      * <li>VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - {@link #retry()}</li>
      * </ul>
      *
      * @param tokenProtector the protector the client will be given, to protect VAULT_TOKEN with;
      *                       null to ignore VAULT_TOKEN
-     * @throws IllegalArgumentException a variable is set to a value that isn't one
+     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
+     *                                  VAULT_SKIP_VERIFY is true
      */
     public static VaultClientOptions fromEnvironment(DataProtector tokenProtector) {
         return fromEnvironment(System::getenv, tokenProtector);
@@ -212,17 +216,35 @@ public final class VaultClientOptions {
      *                       ignore VAULT_TOKEN
      * @param keyRing        the ring tokenProtector is on
      * @throws NullPointerException     keyRing is null
-     * @throws IllegalArgumentException a variable is set to a value that isn't one
+     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
+     *                                  VAULT_SKIP_VERIFY is true
      */
     public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing) {
-        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"));
+        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"), false);
+    }
+
+    /**
+     * {@link #fromEnvironment(DataProtector, KeyRing)}, saying whether VAULT_SKIP_VERIFY may turn TLS
+     * certificate verification off.
+     *
+     * @param tokenProtector               the protector the client will be given; null to ignore VAULT_TOKEN
+     * @param keyRing                      the ring tokenProtector is on, to keep VAULT_TOKEN encrypted
+     *                                     under its current key; null to protect it once
+     * @param allowInsecureFromEnvironment true to let VAULT_SKIP_VERIFY turn verification off - for
+     *                                     development only
+     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
+     *                                  VAULT_SKIP_VERIFY is true without allowInsecureFromEnvironment
+     */
+    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing, boolean allowInsecureFromEnvironment) {
+        return fromEnvironment(System::getenv, tokenProtector, keyRing, allowInsecureFromEnvironment);
     }
 
     static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector) {
-        return fromEnvironment(variable, tokenProtector, null);
+        return fromEnvironment(variable, tokenProtector, null, false);
     }
 
-    static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector, KeyRing keyRing) {
+    static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector, KeyRing keyRing,
+                                              boolean allowInsecureFromEnvironment) {
         var options = builder();
 
         // Later variables win, as in vault-client-go.
@@ -257,8 +279,13 @@ public final class VaultClientOptions {
 
         var tls = VaultTlsOptions.builder();
         var skipVerify = value(variable, "VAULT_SKIP_VERIFY");
-        if (skipVerify != null)
-            tls.insecureSkipVerify(parse("VAULT_SKIP_VERIFY", skipVerify, VaultClientOptions::parseBool));
+        if (skipVerify != null) {
+            var insecure = parse("VAULT_SKIP_VERIFY", skipVerify, VaultClientOptions::parseBool);
+            if (insecure && !allowInsecureFromEnvironment)
+                throw new IllegalArgumentException("VAULT_SKIP_VERIFY turns off the check that the server is Vault, and is taken from the environment"
+                        + " only with fromEnvironment's allowInsecureFromEnvironment parameter - for development only. Unset it, or set it to false.");
+            tls.insecureSkipVerify(insecure);
+        }
         var caCert = value(variable, "VAULT_CACERT");
         if (caCert != null)
             tls.serverCertificateFile(Path.of(caCert));

@@ -55,6 +55,9 @@ var vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(t
 `VAULT_TOKEN`. Change what it read with `toBuilder()`. If the ring retires keys, pass it as well; see
 [Keep the token current as the ring rotates](#keep-the-token-current-as-the-ring-rotates).
 
+It refuses `VAULT_SKIP_VERIFY=true`, so a variable alone never turns certificate checks off. For
+development only, `fromEnvironment(tokenProtector, keyRing, true)` allows it; `keyRing` may be null.
+
 Close the client when you're done with it, to release its connections.
 
 To trust a private CA or present a client certificate, set `tls` to a `VaultTlsOptions`. It takes

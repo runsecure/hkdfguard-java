@@ -178,8 +178,20 @@ class VaultClientOptionsTest {
     @CsvSource({"1,true", "t,true", "T,true", "TRUE,true", "true,true", "True,true",
         "0,false", "f,false", "F,false", "FALSE,false", "false,false", "False,false"})
     void fromEnvironment_ReadsBooleansAsGoDoes(String value, boolean expected) {
-        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", value)::get, null);
+        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", value)::get, null, null, true);
         assertEquals(expected, options.tls().insecureSkipVerify());
+    }
+
+    @Test
+    void fromEnvironment_TurnsVerificationOff_OnlyWhenTheCallerAllowsIt() {
+        var variables = Map.of("VAULT_SKIP_VERIFY", "true");
+
+        var refused = assertThrows(IllegalArgumentException.class, () -> VaultClientOptions.fromEnvironment(variables::get, null));
+
+        assertTrue(refused.getMessage().contains("VAULT_SKIP_VERIFY"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("allowInsecureFromEnvironment"), refused.getMessage());
+        assertTrue(VaultClientOptions.fromEnvironment(variables::get, null, null, true).tls().insecureSkipVerify());
+        assertFalse(VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", "false")::get, null).tls().insecureSkipVerify());
     }
 
     @Test
@@ -247,6 +259,7 @@ class VaultClientOptionsTest {
                 : System.getenv("VAULT_ADDR") != null && !System.getenv("VAULT_ADDR").isEmpty() ? System.getenv("VAULT_ADDR") : null;
         assertEquals(address == null ? VaultClientOptions.DEFAULT_ADDRESS : URI.create(address), options.address());
         assertNull(options.token());
+        assertEquals(options.address(), VaultClientOptions.fromEnvironment(null, null, true).address());
     }
 
     @ParameterizedTest
