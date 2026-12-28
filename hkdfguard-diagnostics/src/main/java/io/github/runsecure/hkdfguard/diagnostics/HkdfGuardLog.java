@@ -75,7 +75,10 @@ public final class HkdfGuardLog {
         return RedactedException.of(exception);
     }
 
-    /** Debug: an operation completed, named for the value it touched. */
+    /**
+     * Debug: an operation completed, named for the value it touched. The name goes through
+     * {@link LogText#quote(String, int)}, so one with a line break in it can't forge a log entry.
+     */
     public static void sensitiveOperationLogged(Logger logger, String operationName, String name) {
         if (logger == null)
             return;
@@ -83,7 +86,7 @@ public final class HkdfGuardLog {
         logger.atDebug()
                 .addKeyValue(EVENT_ID_KEY, SENSITIVE_OPERATION_LOGGED)
                 .addKeyValue(EVENT_NAME_KEY, "SensitiveOperationLogged")
-                .log("{} completed for {}.", operationName, name);
+                .log("{} completed for {}.", operationName, LogText.quote(name, LogText.MAX_QUOTED_PATH_LENGTH));
     }
 
     /** Error: an operation failed. */

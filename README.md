@@ -205,7 +205,7 @@ older configuration values were written under), `HkdfGuard.Integration.*` and `H
   `RedactedException` as its cause. Names, paths, configuration values, certificate subjects and server text quoted in
   messages go through `LogText.quote`: cut to a fixed length (128 characters for a name; 1,024 for a
   file path, certificate subject or configuration value; Vault's error list, which `errors()`
-  keeps whole, up to 2,048), with control, formatting,
+  keeps whole, up to 2,048; the name in a sensitive-logging entry or span event, 1,024), with control, formatting,
   line-separator and invisible characters (non-ASCII spaces, combining marks, Hangul fillers)
   replaced by `?`, and so are `'`, `"` and `` ` ``, so quoted text can't close its quotes (a
   backslash is kept, for Windows paths, so escaping them wouldn't do). Combining marks are replaced
@@ -1680,7 +1680,9 @@ This repository keeps no separate release notes; this section is the list of bre
   sum the counter without filtering on the operation will rise. A stored value that can't be
   decrypted is logged as event 2, `OperationFailed`.
 - Event 1 (`{operation} completed for {name}`, with sensitive logging on) is logged only once the
-  operation has succeeded. It used to be logged first, so it appeared for failures too.
+  operation has succeeded. It used to be logged first, so it appeared for failures too. The name
+  goes through `LogText.quote`, there and in the span event's `hkdfguard.name`, so one holding a
+  line break can't forge a log entry.
 
 **Templates**
 

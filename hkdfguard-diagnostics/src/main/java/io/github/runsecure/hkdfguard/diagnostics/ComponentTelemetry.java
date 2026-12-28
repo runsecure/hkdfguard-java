@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.diagnostics;
 
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.AttributeType;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.opentelemetry.api.metrics.Meter;
@@ -140,7 +141,9 @@ public final class ComponentTelemetry {
     /**
      * Emits a fixed-name ({@link EventNames#SENSITIVE_OPERATION}) event on the span when sensitive
      * logging is enabled and the span is recording, carrying operationName and every detail as
-     * attributes. Only pass non-sensitive metadata (lengths, identifiers, timings) as details -
+     * attributes. A string detail - the value's name - goes through
+     * {@link LogText#quote(String, int)}, as in the log entry {@link HkdfGuardLog#sensitiveOperationLogged}
+     * writes: an exporter may print it on a line. Only pass non-sensitive metadata (lengths, identifiers, timings) as details -
      * never raw key, plaintext, or ciphertext bytes.
      */
     public void logSensitiveOperation(Span span, String operationName, Attributes details) {
@@ -150,9 +153,16 @@ public final class ComponentTelemetry {
         AttributesBuilder attributes = Attributes.builder();
         attributes.put(AttributeNames.OPERATION_NAME, operationName);
         if (details != null)
-            attributes.putAll(details);
+            details.forEach((key, value) -> putQuoted(attributes, key, value));
 
         span.addEvent(EventNames.SENSITIVE_OPERATION, attributes.build());
+    }
+
+    // Attributes only holds values of their key's own type, so both casts are safe.
+    @SuppressWarnings("unchecked")
+    private static void putQuoted(AttributesBuilder attributes, AttributeKey<?> key, Object value) {
+        var quoted = key.getType() == AttributeType.STRING ? LogText.quote((String) value, LogText.MAX_QUOTED_PATH_LENGTH) : value;
+        attributes.put((AttributeKey<Object>) key, quoted);
     }
 
     /** {@link #logSensitiveOperation(Span, String, Attributes)} with no details beyond the operation. */

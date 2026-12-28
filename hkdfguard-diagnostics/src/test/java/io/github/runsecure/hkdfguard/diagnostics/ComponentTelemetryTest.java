@@ -181,6 +181,28 @@ class ComponentTelemetryTest {
         }
     }
 
+    /** Security review P-13: a name is quoted on the span as in the log; other details are untouched. */
+    @ParameterizedTest
+    @MethodSource("allComponents")
+    void logSensitiveOperation_QuotesStringDetails(ComponentTelemetry component) {
+        var original = component.isSensitiveLoggingEnabled();
+        try {
+            component.setSensitiveLoggingEnabled(true);
+            try (var scope = component.startSpan("test-span")) {
+                component.logSensitiveOperation(scope.span(), "test-op", Attributes.of(
+                        AttributeKey.stringKey(AttributeNames.NAME), "item\r\nERROR forged\u001b[2K",
+                        AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH), 12L));
+            }
+
+            var attributes = single().getEvents().getFirst().getAttributes();
+            assertEquals("item??ERROR forged?[2K", attributes.get(AttributeKey.stringKey(AttributeNames.NAME)));
+            assertEquals(12L, attributes.get(AttributeKey.longKey(AttributeNames.PLAINTEXT_LENGTH)));
+            assertEquals(3, attributes.size());
+        } finally {
+            component.setSensitiveLoggingEnabled(original);
+        }
+    }
+
     @Test
     void sensitiveLogging_RootSharesItsFlagWithCacheDataProtectionAndEncryptedConfiguration() {
         var original = HkdfGuardTelemetry.ROOT.isSensitiveLoggingEnabled();

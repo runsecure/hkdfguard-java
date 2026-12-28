@@ -71,6 +71,31 @@ class CacheMetricsAndLoggerTest {
         assertEquals("hkdfguard.cache.add completed for item.", entry.message());
     }
 
+    /** Security review P-13: a name can't start a log line of its own. */
+    @Test
+    void sensitiveOperationLogged_KeepsANameOnOneLine() {
+        var logger = new RecordingLogger();
+
+        HkdfGuardLog.sensitiveOperationLogged(logger, "hkdfguard.cache.add", "item.\r\nERROR forged\u2028\u001b[2K\u202e");
+
+        assertEquals("hkdfguard.cache.add completed for item.??ERROR forged??[2K?.", single(logger).message());
+    }
+
+    @Test
+    void sensitiveOperationLogged_KeepsALongSecretNameWhole_AndCutsAnEndlessOne() {
+        var logger = new RecordingLogger();
+        var longest = "a/b#".repeat(LogText.MAX_QUOTED_PATH_LENGTH / 4);
+
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", longest);
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", longest + "x");
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", null);
+
+        var entries = logger.entries();
+        assertEquals("op completed for " + longest + ".", entries.get(0).message());
+        assertEquals("op completed for " + longest + "... (1025 characters).", entries.get(1).message());
+        assertEquals("op completed for null.", entries.get(2).message());
+    }
+
     @Test
     void operationFailed_WritesAnErrorEntryCarryingTheException() {
         var logger = new RecordingLogger();
