@@ -111,13 +111,13 @@
     <project.build.outputTimestamp>2026-10-12T05:38:12Z</project.build.outputTimestamp>
 
     <bouncycastle.version>1.87</bouncycastle.version>
-    <opentelemetry.version>1.69.0</opentelemetry.version>
+    <opentelemetry.version>1.69.1</opentelemetry.version>
     <slf4j.version>2.0.20</slf4j.version>
     <junit.version>6.1.3</junit.version>
     <!-- hkdfguard-cache-awssecretsmanager and
          hkdfguard-pipeline-awssecretsmanager. One BOM version pins
          every AWS SDK module together. -->
-    <awssdk.version>2.60.1</awssdk.version>
+    <awssdk.version>2.61.4</awssdk.version>
     <!-- hkdfguard-cache-azurekeyvault and
          hkdfguard-pipeline-azurekeyvault. The Azure SDK BOM
          pins every com.azure library together. -->
@@ -417,19 +417,12 @@
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-wrapper-plugin</artifactId>
-          <version>3.3.4</version>
+          <version>3.4.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-source-plugin</artifactId>
-          <version>3.4.0</version>
-          <dependencies>
-            <dependency>
-              <groupId>org.codehaus.plexus</groupId>
-              <artifactId>plexus-utils</artifactId>
-              <version>${plexus-utils4.version}</version>
-            </dependency>
-          </dependencies>
+          <version>3.5.0</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>

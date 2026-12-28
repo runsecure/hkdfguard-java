@@ -20,9 +20,6 @@
 # requirePluginVersions asks for a version of every lifecycle plugin.
 maven-site-plugin     *  *  *
 
-# Runs only by hand, to update the Maven wrapper.
-maven-wrapper-plugin  *  *  *
-
 # Latest release (0.12.0). The POM sets skipUpload, so it only gathers the built files into a
 # bundle: its HTTP client and JSON parser never talk to anything, and parse nothing but this
 # build's own files. It is loaded as an extension in the release build, which no longer has the
@@ -36,11 +33,10 @@ central-publishing-maven-plugin  org.apache.httpcomponents.core5:httpcore5      
 central-publishing-maven-plugin  org.apache.httpcomponents.core5:httpcore5-h2       5.2.4      GHSA-v3jc-474w-2wm6
 central-publishing-maven-plugin  org.codehaus.plexus:plexus-utils                   3.5.1      GHSA-6fmv-xxpf-w3cw
 
-# Latest releases of both plugins. The advisories are about reading untrusted input - compressed
-# data (aircompressor) and bean property names (commons-beanutils) - and these plugins only write
-# this build's own sources and javadoc into jars. Fixed versions are major releases their archiver
-# was not built against.
-maven-source-plugin   io.airlift:aircompressor            0.27   GHSA-vx9q-rhv9-3jvg
+# Latest release (3.12.0). The advisories are about reading untrusted input - compressed data
+# (aircompressor) and bean property names (commons-beanutils) - and the plugin only writes this
+# build's own javadoc into jars. Fixed versions are major releases its archiver was not built
+# against.
 maven-javadoc-plugin  io.airlift:aircompressor            0.27   GHSA-vx9q-rhv9-3jvg
 maven-javadoc-plugin  commons-beanutils:commons-beanutils 1.9.4  GHSA-wxr5-93ph-8wr9
 
