@@ -981,13 +981,13 @@ on any platform. Any other name (for example `ConnectionStrings:Admin`), a missi
 or empty file and a missing folder all return 0, so the cache can sit in a
 `ProtectedCacheCollectionImpl` beside other sources - before any secret-store cache, since a
 collection asks its sources in order and a source that throws fails the lookup. A missing secret
-isn't remembered, so a file added later is found. Names match exactly. A file over 64 KB throws
+isn't remembered, so a file added later is found. Names match ignoring ASCII case on every
+platform, as values are bound: `DB-PASSWORD` finds the file `db-password`, on Linux too, and a folder
+holding both is refused for that name with `InvalidSecretDataException`. A file over 64 KB throws
 `InvalidSecretDataException`; any other read failure throws the `IOException` wrapped in an
 `UncheckedIOException`. A file is read on the thread that looks it up, as key files are, so
 `decryptAsync` reads it there too and returns a completed future. A cached value isn't refreshed:
-a changed file is picked up by a new cache instance. At most 4,096 values are kept
-(`FilePerSecretCacheImpl.MAX_CACHED_VALUES`); past that a value is returned but read again on its
-next lookup. Replace a file by writing a new one beside it and renaming it over the old one: a
+a changed file is picked up by a new cache instance. Replace a file by writing a new one beside it and renaming it over the old one: a
 rename that lands while the file is being checked is checked again, not refused.
 
 ## Reading secrets from one JSON file
@@ -1691,6 +1691,10 @@ This repository keeps no separate release notes; this section is the list of bre
   the source holding your templates with the new `addTemplateSource`. Nothing fails to compile: a
   connection string that isn't switched over is returned with its `${...}` still in it.
   `addValuesOnly` is now the same as `add`, and deprecated.
+- **`ResolvingProtectedCacheCollection.invalidate` forgets every ASCII-case spelling** of the name:
+  `invalidate("conn")` left `Conn` holding the value resolved before a rotation. The collection keeps
+  at most eight spellings of one name (`MAX_CACHED_SPELLINGS`), forgetting the oldest, so lookups
+  can't cache one value once per spelling.
 - **`allowReferences` policies see both names in ASCII upper case.** A policy that compares with
   lower-case names changes meaning without failing to compile: an allow-list such as
   `(t, k) -> k.startsWith("app.")` now refuses everything, and a deny-list such as

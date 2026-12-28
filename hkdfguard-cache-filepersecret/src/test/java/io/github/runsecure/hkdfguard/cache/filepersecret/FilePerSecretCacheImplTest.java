@@ -396,23 +396,36 @@ class FilePerSecretCacheImplTest {
     }
 
     /**
-     * Security review L-11: on a filesystem that ignores case, every spelling of a name is one cache
-     * entry, so the file is read once - not once per spelling, which an attacker choosing names
-     * could multiply by 2^letters.
+     * Security review L-11: every spelling of a name is one cache entry, on every filesystem, so the
+     * file is read once - not once per spelling, which an attacker choosing names could multiply by
+     * 2^letters.
      */
     @Test
-    void onAFilesystemIgnoringCase_EverySpellingSharesOneEntry_AndTheFileIsReadOnce() throws IOException {
+    void everySpellingOfAName_FindsItsFile_AndSharesOneValue() throws IOException {
         var ring = newRing();
-        write(ring, "db-password", "secret");
-        org.junit.jupiter.api.Assumptions.assumeTrue(Files.exists(folder().resolve("DB-PASSWORD")), "The test folder's filesystem matches names exactly.");
+        write(ring, "Db-Password", "one");
         var cache = createCache(ring);
-        assertEquals("secret", decryptString(cache, "db-password"));
+        // First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+        assertEquals("one", decryptString(cache, "DB-PASSWORD"));
 
-        // Changed on disk: a spelling that read the file again would see the new value.
-        write(ring, "db-password", "changed");
+        // Another spelling that read the file again would see the change, or nothing.
+        write(ring, "Db-Password", "two");
+        for (var spelling : new String[] {"db-password", "Db-Password", "dB-pAsSwOrD"})
+            assertEquals("one", decryptString(cache, spelling), spelling);
+        Files.delete(folder().resolve("Db-Password"));
+        assertEquals("one", decryptString(cache, "db-Password"));
+        assertEquals(0, createCache(ring).decrypt("Db-Password", new byte[16]));
+    }
 
-        for (var spelling : new String[] {"DB-PASSWORD", "Db-Password", "dB-pAsSwOrD"})
-            assertEquals("secret", decryptString(cache, spelling), spelling);
+    @Test
+    void onlyAsciiCaseIsIgnored() throws IOException {
+        var ring = newRing();
+        write(ring, "key", "value");
+        var cache = createCache(ring);
+        assertEquals("value", decryptString(cache, "KEY"));
+
+        // The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+        assertEquals(0, cache.decrypt(Character.toString(0x212A) + "ey", new byte[16]));
     }
 
     @Test
@@ -432,12 +445,14 @@ class FilePerSecretCacheImplTest {
         Assumptions.assumeFalse(dir.trust().unixUserIds().contains(0L), "Running as root, whose files are trusted.");
 
         var ring = newRing();
-        write(ring, "item", "value");
+        write(ring, "Item", "value");
         var untrusted = new FilePerSecretCacheImpl(folder(), KeyFileTrust.ADMINISTRATORS_ONLY, ring, new DefaultFormatProviderImpl());
 
         var ex = assertThrows(UncheckedIOException.class, () -> untrusted.decrypt("item", new byte[16]));
         assertInstanceOf(AccessDeniedException.class, ex.getCause());
         assertTrue(ex.getMessage().contains("not trusted"), ex.getMessage());
+        // The path opened: the file's own spelling, not the one asked for.
+        assertTrue(ex.getMessage().contains("Item"), ex.getMessage());
         var async = assertFailsWith(UncheckedIOException.class, untrusted.decryptAsync("item", new byte[16]));
         assertInstanceOf(AccessDeniedException.class, async.getCause());
         assertEquals("value", decryptString(createCache(ring), "item"));
@@ -585,28 +600,5 @@ class FilePerSecretCacheImplTest {
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new byte[16]));
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new char[16]));
         assertThrows(NullPointerException.class, () -> cache.findMaxDecryptedLength(null));
-    }
-
-    /**
-     * Security review L-17: where each spelling of a name gets its own entry (a case-insensitive
-     * Linux mount), looking a name up in its 2^n spellings could grow the cache without bound. It
-     * keeps at most MAX_CACHED_VALUES values; one loaded past that is returned, not kept.
-     */
-    @Test
-    void theCache_KeepsAtMostMaxCachedValues_AndReadsTheRestAgainEachTime() throws IOException {
-        var ring = newRing();
-        var count = 9;
-        for (var i = 0; i < count; i++)
-            write(ring, "s" + i, "v");
-        var cache = new FilePerSecretCacheImpl(folder(), dir.trust(), ring, new DefaultFormatProviderImpl(), null, count - 1);
-        assertTrue(FilePerSecretCacheImpl.MAX_CACHED_VALUES >= 1024);
-
-        for (var i = 0; i < count; i++)
-            assertEquals("v", decryptString(cache, "s" + i));
-        write(ring, "s0", "changed");
-        write(ring, "s" + (count - 1), "changed");
-
-        assertEquals("v", decryptString(cache, "s0"));
-        assertEquals("changed", decryptString(cache, "s" + (count - 1)));
     }
 }

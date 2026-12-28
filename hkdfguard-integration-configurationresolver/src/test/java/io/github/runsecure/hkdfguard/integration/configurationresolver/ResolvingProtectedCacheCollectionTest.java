@@ -378,6 +378,60 @@ class ResolvingProtectedCacheCollectionTest {
         assertEquals("first", chars(ordered, "password"));
     }
 
+    // name in its i-th ASCII-case spelling: bit j of i upper-cases letter j.
+    private static String spelling(String name, int i) {
+        var spelled = new StringBuilder(name);
+        for (var j = 0; j < name.length(); j++)
+            if ((i >> j & 1) != 0)
+                spelled.setCharAt(j, Character.toUpperCase(name.charAt(j)));
+        return spelled.toString();
+    }
+
+    @Test
+    void invalidate_ForgetsEverySpellingOfTheName() {
+        var cased = new PlainSource().with("password", "s3cret").with("host", "h").with("conns", "${host}");
+        for (var name : Set.of("conn", "Conn", "CONN"))
+            cased.with(name, "${password}");
+        for (var name : Set.of("host", "Host"))
+            cased.with(name, "db");
+        var collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(cased);
+        for (var name : cased.values.keySet())
+            chars(collection, name);
+
+        cased.with("password", "rotated");
+        assertTrue(collection.invalidate("cOnN"));
+        for (var name : Set.of("conn", "Conn", "CONN"))
+            assertEquals("rotated", chars(collection, name));
+
+        var lookups = cased.lengthLookupCount("Host");
+        assertTrue(collection.invalidate("HOST"));
+        assertFalse(collection.invalidate("HOST"));
+        chars(collection, "Host");
+        assertTrue(cased.lengthLookupCount("Host") > lookups);
+        assertEquals(1, cased.decryptCount("conns"));
+    }
+
+    /** Security review P-10: one value can't be cached once for every way of writing its name. */
+    @Test
+    void spellingsOfOneName_AreKeptUpToALimit_TheOldestForgottenFirst() {
+        var max = ResolvingProtectedCacheCollection.MAX_CACHED_SPELLINGS;
+        var cased = new PlainSource().with("value", "v");
+        for (var i = 0; i <= max; i++)
+            cased.with(spelling("template", i), "${value}").with(spelling("literal", i), "x");
+        var collection = new ResolvingProtectedCacheCollection(ring).addTemplateSource(cased);
+        var result = new byte[16];
+        for (var name : Set.of("template", "literal"))
+            for (var i = 0; i <= max; i++)
+                collection.decrypt(spelling(name, i), result);
+
+        for (var i = max; i >= 0; i--) {
+            collection.decrypt(spelling("template", i), result);
+            assertEquals(i == 0 ? 2 : 1, cased.decryptCount(spelling("template", i)), "spelling " + i);
+            collection.decrypt(spelling("literal", i), result);
+            assertEquals(i == 0 ? 2 : 1, cased.lengthLookupCount(spelling("literal", i)), "spelling " + i);
+        }
+    }
+
     @Test
     void clear_ForgetsEverything() {
         chars(collection, "conn");

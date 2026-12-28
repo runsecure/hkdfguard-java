@@ -14,12 +14,16 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.Set;
@@ -73,6 +77,10 @@ import java.util.function.Supplier;
  * next lookup drops the value and resolves the template again, as after {@link #invalidate}, so it
  * reads the current values of the items it names.
  * <p>
+ * Names match exactly, so {@code conn} and {@code CONN} are kept apart, though most sources answer
+ * both with one value: {@link #invalidate} forgets every spelling of a name that differs only in
+ * ASCII case, and at most {@link #MAX_CACHED_SPELLINGS} of them are kept, the oldest forgotten first.
+ * <p>
  * A source that throws fails the lookup, as in {@code ProtectedCacheCollectionImpl}, and the same
  * advice holds: add local sources before remote ones. {@code decryptAsync} and
  * {@code findMaxDecryptedLengthAsync} find the value and every value its template names with each
@@ -82,6 +90,12 @@ import java.util.function.Supplier;
 public final class ResolvingProtectedCacheCollection implements ProtectedReadOnlyCache {
     /** The default {@link #maxResolvedLength()}: 1 MiB. */
     public static final int DEFAULT_MAX_RESOLVED_LENGTH = 1 << 20;
+
+    /**
+     * How many spellings of one name, differing only in ASCII case, are remembered at once; a new one
+     * past that makes the oldest be looked up again.
+     */
+    public static final int MAX_CACHED_SPELLINGS = 8;
 
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
 
@@ -94,6 +108,8 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
     private final Set<ProtectedReadOnlyCache> templateSources = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     private volatile BiPredicate<String, String> referencePolicy = (template, key) -> true;
     private final ConcurrentHashMap<String, ProtectedReadOnlyCache> plain = new ConcurrentHashMap<>();
+    // The names remembered, resolved or plain, by the name in ASCII upper case, oldest first. Guarded by gate.
+    private final Map<String, Deque<String>> spellings = new HashMap<>();
     private final Object gate = new Object();
     // Replaced, not emptied, by clear(); both written under gate.
     private volatile ResolvedStore resolved;
@@ -233,18 +249,42 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
     }
 
     /**
-     * Forgets name's resolved value, or which source holds it, so the next lookup reads it again.
+     * Forgets name's resolved value, or which source holds it - and those of every spelling of it that
+     * differs only in ASCII case - so the next lookup reads it again.
      *
-     * @param name the name, exactly as it is looked up
-     * @return true if anything was remembered for name
+     * @param name the name
+     * @return true if anything was remembered for name in any spelling
      */
     public boolean invalidate(String name) {
-        var key = storeKey(name);
+        Objects.requireNonNull(name, "name");
         synchronized (gate) {
             generation++;
-            var removed = resolved.remove(key);
-            return plain.remove(name) != null | removed;
+            var forgot = false;
+            var known = spellings.remove(asciiUpperCase(name));
+            if (known != null) {
+                for (var spelling : known)
+                    forgot |= forget(spelling);
+            }
+            return forgot;
         }
+    }
+
+    // Drops what is remembered for name, in this spelling alone. The caller holds gate.
+    private boolean forget(String name) {
+        var removed = resolved.remove(storeKey(name));
+        return plain.remove(name) != null | removed;
+    }
+
+    // Records that something was stored for name, forgetting the oldest of its spellings when that
+    // makes more than MAX_CACHED_SPELLINGS: whoever chooses the names looked up could otherwise have
+    // one value cached once for every way of writing its name. The caller holds gate.
+    private void remembered(String name) {
+        var known = spellings.computeIfAbsent(asciiUpperCase(name), folded -> new ArrayDeque<>());
+        if (known.contains(name))
+            return;
+        if (known.size() >= MAX_CACHED_SPELLINGS)
+            forget(known.removeFirst());
+        known.addLast(name);
     }
 
     /** Forgets every resolved value, and every source a value was found in. */
@@ -253,6 +293,7 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
             generation++;
             resolved = new ResolvedStore(keyRing);
             plain.clear();
+            spellings.clear();
         }
     }
 
@@ -554,8 +595,10 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
     private Found remember(String name, ProtectedReadOnlyCache source, long startGeneration) {
         synchronized (gate) {
-            if (startGeneration == generation)
+            if (startGeneration == generation) {
                 plain.put(name, source);
+                remembered(name);
+            }
         }
         return new Found(Location.SOURCE, source);
     }
@@ -592,8 +635,10 @@ public final class ResolvingProtectedCacheCollection implements ProtectedReadOnl
 
                 synchronized (gate) {
                     // encrypt zeroes the copy it is given.
-                    if (startGeneration == generation)
+                    if (startGeneration == generation) {
                         resolved.set(storeKey(name), Arrays.copyOf(value, written));
+                        remembered(name);
+                    }
                 }
                 return Found.RESOLVED;
             } finally {
