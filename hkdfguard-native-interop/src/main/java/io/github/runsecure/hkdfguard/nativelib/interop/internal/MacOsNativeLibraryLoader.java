@@ -34,7 +34,10 @@ import java.util.function.ToIntFunction;
  * <li><b>Path integrity.</b> No component of the path, from the file up to /, may be a symbolic link,
  * or writable by anyone other than its owner - except that the system directories above an install
  * (/, /Library, /Library/Application Support, /Users) may also be writable by the wheel or admin
- * group when root owns them. Every component of a system install must be owned by root; of a user
+ * group when root owns them and they are sticky. Without the sticky bit a member of admin could, with
+ * no password, rename the install's folder aside between these checks and dlopen. An access control
+ * list entry for a group is refused everywhere: it can grant deleting what is in a folder, which the
+ * sticky bit doesn't stop. Every component of a system install must be owned by root; of a user
  * install, by root or the current user.</li>
  * <li><b>Code signature.</b> The file's signature must be valid and satisfy {@link #CODE_REQUIREMENT}
  * - signed through Apple's CA by the HkdfGuard team. A second pass checks revocation with Apple's
@@ -109,8 +112,8 @@ final class MacOsNativeLibraryLoader {
     /** An export every genuine build has; its address tells dladdr which file was loaded. */
     static final String PROBE_EXPORT = "hkdfguard_wrap_dek";
 
-    // gid 0 (wheel) and 80 (admin): on macOS, root-owned system directories such as
-    // /Library/Application Support may be writable by these groups. Both are administrators.
+    // gid 0 (wheel) and 80 (admin), which may write to a root-owned, sticky system directory: in
+    // one, only root can rename or remove what root owns.
     private static final Set<Long> ADMINISTRATIVE_GROUPS = Set.of(0L, 80L);
 
     // The only directories that exception applies to.
@@ -556,18 +559,18 @@ final class MacOsNativeLibraryLoader {
             throw new SecurityException("'" + path + "' is writable by every user; the HkdfGuard native library is only loaded from a location only its owner can modify.");
 
         if (status.groupWritable()
-                && !(status.ownerId() == 0 && ADMINISTRATIVE_GROUPS.contains(status.groupId()) && SHARED_SYSTEM_DIRECTORIES.contains(path)))
+                && !(status.ownerId() == 0 && (status.mode() & UnixFileStatus.STICKY) != 0 && ADMINISTRATIVE_GROUPS.contains(status.groupId()) && SHARED_SYSTEM_DIRECTORIES.contains(path)))
             throw new SecurityException("'" + path + "' is writable by group " + status.groupId()
-                    + "; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write only to the system directories above an install: "
-                    + String.join(", ", new TreeSet<>(SHARED_SYSTEM_DIRECTORIES)) + ").");
+                    + "; the HkdfGuard native library is only loaded from a location only its owner can modify (administrators may also write to the system directories above an install, but only if sticky: "
+                    + String.join(", ", new TreeSet<>(SHARED_SYSTEM_DIRECTORIES)) + "). Remove group write (chmod g-w).");
 
         // An extended ACL can let others modify it where the mode bits don't: only the owners
-        // trusted above may, and administrators only where they may write by group.
+        // trusted above may. A group never may, not even an administrative one on a shared system
+        // directory: the entry can grant deleting what is in it, whatever the sticky bit says.
         for (var writer : status.aclWriters()) {
             var trusted = switch (writer.kind()) {
                 case USER -> writer.id() == 0 || trustedOwners.contains(writer.id());
-                case GROUP -> status.ownerId() == 0 && ADMINISTRATIVE_GROUPS.contains(writer.id()) && SHARED_SYSTEM_DIRECTORIES.contains(path);
-                case UNKNOWN -> false;
+                case GROUP, UNKNOWN -> false;
             };
             if (!trusted)
                 throw new SecurityException("'" + path + "' has an access control list that lets " + writer

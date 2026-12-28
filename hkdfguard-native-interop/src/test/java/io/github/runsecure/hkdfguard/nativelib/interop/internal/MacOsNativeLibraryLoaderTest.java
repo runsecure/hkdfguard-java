@@ -37,6 +37,7 @@ class MacOsNativeLibraryLoaderTest {
 
     private static final int MODE_755 = 0755;
     private static final int MODE_775 = 0775;
+    private static final int MODE_1775 = 01775;
     private static final int MODE_644 = 0644;
     private static final int MODE_700 = 0700;
 
@@ -51,12 +52,12 @@ class MacOsNativeLibraryLoaderTest {
         return new UnixFileStatus(owner, group, mode, UnixFileType.REGULAR_FILE);
     }
 
-    // A standard system install: /Library/Application Support is root:admin and group-writable.
+    // A standard system install, on folders as macOS ships them.
     private static Map<String, UnixFileStatus> systemInstall() {
         var fs = new HashMap<String, UnixFileStatus>();
         fs.put("/", dir(ROOT, WHEEL, MODE_755));
         fs.put("/Library", dir(ROOT, WHEEL, MODE_755));
-        fs.put("/Library/Application Support", dir(ROOT, ADMIN, MODE_775));
+        fs.put("/Library/Application Support", dir(ROOT, ADMIN, MODE_755));
         fs.put("/Library/Application Support/HkdfGuard", dir(ROOT, WHEEL, MODE_755));
         fs.put("/Library/Application Support/HkdfGuard/v1", dir(ROOT, WHEEL, MODE_755));
         fs.put(MacOsNativeLibraryLoader.systemPath(), file(ROOT, WHEEL, MODE_644));
@@ -412,29 +413,40 @@ class MacOsNativeLibraryLoaderTest {
     @Test
     void aGroupWritableRootDirectory_IsRefused_UnlessTheGroupIsWheelOrAdmin() {
         var fs = systemInstall();
-        fs.put("/Library/Application Support", dir(ROOT, STAFF, MODE_775));
+        fs.put("/Library/Application Support", dir(ROOT, STAFF, MODE_1775));
 
         assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
 
-        fs.put("/Library/Application Support", dir(ROOT, WHEEL, MODE_775));
+        fs.put("/Library/Application Support", dir(ROOT, WHEEL, MODE_1775));
         assertDoesNotThrow(() -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"/", "/Library", "/Library/Application Support"})
-    void theSystemDirectoriesAboveASystemInstall_MayBeAdminWritable(String directory) {
+    void theSystemDirectoriesAboveASystemInstall_MayBeAdminWritable_OnlyIfSticky(String directory) {
         var fs = systemInstall();
-        fs.put(directory, dir(ROOT, ADMIN, MODE_775));
+        fs.put(directory, dir(ROOT, ADMIN, MODE_1775));
 
         assertDoesNotThrow(() -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
+
+        // Without the sticky bit an administrator could rename the install's folder aside with no password.
+        for (var group : new long[] {WHEEL, ADMIN}) {
+            fs.put(directory, dir(ROOT, group, MODE_775));
+            var ex = assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
+            assertTrue(ex.getMessage().contains("'" + directory + "' is writable by group " + group), ex.getMessage());
+            assertTrue(ex.getMessage().contains("chmod g-w"), ex.getMessage());
+        }
     }
 
     @Test
-    void users_MayBeAdminWritable_AboveAUserInstall() {
+    void users_MayBeAdminWritable_AboveAUserInstall_OnlyIfSticky() {
         var fs = userInstall();
-        fs.put("/Users", dir(ROOT, ADMIN, MODE_775));
+        fs.put("/Users", dir(ROOT, ADMIN, MODE_1775));
 
         assertDoesNotThrow(() -> verify(fs, MacOsNativeLibraryLoader.userPath(HOME), USER_OWNERS));
+
+        fs.put("/Users", dir(ROOT, ADMIN, MODE_775));
+        assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.userPath(HOME), USER_OWNERS));
     }
 
     @ParameterizedTest
@@ -442,7 +454,7 @@ class MacOsNativeLibraryLoaderTest {
     void theInstallsOwnDirectories_AreNeverAdminWritable_EvenWhenRootOwned(String directory) {
         for (var group : new long[] {WHEEL, ADMIN}) {
             var fs = systemInstall();
-            fs.put(directory, dir(ROOT, group, MODE_775));
+            fs.put(directory, dir(ROOT, group, MODE_1775));
 
             var ex = assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
 
@@ -462,7 +474,7 @@ class MacOsNativeLibraryLoaderTest {
     void anotherRootOwnedDirectory_IsNotAdminWritable_JustBecauseItLooksLikeASystemOne() {
         // The exception is by exact path: a root-owned, admin-writable directory elsewhere gets none.
         var fs = userInstall();
-        fs.put(HOME, dir(ROOT, ADMIN, MODE_775));
+        fs.put(HOME, dir(ROOT, ADMIN, MODE_1775));
 
         assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.userPath(HOME), USER_OWNERS));
     }
@@ -800,14 +812,18 @@ class MacOsNativeLibraryLoaderTest {
     }
 
     @Test
-    void anAclForAdministrators_IsAccepted_OnlyOnTheSharedSystemDirectories() {
-        var shared = systemInstall();
-        shared.put("/Library/Application Support", withAcl(shared.get("/Library/Application Support"), UnixAclWriter.Kind.GROUP, ADMIN));
-        assertDoesNotThrow(() -> verify(shared, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
-
-        var install = systemInstall();
-        install.put("/Library/Application Support/HkdfGuard", withAcl(install.get("/Library/Application Support/HkdfGuard"), UnixAclWriter.Kind.GROUP, ADMIN));
-        assertThrows(SecurityException.class, () -> verify(install, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
+    void anAclForAdministrators_IsRefused_EvenOnASharedStickySystemDirectory() {
+        // The entry can grant deleting what is in the folder, whatever its sticky bit says.
+        for (var directory : new String[] {"/", "/Library", "/Library/Application Support", "/Library/Application Support/HkdfGuard"}) {
+            for (var group : new long[] {WHEEL, ADMIN}) {
+                var fs = systemInstall();
+                if (!directory.endsWith("HkdfGuard"))
+                    fs.put(directory, dir(ROOT, ADMIN, MODE_1775));
+                fs.put(directory, withAcl(fs.get(directory), UnixAclWriter.Kind.GROUP, group));
+                var ex = assertThrows(SecurityException.class, () -> verify(fs, MacOsNativeLibraryLoader.systemPath(), SYSTEM_OWNERS));
+                assertTrue(ex.getMessage().contains("'" + directory + "' has an access control list"), ex.getMessage());
+            }
+        }
     }
 
     @Test

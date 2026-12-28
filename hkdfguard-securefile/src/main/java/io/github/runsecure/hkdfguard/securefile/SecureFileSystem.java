@@ -30,17 +30,27 @@ public final class SecureFileSystem {
      * above it grants anyone else the right to delete or rename what is in it, or to take control of it;
      * and none is a symbolic link, junction or other reparse point.
      *
-     * @param folder the folder, absolute or relative to the working directory
+     * @param folder the folder, absolute or relative to the working directory. On Linux and macOS it may
+     *               hold no {@code ..}: after a symbolic link the system takes that as the parent of the
+     *               link's target, so the folder checked need not be the one written to. Pass
+     *               {@code folder.toAbsolutePath().normalize()}, and write to that same path
      * @throws NoSuchFileException           the folder, or one above it, doesn't exist
      * @throws AccessDeniedException         the folder, or one above it, could be changed by someone else,
      *                                       or it is a link or reparse point
      * @throws IOException                   the folder could not be examined
      * @throws NullPointerException          folder is null
+     * @throws IllegalArgumentException      on Linux and macOS, folder holds {@code ..}
      * @throws UnsupportedOperationException macOS on an Intel processor
      */
     public static void verifyPrivateFolder(Path folder) throws IOException {
         var full = folder.toAbsolutePath().normalize();
         if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+            // normalize removes ".." as text; the system resolves it after following links. (Windows removes it as text too.)
+            for (var name : folder) {
+                if (name.toString().equals(".."))
+                    throw new IllegalArgumentException("'" + folder + "' holds '..', which the system resolves only after following symbolic links,"
+                            + " so the folder checked might not be the one written to. Pass the full path, and write to that same path.");
+            }
             UnixKeyFileChecks.verifyPrivateFolder(full.toString(), UnixFiles.effectiveUserId(), UnixFiles::statusOrNull, UnixFiles::readLink);
             return;
         }
