@@ -31,6 +31,8 @@ class WindowsFolderChecksTest {
     private static final String ADMINISTRATORS = "S-1-5-32-544";
     private static final String TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     private static final String OWNER_RIGHTS = "S-1-3-4";
+    private static final String CREATOR_OWNER = "S-1-3-0";
+    private static final String CREATOR_GROUP = "S-1-3-1";
     private static final String AUTHENTICATED_USERS = "S-1-5-11";
     private static final String USER = "S-1-5-21-1-2-3-1001";
     private static final String OTHER = "S-1-5-21-1-2-3-1002";
@@ -48,6 +50,10 @@ class WindowsFolderChecksTest {
 
     private static Ace allow(String sid, int rights) {
         return new Ace(WindowsSecurity.ACCESS_ALLOWED_ACE_TYPE, 0, rights, sid);
+    }
+
+    private static Ace passOn(String sid, int rights) {
+        return new Ace(WindowsSecurity.ACCESS_ALLOWED_ACE_TYPE, WindowsSecurity.INHERIT_ONLY_ACE, rights, sid);
     }
 
     private static SecurityDescriptorInfo folder(String owner, Ace... extra) {
@@ -87,6 +93,31 @@ class WindowsFolderChecksTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {0x2, 0x100, 0x10000, 0x40000, 0x10000000, 0x40000000, MODIFY})
+    void theFolder_GrantingAnyoneElseAWayToChangeWhatIsCreatedInIt_IsRefused(int rights) {
+        for (var sid : List.of(AUTHENTICATED_USERS, CREATOR_GROUP)) {
+            folders.put(OUT, folder(USER, passOn(sid, rights)));
+            refused("'" + OUT + "' grants ");
+            var message = assertThrows(AccessDeniedException.class, this::verify).getMessage();
+            assertTrue(message.contains(" to " + sid + ", on what is created in it. "), message);
+        }
+    }
+
+    @Test
+    void anEntryForWhatIsCreatedInTheFolder_ThatCannotBeEvaluated_IsRefused() {
+        folders.put(OUT, folder(USER, new Ace(5, WindowsSecurity.INHERIT_ONLY_ACE, MODIFY, null)));
+        refused("'" + OUT + "' has an access control entry of type 0x05");
+    }
+
+    @Test
+    void theFolder_MayPassOnFullControlToTheTrusted_AndReadToAnyone() throws IOException {
+        folders.put(OUT, folder(USER, passOn(SYSTEM, FULL_CONTROL), passOn(ADMINISTRATORS, FULL_CONTROL), passOn(USER, FULL_CONTROL),
+                passOn(OWNER_RIGHTS, FULL_CONTROL), passOn(CREATOR_OWNER, FULL_CONTROL), passOn(AUTHENTICATED_USERS, 0x1200A9),
+                new Ace(WindowsSecurity.ACCESS_DENIED_ACE_TYPE, WindowsSecurity.INHERIT_ONLY_ACE, MODIFY, OTHER)));
+        verify();
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {0x40, 0x10000, 0x40000, 0x80000, 0x10000000})
     void aFolderAbove_GrantingAnyoneElseAWayToSwapWhatIsBelow_IsRefused(int rights) {
         folders.put(PARENT, folder(ADMINISTRATORS, allow(OTHER, rights)));
@@ -96,7 +127,7 @@ class WindowsFolderChecksTest {
     @Test
     void aFolderAbove_MayLetOthersCreateEntries_AndPassOnWhatDoesNotApplyToIt() throws IOException {
         folders.put(PARENT, folder(ADMINISTRATORS, allow(AUTHENTICATED_USERS, 0x116),
-                new Ace(WindowsSecurity.ACCESS_ALLOWED_ACE_TYPE, WindowsSecurity.INHERIT_ONLY_ACE, MODIFY, AUTHENTICATED_USERS)));
+                passOn(AUTHENTICATED_USERS, MODIFY)));
         verify();
     }
 
@@ -149,12 +180,26 @@ class WindowsFolderChecksTest {
         var folder = Files.createDirectory(parent.resolve("out"));
         SecureFileSystem.verifyPrivateFolder(folder);
 
-        assertEquals(0, new ProcessBuilder("icacls.exe", parent.toString(), "/grant", "*S-1-1-0:M")
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor());
+        icacls(folder, "/grant", "*S-1-3-0:(OI)(CI)(IO)F");
+        SecureFileSystem.verifyPrivateFolder(folder);
+
+        // Nothing on the folder itself, but every file written there would be Everyone's to change.
+        icacls(folder, "/grant", "*S-1-1-0:(OI)(IO)M");
+        var passedOn = assertThrows(AccessDeniedException.class, () -> SecureFileSystem.verifyPrivateFolder(folder));
+        assertTrue(passedOn.getMessage().contains("(S-1-1-0), on what is created in it"), passedOn.getMessage());
+        icacls(folder, "/remove", "*S-1-1-0");
+        SecureFileSystem.verifyPrivateFolder(folder);
+
+        icacls(parent, "/grant", "*S-1-1-0:M");
 
         var refused = assertThrows(AccessDeniedException.class, () -> SecureFileSystem.verifyPrivateFolder(parent));
         assertTrue(refused.getMessage().contains("(S-1-1-0)"), refused.getMessage());
         refused = assertThrows(AccessDeniedException.class, () -> SecureFileSystem.verifyPrivateFolder(folder));
         assertTrue(refused.getMessage().contains("'" + parent + "' grants"), refused.getMessage());
+    }
+
+    private static void icacls(Path folder, String option, String entry) throws Exception {
+        assertEquals(0, new ProcessBuilder("icacls.exe", folder.toString(), option, entry)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor());
     }
 }

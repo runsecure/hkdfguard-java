@@ -1145,7 +1145,8 @@ secret, without a byte order mark, replacing a file by that name (unless `replac
 `FilePerSecretCacheImpl` refuses a folder or file anyone but administrators and the principals it
 trusts can modify, so write where the deployment can set that. The folder must already be one only
 this user and administrators can change, all the way up. On Windows, a folder made directly under a
-drive's root usually lets every signed-in user modify it, and is refused.
+drive's root usually lets every signed-in user modify it, and is refused; so is one whose permissions let
+anyone else change only the files created in it.
 Each file is written to a new file beside it, then renamed over the old one, so a reader never sees
 it half written. Whatever was there by that name, a symbolic or hard link included, is replaced
 rather than written through, so a link planted in the folder can't redirect the write. Where there

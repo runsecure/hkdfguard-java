@@ -17,7 +17,8 @@ import java.util.function.ToIntFunction;
  * the user.</li>
  * <li>The folder grants no one else any right to create, change or delete what is in it, to delete or
  * rename it, or to change its attributes (enough to turn an empty folder into a junction),
- * permissions or owner.</li>
+ * permissions or owner; nor any of those rights on what is created in it, through an inherit-only
+ * entry, since each file written there would take it.</li>
  * <li>A folder above it grants no one else the right to delete or rename it or what is in it, or to
  * change its permissions or owner. Creating new entries there is allowed: it can't affect a folder
  * that already exists. On the drive root, Delete is ignored, since a root can't be deleted or renamed
@@ -31,8 +32,14 @@ final class WindowsFolderChecks {
     // OWNER RIGHTS: whoever owns the folder, which is one of the trusted. Python's mkdir(0o700) grants it, say.
     private static final String OWNER_RIGHTS = "S-1-3-4";
 
+    // CREATOR OWNER: in an inherit-only entry, replaced by whoever creates the file, the user writing. (CREATOR
+    // GROUP becomes that user's primary group, which can be every user of a domain, so it isn't trusted.)
+    private static final String CREATOR_OWNER = "S-1-3-0";
+
     // From here CreateDirectoryW, and past 260 every call, needs a path in its extended-length form.
     private static final int LONG_PATH = 248;
+
+    private static final String OWNERS = "this user, SYSTEM, Administrators or TrustedInstaller";
 
     private WindowsFolderChecks() {
     }
@@ -58,10 +65,11 @@ final class WindowsFolderChecks {
         trusted.add(OWNER_RIGHTS);
 
         var path = folders.getLast();
+        WindowsSecurity.SecurityDescriptorInfo security = null;
         for (var i = 0; i < folders.size(); i++) {
             var folder = folders.get(i);
             // Permissions first: they are read through a link, so a link put there afterwards is seen.
-            var security = getSecurity.read(folder);
+            security = getSecurity.read(folder);
             if (i > 0 && (getAttributes.applyAsInt(folder) & WindowsSecurity.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
                 throw refused(path, "'" + folder + "' is a symbolic link, junction or other reparse point; write to the real folder");
 
@@ -69,8 +77,21 @@ final class WindowsFolderChecks {
                     : i == 0 ? WindowsAccessRules.GUARDED_ROOT_RIGHTS : WindowsAccessRules.GUARDED_PARENT_RIGHTS;
             var violation = WindowsAccessRules.findViolation(security, guarded, trusted);
             if (violation != null)
-                throw refused(path, WindowsKeyFileChecks.describe(violation, folder, "this user, SYSTEM, Administrators or TrustedInstaller", accountName));
+                throw refused(path, WindowsKeyFileChecks.describe(violation, folder, OWNERS, accountName));
         }
+
+        trusted.add(CREATOR_OWNER);
+        var violation = WindowsAccessRules.findViolation(onlyInherited(security), WindowsAccessRules.GUARDED_RIGHTS, trusted);
+        if (violation != null)
+            throw refused(path, WindowsKeyFileChecks.describe(violation, path, OWNERS, accountName) + ", on what is created in it");
+    }
+
+    /** A folder's inherit-only entries alone, as they apply to what is created in it. */
+    private static WindowsSecurity.SecurityDescriptorInfo onlyInherited(WindowsSecurity.SecurityDescriptorInfo security) {
+        return new WindowsSecurity.SecurityDescriptorInfo(security.ownerSid(), security.grantsEveryoneFull(), security.aces().stream()
+                .filter(ace -> (ace.flags() & WindowsSecurity.INHERIT_ONLY_ACE) != 0)
+                .map(ace -> new WindowsSecurity.Ace(ace.type(), ace.flags() & ~WindowsSecurity.INHERIT_ONLY_ACE, ace.mask(), ace.sid()))
+                .toList());
     }
 
     /** A long path (absolute and normalized) in its extended-length form; a shorter one, or one already in it, as it is. */
