@@ -16,8 +16,14 @@ Requires **Java 21** or later (the previous LTS) for every module except `hkdfgu
 **Java 25** (the current LTS). Native library calls and the file checks use the Java FFM API, which
 is final only from Java 22 - hence those modules' higher minimum. On Java 21, use the managed crypto
 provider (`hkdfguard-cryptoprovider-managed`) with ephemeral keys. Managed keys encrypt through the
-JDK's own JCE (`AES/GCM/NoPadding` and `ChaCha20-Poly1305`); telemetry is the OpenTelemetry API;
-logging is SLF4J. Building the library needs JDK 25; CI also runs the Java 21 modules' tests on a
+JDK's own JCE (`AES/GCM/NoPadding` and `ChaCha20-Poly1305`), and need two of the JDK's providers by
+name: `SunJCE`, for both ciphers and the ChaCha20-Poly1305 key derivation, and `SUN`, for random
+numbers. Another provider placed before them, such as BouncyCastle, is never handed a key or used
+instead, so a Java runtime with either removed, as some FIPS configurations have, can't use managed
+keys or the pipeline's protector: without `SunJCE` they fail with an `UnsupportedOperationException`
+that names it, and without `SUN` with an `ExceptionInInitializerError` caused by one. Key files and
+native ephemeral keys, whose encryption the native library does, need neither. Telemetry is the OpenTelemetry
+API; logging is SLF4J. Building the library needs JDK 25; CI also runs the Java 21 modules' tests on a
 Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
 [Upgrading from 0.9.2](#upgrading-from-092).
 
@@ -1679,6 +1685,10 @@ This repository keeps no separate release notes; this section is the list of bre
 - A custom `CryptoProvider` now takes and returns the value form (the base64 text after
   `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
   and its length.
+
+- Managed keys and `PipelineDataProtectorImpl` use the JDK's `SunJCE` and `SUN` providers by name,
+  whatever is before them in the provider list. A Java runtime with either removed, as some FIPS
+  configurations have, now fails to create one.
 
 **Vault**
 
