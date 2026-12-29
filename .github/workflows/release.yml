@@ -563,4 +563,4 @@ jobs:
             extra+=(--prerelease)
             echo "Publishing as a pre-release"
           fi
-          gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes --repo "$REPOSITORY" "${extra[@]}"
+          gh release create "$TAG" release-assets/* --verify-tag --title "$TAG" --generate-notes --repo "$REPOSITORY" "${extra[@]}"
