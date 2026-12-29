@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.nativelib.interop;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.AbstractHkdfGuardNativeLibrary;
@@ -79,17 +80,25 @@ public final class NativeProcessHardening {
         checkJvm(jvm, allowsDebugging(options));
         apply(NativeHost.library(), flags);
         var logger = System.getLogger(NativeProcessHardening.class.getName());
-        var heapDumpFlags = JvmDebugChannels.heapDumpFlags(jvm);
-        if (!heapDumpFlags.isEmpty())
-            logger.log(System.Logger.Level.WARNING, heapDumpWarning(heapDumpFlags));
-        if (jvm.writesCrashDump())
-            logger.log(System.Logger.Level.WARNING, CRASH_DUMP_WARNING);
+        for (var warning : dumpWarnings(jvm))
+            logger.log(System.Logger.Level.WARNING, warning);
         if (leavesLaterThreadsOpen(OsPlatform.current(), flags))
             logger.log(System.Logger.Level.WARNING,
                     "Process hardening was applied without REQUIRE_PROTECTED_SIGNATURE. On Windows that covers only the threads that "
                             + "exist now; the JVM starts more whenever it needs them, and other processes of this user can still read and "
                             + "change those. Pass ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE unless this process shares named "
                             + "objects with others.");
+    }
+
+    /** The warnings for the files {@code jvm} may write its memory to by itself. */
+    static List<String> dumpWarnings(JvmDebugChannels.Jvm jvm) {
+        var warnings = new ArrayList<String>(2);
+        var heapDumpFlags = JvmDebugChannels.heapDumpFlags(jvm);
+        if (!heapDumpFlags.isEmpty())
+            warnings.add(heapDumpWarning(heapDumpFlags));
+        if (jvm.writesCrashDump())
+            warnings.add(CRASH_DUMP_WARNING);
+        return warnings;
     }
 
     /** The warning for a JVM on Windows that writes a dump of its memory when it crashes. */

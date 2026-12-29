@@ -123,4 +123,16 @@ class ElfVersionNoteTest {
         assertTrue(assertThrows(SecurityException.class,
                 () -> LinuxPackageVersion.requireMinimum(path + ".missing", path, CpuArchitecture.current())).getMessage().contains("Could not read the version"));
     }
+
+    @Test
+    void theVersionAFileStates_Decides(@TempDir Path directory) throws IOException {
+        // Nothing owns this file, so its package's version would refuse it either way.
+        var path = Files.write(directory.resolve("lib.so"), image(4, versionNote("0.9.5"))).toString();
+        LinuxPackageVersion.requireMinimum(path, path, CpuArchitecture.current());
+
+        Files.write(Path.of(path), image(4, versionNote("0.9.3")));
+        var message = assertThrows(SecurityException.class,
+                () -> LinuxPackageVersion.requireMinimum(path, path, CpuArchitecture.current())).getMessage();
+        assertTrue(message.contains("older than the minimum"), message);
+    }
 }

@@ -46,6 +46,16 @@ class NativeProcessHardeningTest {
     static final String VARIABLE = "HKDFGUARD_TEST_PROCESS_HARDENING";
 
     @Test
+    void dumpWarnings_NameEachFileTheJvmMayWriteItsMemoryTo() {
+        var heapDump = List.of("HeapDumpOnOutOfMemoryError");
+        assertEquals(List.of(), NativeProcessHardening.dumpWarnings(new JvmDebugChannels.Jvm(List.of(), "true")));
+        assertEquals(List.of(NativeProcessHardening.CRASH_DUMP_WARNING),
+                NativeProcessHardening.dumpWarnings(new JvmDebugChannels.Jvm(List.of(), "true", List.of(), List.of(), true)));
+        assertEquals(List.of(NativeProcessHardening.heapDumpWarning(List.of("-XX:+HeapDumpOnOutOfMemoryError")), NativeProcessHardening.CRASH_DUMP_WARNING),
+                NativeProcessHardening.dumpWarnings(new JvmDebugChannels.Jvm(List.of(), "true", heapDump, List.of(), true)));
+    }
+
+    @Test
     void apply_Succeeds_WhenTheLibraryReportsOk() {
         var library = new FakeHkdfGuardNativeLibrary();
 
