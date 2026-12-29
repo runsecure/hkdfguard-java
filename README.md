@@ -491,7 +491,13 @@ mode, what OpenSSL 3 and .NET write - or, with `allowUnprotectedPrivateKey` and 
 "PRIVATE KEY". Any other scheme (PBES1, a PKCS#12 PBE scheme, DES, PBKDF2 with HMAC-SHA1), fewer
 than 2,000 or more than 10,000,000 iterations, and a salt shorter than 8 bytes are refused before
 the password is used: re-encrypt such a key with
-`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. The 2,000 minimum is what
+`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. A PEM key and its password go only to
+the JDK's own providers, asked for by name - `SunJCE` decrypts, and `SunRsaSign` (RSA), `SunEC` (EC,
+Ed25519, Ed448) or `SUN` (DSA) reads the key and, except for RSA, checks it against its certificate - so
+another provider placed before them, such as BouncyCastle, isn't handed either. A runtime without
+the one needed fails with a `CryptographicException` that names it. That can't be done for a PKCS#12
+file: the JDK's own key store takes its ciphers from whichever provider is first. Nor does it cover
+what uses the key afterwards: TLS signs with the first provider that accepts it. The 2,000 minimum is what
 Windows and .NET write when they export a `.pfx`, whose iteration counts have the same limits
 (OpenSSL writes 2,048 unless told otherwise with `-iter`): it refuses a file weakened on purpose, where one iteration
 used to pass as "encrypted", and is no substitute for a long, random password. Both must be PKCS#8: convert a PKCS#1 ("RSA PRIVATE KEY") or SEC1 key with
@@ -1691,6 +1697,9 @@ This repository keeps no separate release notes; this section is the list of bre
 - `CertificateOptionsLoader` refuses a PEM certificate file that also holds a private key. Split a
   combined certificate-and-key file in two. It also refuses a PKCS#12 file with a private key in the
   clear, which the JDK passes over: export it again with the key encrypted, or without it.
+- A PEM key is decrypted and read only by the JDK's own providers (`SunJCE`, `SunRsaSign`, `SunEC`,
+  `SUN`), whatever else is before them in the provider list. A Java runtime with the one needed
+  removed, as some FIPS configurations have, now fails with a `CryptographicException` that names it.
 - New: `CertificateOptions.Thumbprint` pins the certificate to load, by SHA-1 or SHA-256, wherever it
   comes from (see [Loading a certificate](#loading-a-certificate)).
 

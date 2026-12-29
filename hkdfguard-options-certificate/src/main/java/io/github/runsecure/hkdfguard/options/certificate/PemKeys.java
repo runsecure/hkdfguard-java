@@ -6,8 +6,11 @@ import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.NoSuchAlgorithmException;
+import java.security.NoSuchProviderException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -38,6 +41,10 @@ import javax.security.auth.DestroyFailedException;
  * is read as bytes, never as a String, and every buffer that held the decrypted key is zeroed: the
  * DER, and the PBE key the password derived. The JDK's own copies - inside the PKCS8EncodedKeySpec,
  * and the key object itself - can't be.
+ *
+ * <p>The password and the key are handed only to the JDK's own providers, asked for by name, so
+ * another provider placed before them in the process's list never receives either here (security
+ * review J-5). A runtime without one of them fails, naming it, rather than fall back to another.
  */
 final class PemKeys {
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -62,6 +69,13 @@ final class PemKeys {
     // The JDK's names for the PBES2 schemes accepted: PBKDF2 with an HMAC-SHA2, then AES.
     private static final Pattern ALLOWED_PBES2 = Pattern.compile("PBEWithHmacSHA(224|256|384|512)AndAES_(128|256)");
 
+    // The JDK's own providers, asked for by name: which one is first in the process's list is up to
+    // whatever else runs in it.
+    private static final String PBE_PROVIDER = "SunJCE";
+    private static final String RSA_PROVIDER = "SunRsaSign";
+    private static final String EC_PROVIDER = "SunEC";
+    private static final String DSA_PROVIDER = "SUN";
+
     private static final String REENCRYPT = "re-encrypt it with openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256";
 
     // The PKCS#8 algorithms the JDK has a KeyFactory for, by OID.
@@ -72,6 +86,15 @@ final class PemKeys {
             "1.3.101.112", "Ed25519",
             "1.3.101.113", "Ed448",
             "1.2.840.10040.4.1", "DSA");
+
+    // The provider of each of KEY_ALGORITHMS' KeyFactory.
+    private static final Map<String, String> KEY_PROVIDERS = Map.of(
+            "RSA", RSA_PROVIDER,
+            "RSASSA-PSS", RSA_PROVIDER,
+            "EC", EC_PROVIDER,
+            "Ed25519", EC_PROVIDER,
+            "Ed448", EC_PROVIDER,
+            "DSA", DSA_PROVIDER);
 
     private PemKeys() {
     }
@@ -119,7 +142,10 @@ final class PemKeys {
 
     /**
      * Whether {@code key} is the private half of {@code publicKey}: the same modulus and exponent for
-     * RSA, else a signature it makes that the public key verifies.
+     * RSA, else a signature it makes that the public key verifies. For a key read from a file, not
+     * a store's key handle, which only its own provider can sign with.
+     *
+     * @throws CryptographicException it isn't a kind of key that can be checked, or the runtime lacks the provider that checks it
      */
     static boolean matches(PrivateKey key, PublicKey publicKey) {
         if (key instanceof RSAPrivateCrtKey rsa)
@@ -131,17 +157,21 @@ final class PemKeys {
             case "DSA" -> "SHA256withDSA";
             default -> throw new CryptographicException("A " + key.getAlgorithm() + " key can't be checked against its certificate.");
         };
+        var provider = algorithm.equals("SHA256withDSA") ? DSA_PROVIDER : EC_PROVIDER;
         try {
             var challenge = new byte[32];
             RANDOM.nextBytes(challenge);
-            var signer = Signature.getInstance(algorithm);
+            var signer = Signature.getInstance(algorithm, provider);
             signer.initSign(key);
             signer.update(challenge);
             var signature = signer.sign();
-            var verifier = Signature.getInstance(algorithm);
+            var verifier = Signature.getInstance(algorithm, provider);
             verifier.initVerify(publicKey);
             verifier.update(challenge);
             return verifier.verify(signature);
+        } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+            throw new CryptographicException("A " + key.getAlgorithm() + " key can't be checked against its certificate: "
+                    + missing(provider, algorithm), e);
         } catch (GeneralSecurityException e) {
             return false;
         }
@@ -217,12 +247,10 @@ final class PemKeys {
         }
 
         // PBES2 names its key derivation and cipher in its parameters: the JDK's cipher name for them
-        // ("PBEWithHmacSHA256AndAES_256") is the parameters' toString.
-        // Some JDKs name a PBES2 scheme by its OID or "PBES2", others already by the cipher name.
-        var algorithm = info.getAlgName();
-        var parameters = info.getAlgParameters();
-        if (parameters != null && (PBES2_OID.equals(algorithm) || "PBES2".equalsIgnoreCase(algorithm)))
-            algorithm = parameters.toString();
+        // ("PBEWithHmacSHA256AndAES_256") is the parameters' toString. They are read here, not taken
+        // from info, which reads them with whichever provider is first.
+        var parameters = pbes2Parameters(der, path);
+        var algorithm = parameters == null ? info.getAlgName() : parameters.toString();
         if (parameters == null || !ALLOWED_PBES2.matcher(algorithm).matches())
             throw new CryptographicException("The key in '" + quoted(path) + "' is encrypted with " + quoted(algorithm) + ", which isn't accepted (PBKDF2 with"
                     + " HMAC-SHA224/256/384/512 and AES-128 or AES-256 is): " + REENCRYPT + ".");
@@ -245,12 +273,12 @@ final class PemKeys {
         var spec = new PBEKeySpec(password);
         javax.crypto.SecretKey key = null;
         try {
-            key = SecretKeyFactory.getInstance(algorithm).generateSecret(spec);
-            var cipher = Cipher.getInstance(algorithm);
+            key = SecretKeyFactory.getInstance(algorithm, PBE_PROVIDER).generateSecret(spec);
+            var cipher = Cipher.getInstance(algorithm, PBE_PROVIDER);
             cipher.init(Cipher.DECRYPT_MODE, key, parameters);
             return cipher.doFinal(info.getEncryptedData());
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new CryptographicException("The key in '" + quoted(path) + "' is encrypted with " + quoted(algorithm) + ", which the JDK doesn't have.", e);
+        } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+            throw new CryptographicException("The key in '" + quoted(path) + "' can't be decrypted: " + missing(PBE_PROVIDER, algorithm), e);
         } catch (GeneralSecurityException e) {
             throw new CryptographicException("The key in '" + quoted(path) + "' couldn't be decrypted: its password is wrong, or the file is damaged.", e);
         } finally {
@@ -262,6 +290,32 @@ final class PemKeys {
                     // A provider whose PBE key can't be destroyed: nothing more to do.
                 }
             }
+        }
+    }
+
+    // The parameters of the encrypted PKCS#8 key der, or null if its scheme isn't PBES2 or they are
+    // ones the JDK doesn't read, such as scrypt's.
+    private static AlgorithmParameters pbes2Parameters(byte[] der, String path) {
+        byte[] encoded;
+        try {
+            // EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm AlgorithmIdentifier, encryptedData OCTET STRING }
+            // AlgorithmIdentifier ::= SEQUENCE { algorithm OBJECT IDENTIFIER, parameters ANY OPTIONAL }
+            var scheme = Der.parse(der).children().get(0);
+            var oid = scheme.children().get(0);
+            if (!PBES2_OID.equals(oidToString(oid)))
+                return null;
+            encoded = Arrays.copyOfRange(der, oid.offset() + oid.length(), scheme.offset() + scheme.length());
+        } catch (RuntimeException e) {
+            throw new CryptographicException("The key in '" + quoted(path) + "' isn't an encrypted PKCS#8 key.", e);
+        }
+        try {
+            var parameters = AlgorithmParameters.getInstance("PBES2", PBE_PROVIDER);
+            parameters.init(encoded);
+            return parameters;
+        } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+            throw new CryptographicException("The key in '" + quoted(path) + "' can't be decrypted: " + missing(PBE_PROVIDER, "PBES2"), e);
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -277,11 +331,20 @@ final class PemKeys {
         var algorithm = KEY_ALGORITHMS.get(oid);
         if (algorithm == null)
             throw new CryptographicException("The key in '" + quoted(path) + "' is a " + quoted(oid) + " key, which isn't RSA, EC, EdDSA or DSA.");
+        var provider = KEY_PROVIDERS.get(algorithm);
         try {
-            return KeyFactory.getInstance(algorithm).generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
+            return KeyFactory.getInstance(algorithm, provider).generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
+        } catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+            throw new CryptographicException("The key in '" + quoted(path) + "' can't be read: " + missing(provider, algorithm), e);
         } catch (GeneralSecurityException e) {
             throw new CryptographicException("The key in '" + quoted(path) + "' isn't a valid " + quoted(algorithm) + " key.", e);
         }
+    }
+
+    // Why a key can't be used on a runtime that lacks provider, or algorithm in it.
+    private static String missing(String provider, String algorithm) {
+        return "this Java runtime has no " + provider + " provider offering " + algorithm
+                + ", and a key is never handed to another provider in its place.";
     }
 
     static String oidToString(Der.Value value) {
