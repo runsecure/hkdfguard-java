@@ -64,7 +64,11 @@ class WindowsFolderChecksTest {
     }
 
     private void verify(String... path) throws IOException {
-        WindowsFolderChecks.verifyPrivateFolder(List.of(path), USER, folders::get,
+        verify(false, path);
+    }
+
+    private void verify(boolean forCreating, String... path) throws IOException {
+        WindowsFolderChecks.verifyPrivateFolder(List.of(path), forCreating, USER, folders::get,
                 item -> item.equals(link) ? WindowsSecurity.FILE_ATTRIBUTE_REPARSE_POINT : 0x10, sid -> null);
     }
 
@@ -163,6 +167,21 @@ class WindowsFolderChecksTest {
             link = path;
             refused("'" + path + "' is a symbolic link, junction or other reparse point");
         }
+    }
+
+    // Where a new folder will be made: others may create beside it, as in a drive's root, but not swap it.
+    @Test
+    void aFolderToCreateIn_IsHeldToTheRulesForAParent() throws IOException {
+        folders.put(PARENT, folder(ADMINISTRATORS, allow(AUTHENTICATED_USERS, 0x4)));
+        assertThrows(AccessDeniedException.class, () -> verify(ROOT, PARENT));
+        verify(true, ROOT, PARENT);
+        verify(true, ROOT);
+
+        folders.put(PARENT, folder(ADMINISTRATORS, allow(OTHER, MODIFY)));
+        assertThrows(AccessDeniedException.class, () -> verify(true, ROOT, PARENT));
+        folders.put(PARENT, folder(ADMINISTRATORS));
+        link = PARENT;
+        assertThrows(AccessDeniedException.class, () -> verify(true, ROOT, PARENT));
     }
 
     @Test

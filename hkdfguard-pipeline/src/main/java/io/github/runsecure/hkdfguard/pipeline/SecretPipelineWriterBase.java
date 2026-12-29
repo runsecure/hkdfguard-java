@@ -122,15 +122,19 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     // Windows and macOS, so two differing only in case are refused as one.
     private final Map<String, String> writableProtectedSecrets = newValues();
     private final Map<String, String> protectedSecrets = Collections.unmodifiableMap(writableProtectedSecrets);
+    private final boolean allowPartial;
     private boolean pulled;
+    // How many of the secrets named the last pull found no value for.
+    private int missingCount;
 
     /**
      * A writer whose names without a key read the secret's whole value.
      *
-     * @see #SecretPipelineWriterBase(PipelineDataProtector, List, Predicate, String)
+     * @see #SecretPipelineWriterBase(PipelineDataProtector, List, Predicate, String, boolean)
      */
-    protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName) {
-        this(protector, secretNames, isValidSecretName, null);
+    protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName,
+            boolean allowPartial) {
+        this(protector, secretNames, isValidSecretName, null, allowPartial);
     }
 
     /**
@@ -142,6 +146,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @param defaultKey        the key a name without one reads, for a store whose secrets are all
      *                          sets of keys (HashiCorp Vault's KV); null when such a name reads the
      *                          secret's whole value
+     * @param allowPartial      whether what a pull found may be written when it reported secrets
+     *                          missing. False refuses to: a host given an incomplete set would run
+     *                          with some of its secrets missing
      * @throws NullPointerException     protector, secretNames or isValidSecretName is null
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name the store can't
      *                                  hold (with a key), one whose file name another name could
@@ -150,13 +157,14 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      *                                  name, in any case; or defaultKey is empty or holds '#'
      */
     protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName,
-            String defaultKey) {
+            String defaultKey, boolean allowPartial) {
         this.protector = Objects.requireNonNull(protector, "protector");
         Objects.requireNonNull(secretNames, "secretNames");
         Objects.requireNonNull(isValidSecretName, "isValidSecretName");
         if (defaultKey != null && (defaultKey.isEmpty() || defaultKey.indexOf(KEY_SEPARATOR) >= 0))
             throw new IllegalArgumentException("The default key '" + LogText.quote(defaultKey) + "' isn't a key.");
 
+        this.allowPartial = allowPartial;
         addRequests(secretNames, isValidSecretName, defaultKey);
     }
 
@@ -186,13 +194,15 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      *
      * @return completes once every secret has been read; fails with {@link NoSuchElementException}
      *         when a secret doesn't exist, or has no such key, or its value there is empty or isn't a
-     *         value, every other secret being kept. Any other failure {@link #readSecretAsync} fails
+     *         value, every other secret being kept - to be written only by a writer made with
+     *         allowPartial. Any other failure {@link #readSecretAsync} fails
      *         with fails it as it is, and nothing is kept.
      */
     @Override
     public final CompletableFuture<Void> pullSecretsAsync() {
         writableProtectedSecrets.clear();
         pulled = false;
+        missingCount = 0;
 
         var pull = new Pull();
         pull.result.whenComplete((ignored, error) -> {
@@ -213,7 +223,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @param folderPath the folder to write to, absolute or relative to the working directory
      * @throws NullPointerException     folderPath is null
      * @throws IllegalArgumentException folderPath is empty
-     * @throws IllegalStateException    no pull has completed
+     * @throws IllegalStateException    no pull has completed, or the last one found some secrets
+     *                                  missing and the writer wasn't made with allowPartial
      * @throws IOException              the folder or a file couldn't be written
      */
     @Override
@@ -231,10 +242,11 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * nothing is written if anything is already there by one of the files' names, or by one
      * differing from it only in ASCII case - a file, a folder, a link - so one run can't replace
      * another's value: "a/b" and "a#b" (key b of secret a) both write a__b. The folder is checked
-     * before any file is written, and each file is then put in place with a link that fails if
-     * anything is at its name (or, on a file system without links, a move without
-     * REPLACE_EXISTING), so a file that appears after the check isn't replaced either. Clear the
-     * folder before writing the next release into it.
+     * before any file is written, and each file is then put in place with a hard link, which fails if
+     * anything is at its name, so a file that appears after the check isn't replaced either. On a file
+     * system without hard links (FAT, exFAT, some network shares) nothing else can promise that, so
+     * the write fails: write to one that has them, or allow replacing. Clear the folder before writing
+     * the next release into it.
      * <p>
      * Each file is written to a new file beside it and renamed over it, so a reader never sees it
      * half written, and whatever was there by that name - a symbolic link, a hard link - is
@@ -249,7 +261,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * else, as every folder above it must be (a root-owned sticky one such as /tmp aside); on Windows by
      * its owner and access control list, and those of the folders above it, so one made directly under a
      * drive's root, which usually lets every signed-in user modify it, is refused; and nowhere
-     * a symbolic link or junction. The check makes system calls, so grant hkdfguard-securefile and
+     * a symbolic link or junction. The folders already there are checked before a missing one is created
+     * in them, so a refused write leaves nothing behind. The check makes system calls, so grant hkdfguard-securefile and
      * hkdfguard-platform native access ({@code --enable-native-access}).
      *
      * @param folderPath      the folder to write to, absolute or relative to the working directory
@@ -257,7 +270,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      *                        {@link #writeProtectedSecretFiles(Path)} does) or refused
      * @throws NullPointerException       folderPath is null
      * @throws IllegalArgumentException   folderPath is empty
-     * @throws IllegalStateException      no pull has completed
+     * @throws IllegalStateException      no pull has completed, or the last one found some secrets
+     *                                    missing and the writer wasn't made with allowPartial
      * @throws FileAlreadyExistsException replaceExisting is false and something is already there by
      *                                    a file's name; the files already there are named
      * @throws java.nio.file.AccessDeniedException the folder, or one above it, could be changed by
@@ -272,7 +286,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         requirePulled();
 
         var folder = folderPath.toAbsolutePath().normalize();
-        createPrivateFolder(folder);
+        SecureFileSystem.createPrivateFolder(folder);
         if (!replaceExisting) {
             // Checked first, so a refused run writes nothing; each file's link below refuses one that
             // appears in the meantime.
@@ -293,19 +307,6 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
         for (var secret : writableProtectedSecrets.entrySet())
             replaceFile(folder.resolve(secret.getKey()), secret.getValue().getBytes(StandardCharsets.UTF_8), replaceExisting);
-    }
-
-    // Creates folder if it doesn't exist, and refuses one anyone but this user and the administrators
-    // could change, or swap for another: whoever could would replace what is written there.
-    private static void createPrivateFolder(Path folder) throws IOException {
-        // Asked for as 0755, which the umask can only narrow: one that leaves the group's write
-        // permission (002) would otherwise have the check below refuse the folder just created. An
-        // existing symbolic link to a folder is accepted here, and refused by the check.
-        var asked = folder.getFileSystem().supportedFileAttributeViews().contains("posix")
-                ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))}
-                : new FileAttribute<?>[0];
-        Files.createDirectories(folder, asked);
-        SecureFileSystem.verifyPrivateFolder(folder);
     }
 
     private static boolean isAscii(String name) {
@@ -337,9 +338,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * <p>
      * With {@code replace} false, nothing at {@code path} is ever replaced: the new file is put in
      * place by a hard link to {@code path}, which fails if anything is there, and the temporary name
-     * is then removed. ATOMIC_MOVE can't do this: it renames over whatever is there, REPLACE_EXISTING
-     * or not. Where the file system has no links, a move without either option, which checks and then
-     * renames, is the fallback.
+     * is then removed. No move can do this: ATOMIC_MOVE renames over whatever is there, REPLACE_EXISTING
+     * or not, and a move without either checks and then renames, over a file that appears in between.
+     * Where the file system has no links the write is refused.
      * <p>
      * Where the file system has POSIX permissions, the new file is never writable by anyone but its
      * owner. A new file is created readable by all (0644) less whatever the process's umask takes
@@ -370,7 +371,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             }
 
             if (!replace) {
-                placeWithoutReplacing(temporary, path);
+                placeWithoutReplacing(temporary, path, Files::createLink);
                 return;
             }
 
@@ -388,26 +389,28 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
         }
     }
 
+    /** Makes a hard link. */
+    interface HardLink {
+        void create(Path link, Path existing) throws IOException;
+    }
+
     // Puts temporary in place at path only if nothing is there: link(2) (CreateHardLink on Windows)
     // fails with FileAlreadyExistsException if anything is, so no check-then-act race. A file system
     // without hard links (FAT, exFAT, some network shares) doesn't throw UnsupportedOperationException
     // from the default providers but a FileSystemException (EPERM, ERROR_INVALID_FUNCTION and the
-    // like), so any failure other than FileAlreadyExistsException falls back to a move, which checks
-    // and then renames. A failure the move shares - permissions, a missing folder - fails it too,
-    // with the link's failure attached.
-    private static void placeWithoutReplacing(Path temporary, Path path) throws IOException {
+    // like), so the message gives the system's reason and says what may be behind it.
+    static void placeWithoutReplacing(Path temporary, Path path, HardLink hardLink) throws IOException {
         try {
-            Files.createLink(path, temporary);
+            hardLink.create(path, temporary);
         } catch (FileAlreadyExistsException e) {
             throw e;
         } catch (UnsupportedOperationException | FileSystemException noLink) {
-            try {
-                Files.move(temporary, path);
-            } catch (IOException e) {
-                e.addSuppressed(noLink);
-                throw e;
-            }
-            return;
+            var refused = new FileSystemException(path.toString(), null, "it couldn't be put in place by a hard link ("
+                    + (noLink instanceof FileSystemException e && e.getReason() != null ? e.getReason() : noLink.getClass().getSimpleName())
+                    + "), the only way to be sure no other file is replaced; the file system may have none. Write to one that has hard links,"
+                    + " or allow existing files to be replaced");
+            refused.initCause(noLink);
+            throw refused;
         }
         Files.delete(temporary);
     }
@@ -439,7 +442,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @param filePath the file to write, absolute or relative to the working directory
      * @throws NullPointerException     filePath is null
      * @throws IllegalArgumentException filePath is empty
-     * @throws IllegalStateException    no pull has completed
+     * @throws IllegalStateException    no pull has completed, or the last one found some secrets
+     *                                  missing and the writer wasn't made with allowPartial
      * @throws IOException              the folder or the file couldn't be written
      */
     @Override
@@ -451,7 +455,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
 
         // An absolute path always has a parent: at the least, its root.
         var path = filePath.toAbsolutePath().normalize();
-        createPrivateFolder(path.getParent());
+        SecureFileSystem.createPrivateFolder(path.getParent());
         replaceFile(path, JsonSecretsText.of(inFileNameOrder()), true);
     }
 
@@ -477,7 +481,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @return completes once the archive has been written and flushed; fails with the
      *         {@link IOException} the stream fails with
      * @throws NullPointerException  destination is null
-     * @throws IllegalStateException no pull has completed
+     * @throws IllegalStateException no pull has completed, or the last one found some secrets missing
+     *                               and the writer wasn't made with allowPartial
      */
     @Override
     public final CompletableFuture<Void> writeProtectedSecretFilesAsync(OutputStream destination) {
@@ -505,7 +510,8 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * @return completes once the JSON has been written and flushed; fails with the
      *         {@link IOException} the stream fails with
      * @throws NullPointerException  destination is null
-     * @throws IllegalStateException no pull has completed
+     * @throws IllegalStateException no pull has completed, or the last one found some secrets missing
+     *                               and the writer wasn't made with allowPartial
      */
     @Override
     public final CompletableFuture<Void> writeJsonSecretsAsync(OutputStream destination) {
@@ -647,6 +653,10 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     private void requirePulled() {
         if (!pulled)
             throw new IllegalStateException("No secrets have been pulled: call pullSecretsAsync first.");
+        if (missingCount > 0 && !allowPartial)
+            throw new IllegalStateException("The last pull found no value for " + missingCount + " of the secrets named, so the set is incomplete"
+                    + " and isn't written: a host would run with some secrets missing. Fix the store and pull again, or make the writer with"
+                    + " allowPartial to deliver what was found.");
     }
 
     // The secrets by file name in ordinal order, as .NET orders them - not the case-insensitive
@@ -902,6 +912,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
             if (result.isDone())
                 return;
             writableProtectedSecrets.putAll(found);
+            missingCount = missing.size();
             pulled = true;
 
             if (missing.isEmpty())

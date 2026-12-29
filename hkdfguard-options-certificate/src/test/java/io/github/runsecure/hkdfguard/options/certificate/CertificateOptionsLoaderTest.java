@@ -824,15 +824,15 @@ class CertificateOptionsLoaderTest {
         var key = TestCertificates.ec();
         var certificate = write("tls.crt", TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300))));
 
-        for (var iterations : new int[] {1, PemKeys.MIN_ITERATIONS - 1}) {
+        for (var iterations : new int[] {1, 1_999}) {
             var weak = write("weak" + iterations + ".key",
                     TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", iterations));
             var e = assertThrows(CryptographicException.class, () -> loader().load(pem(certificate, weak, "tls-password", false)));
-            assertTrue(e.getMessage().contains(iterations + " PBKDF2 iterations") && e.getMessage().contains(PemKeys.MIN_ITERATIONS + "-"), e.getMessage());
+            assertTrue(e.getMessage().contains(iterations + " PBKDF2 iterations") && e.getMessage().contains("2000-"), e.getMessage());
         }
 
         var atTheMinimum = write("minimum.key",
-                TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", PemKeys.MIN_ITERATIONS));
+                TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2_000));
         try (var loaded = loader().load(pem(certificate, atTheMinimum, "tls-password", false))) {
             assertTrue(loaded.hasPrivateKey());
         }

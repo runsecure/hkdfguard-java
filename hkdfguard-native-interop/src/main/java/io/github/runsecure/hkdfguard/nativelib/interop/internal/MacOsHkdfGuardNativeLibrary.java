@@ -7,8 +7,8 @@ import io.github.runsecure.hkdfguard.nativelib.interop.NativeStatus;
  * per-service KEK as a Secure Enclave key. Each distinct service string gets its own, independent
  * Secure Enclave key - a payload wrapped under one service's identifier and used under a different
  * one fails by design ({@link NativeStatus#KEK_FINGERPRINT_MISMATCH}). The library is installed separately -
- * system-wide at /Library/Application Support/HkdfGuard/v1, or per user at ~/.hkdfguard/v1 - and
- * loaded only from there, after the checks in {@link MacOsNativeLibraryLoader}.
+ * system-wide at /Library/Application Support/HkdfGuard/v1, or, only for an application that opts in ({@link #allowUserInstall}), per user at
+ * ~/.hkdfguard/v1 - and loaded only from there, after the checks in {@link MacOsNativeLibraryLoader}.
  * <p>
  * No call here creates a KEK: a service must be provisioned first with
  * {@code hkdfguard provision --service-name <name>}, or every call under it fails with
@@ -16,6 +16,15 @@ import io.github.runsecure.hkdfguard.nativelib.interop.NativeStatus;
  * {@link NativeStatus} table.
  */
 public final class MacOsHkdfGuardNativeLibrary extends BoundNativeLibrary {
+    /**
+     * Lets the loader use the per-user install when there is no system-wide one.
+     *
+     * @throws IllegalStateException the library is already loaded, and this wasn't called before
+     */
+    public static void allowUserInstall() {
+        MacOsNativeLibraryLoader.allowUserInstall();
+    }
+
     @Override
     protected String describeOnPlatform(NativeStatus status) {
         return switch (status) {

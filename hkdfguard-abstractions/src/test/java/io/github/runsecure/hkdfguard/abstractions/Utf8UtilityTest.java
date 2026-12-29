@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.abstractions;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
@@ -16,23 +17,20 @@ class Utf8UtilityTest {
         var expected = text.getBytes(StandardCharsets.UTF_8);
 
         assertArrayEquals(expected, Utf8Utility.encode(text));
-        assertArrayEquals(expected, Utf8Utility.encodeStrict(text));
         assertEquals(expected.length, Utf8Utility.encodedLength(text));
     }
 
-    @Test
-    void encode_AnUnpairedSurrogate_BecomesUFFFD_AsInDotNet() {
-        // Java's own encoder would write '?' (0x3F); .NET writes EF BF BD, and every port must agree.
-        assertArrayEquals(new byte[] {'a', (byte) 0xEF, (byte) 0xBF, (byte) 0xBD, 'b'}, Utf8Utility.encode("a\uD800b"));
-        assertArrayEquals(new byte[] {(byte) 0xEF, (byte) 0xBF, (byte) 0xBD}, Utf8Utility.encode("\uDC00"));
-        assertEquals(3, Utf8Utility.encodedLength("\uD800"));
-    }
+    // Java's own encoder would write '?', and other ports' U+FFFD: a value that isn't the one given.
+    @ParameterizedTest
+    @ValueSource(strings = {"Key\\uD800Tail", "Key\\uDC00Tail", "Key\\uD800", "\\uDC00", "Key\\uDC00\\uD800"})
+    void encode_AnUnpairedSurrogate_IsRefused_WithoutQuotingTheText(String escaped) {
+        // Written escaped, since a test report can't carry the character itself.
+        var text = escaped.replace("\\uD800", "\uD800").replace("\\uDC00", "\uDC00");
 
-    @Test
-    void encodeStrict_AnUnpairedSurrogate_Throws() {
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodeStrict("Key\uD800Tail"));
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodeStrict("Key\uDC00Tail"));
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.requireWellFormed("Key\uD800"));
+        var e = assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encode(text));
+        assertFalse(e.getMessage().contains("Key"), e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodedLength(text));
+        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.requireWellFormed(text));
     }
 
     @Test
@@ -115,6 +113,5 @@ class Utf8UtilityTest {
     void textThatChangesWhileEncoded_IsRefused() {
         assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("ab", "\u00e9\u00e9")));
         assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("\u00e9\u00e9", "ab")));
-        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encodeStrict(switching("\u00e9\u00e9", "ab")));
     }
 }

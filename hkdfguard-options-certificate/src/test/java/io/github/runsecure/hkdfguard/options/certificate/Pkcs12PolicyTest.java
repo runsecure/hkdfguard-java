@@ -70,6 +70,8 @@ class Pkcs12PolicyTest {
 
     @ParameterizedTest
     @CsvSource({
+            // What Windows and .NET export: 2,000 iterations throughout.
+            "keyPbeIterationCount=2000,certPbeIterationCount=2000,macIterationCount=2000",
             // What OpenSSL 3 writes: 2,048 iterations throughout.
             "keyPbeIterationCount=2048,certPbeIterationCount=2048,macIterationCount=2048",
             "keyProtectionAlgorithm=PBEWithHmacSHA512AndAES_128,certProtectionAlgorithm=PBEWithHmacSHA384AndAES_128,macAlgorithm=HmacPBESHA512",
@@ -90,7 +92,9 @@ class Pkcs12PolicyTest {
             "keyProtectionAlgorithm=PBEWithHmacSHA1AndAES_256,PBKDF2 for a private key uses HMAC-SHA1",
             "macAlgorithm=HmacPBESHA1,its MAC is over SHA-1",
             "macAlgorithm=NONE,it has no MAC",
-            "keyPbeIterationCount=2047,a private key asks for 2047 iterations",
+            "keyPbeIterationCount=1999,a private key asks for 1999 iterations",
+            "certPbeIterationCount=1999,its certificates asks for 1999 iterations",
+            "macIterationCount=1999,its MAC asks for 1999 iterations",
             "certPbeIterationCount=1,its certificates asks for 1 iterations",
             "macIterationCount=1000,its MAC asks for 1000 iterations"})
     void aLegacyOrWeakenedFile_IsRefused_SayingWhatIsWrongAndHowToExportItAgain(String property, String why) throws Exception {

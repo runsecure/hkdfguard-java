@@ -2,6 +2,8 @@ package io.github.runsecure.hkdfguard.cache.awssecretsmanager;
 
 import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
+import io.github.runsecure.hkdfguard.remote.LoopbackHost;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.util.Optional;
@@ -12,6 +14,7 @@ import software.amazon.awssdk.core.SdkServiceClientConfiguration;
 import software.amazon.awssdk.core.interceptor.Context;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
+import software.amazon.awssdk.http.SdkHttpRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 
 /**
@@ -48,8 +51,21 @@ final class SecretCapture implements SdkPlugin, ExecutionInterceptor {
     public void beforeTransmission(Context.BeforeTransmission context, ExecutionAttributes executionAttributes) {
         if (!(context.request() instanceof GetSecretValueRequest))
             return;
+        requireEncrypted(context.httpRequest());
         captured = false;
         discardQuietly();
+    }
+
+    // Checked on the request about to be sent, so whatever set its endpoint is seen: the client's
+    // endpointOverride, AWS_ENDPOINT_URL or a profile, an endpoint provider, another interceptor.
+    private void requireEncrypted(SdkHttpRequest request) {
+        if ("https".equalsIgnoreCase(request.protocol()) || LoopbackHost.isLiteral(request.host()))
+            return;
+        var refused = new IllegalStateException("The Secrets Manager client's endpoint is http://" + LogText.quote(request.host())
+                + ", so the secret would be sent unencrypted; nothing was sent. Use https, or http only on a loopback IP address such as"
+                + " 127.0.0.1 (a name isn't one, localhost included).");
+        failed(refused);
+        throw refused;
     }
 
     // Quiet when the fetch has already returned: the sink takes and keeps nothing more then.

@@ -45,7 +45,7 @@ var vault = new VaultClient(tokenProtector, VaultClientOptions.builder()
 ```
 
 Or take every setting from the environment variables vault-client-go and the `vault` CLI read
-(`VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CACERT` and the rest):
+(`VAULT_ADDR`, `VAULT_TOKEN`, `VAULT_NAMESPACE`, `VAULT_CLIENT_TIMEOUT` and the rest):
 
 ```java
 var vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(tokenProtector));
@@ -55,8 +55,19 @@ var vault = new VaultClient(tokenProtector, VaultClientOptions.fromEnvironment(t
 `VAULT_TOKEN`. Change what it read with `toBuilder()`. If the ring retires keys, pass it as well; see
 [Keep the token current as the ring rotates](#keep-the-token-current-as-the-ring-rotates).
 
-It refuses `VAULT_SKIP_VERIFY=true`, so a variable alone never turns certificate checks off. For
-development only, `fromEnvironment(tokenProtector, keyRing, true)` allows it; `keyRing` may be null.
+Whoever sets a variable shouldn't decide which server gets your tokens, so it refuses two kinds
+unless `fromEnvironment(tokenProtector, keyRing, allowInsecureFromEnvironment, allowCaFromEnvironment)`
+allows them (`keyRing` may be null):
+
+- `VAULT_SKIP_VERIFY=true`, which turns certificate checks off. Set `allowInsecureFromEnvironment`
+  for development only. Each client made logs a warning (event 3, `CertificateVerificationSkipped`).
+- `VAULT_CACERT`, `VAULT_CACERT_BYTES` and `VAULT_CAPATH`, which replace the certificate authorities
+  Vault's certificate must come from. Set `allowCaFromEnvironment` where the environment is as well
+  protected as the application. Each client made logs a warning naming the variables, not their
+  values (event 4, `CertificateAuthoritiesFromEnvironment`).
+
+A file a variable names is read only through a `fileReader` you set (below):
+`options.toBuilder().tls(options.tls().toBuilder().fileReader(reader).build()).build()`.
 
 Close the client when you're done with it, to release its connections.
 
@@ -67,6 +78,21 @@ encrypted, by a protector on your key ring created for `VaultTlsOptions.PASSWORD
 (`VaultTlsOptions.protectPassword`), and decrypted only while the store is read. A PKCS#12 store the
 password doesn't protect - one with no MAC, or with a private key in the clear - is refused. The secret cache
 and the pipeline writer take the same `VaultTlsOptions` through their own `tls` option.
+
+Whoever can change one of those files decides which server is trusted, or who your application is. So
+every file `VaultTlsOptions` names is read through its `fileReader`, and refused with
+`IllegalArgumentException` when none is set. `TrustedFile` (artifact `hkdfguard-securefile`, Java 25)
+reads a file only if nobody but administrators and the principals you trust can change it:
+
+```java
+var tls = VaultTlsOptions.builder()
+        .serverCertificateFile(Path.of("/etc/myapp/vault-ca.pem"))
+        .fileReader((path, maxBytes) -> TrustedFile.readAsync(path, KeyFileTrust.ADMINISTRATORS_ONLY, maxBytes).join())
+        .build();
+```
+
+`VaultFileReader.unchecked()` reads any file, up to 1 MiB, without checking who can change it: use it
+only where something else protects the files. Certificates given as PEM bytes need no reader.
 
 > **Security:** The address must be `https`, because every request carries a token. Plain `http`
 > is refused unless you ask for it: `allowLoopbackHttp` accepts it to a loopback IP address
@@ -262,9 +288,10 @@ Four things the generated methods do for you, each of which the .NET client does
   segment is refused regardless. The secret cache and pipeline writer apply the same check to
   their `mountPath`, with the same `allowReservedMountSegments` option. An auth method's mount path
   goes under `/v1/auth/` and is not restricted.
-- **A KV version 1 path can't start with `sys`, `auth` or `identity` either.** It goes straight
+- **No segment of a KV version 1 path can be `sys`, `auth` or `identity` either.** It goes straight
   after the mount path, and Vault decodes the escaped `/` in it: if the mount path `admin` is really
-  a namespace, the path `sys/policies/acl/x` reaches namespace `admin`'s `sys` API. The `kvV1*`
+  a namespace, the path `sys/policies/acl/x` reaches namespace `admin`'s `sys` API, and
+  `team/sys/policies/acl/x` that of a namespace inside it. The `kvV1*`
   methods and a secret cache lookup throw `IllegalArgumentException`, without a request, and the
   pipeline writer refuses it when constructed. `allowReservedMountSegments`
   allows such a path too, for a KV version 1 engine whose secrets really are named that way.

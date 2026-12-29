@@ -51,7 +51,7 @@ import org.slf4j.LoggerFactory;
  * once; it is never a String. A PKCS#12 file is opened through KeyStore "PKCS12"; a PEM certificate
  * through CertificateFactory, its encrypted PKCS#8 key through EncryptedPrivateKeyInfo and the JDK's
  * PBES2 cipher, and the key checked to be the certificate's. Either format's password encryption
- * must be PBKDF2 with HMAC-SHA2 and AES, with 2,048 to 10,000,000 iterations and a salt of at least
+ * must be PBKDF2 with HMAC-SHA2 and AES, with 2,000 to 10,000,000 iterations and a salt of at least
  * 8 bytes; any legacy scheme is refused, and a PKCS#12 file must also carry a SHA-2 MAC (see
  * Pkcs12Policy). That iteration minimum is what OpenSSL writes by default: it refuses a weakened
  * file, and is no substitute for a long, random password.</li>

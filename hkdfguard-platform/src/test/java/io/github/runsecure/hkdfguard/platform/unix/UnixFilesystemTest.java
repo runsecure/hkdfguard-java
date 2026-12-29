@@ -37,8 +37,11 @@ class UnixFilesystemTest {
     @Test
     void linuxNetworkFilesystems_AreRecognised() {
         var magics = List.of(0x6969, 0x517b, 0xff534d42, 0xfe534d42, 0x01021997, 0x00c36400, 0x5346414f, 0x6b414653, 0x73757245, 0x564c,
-                0x0bd00bd0, 0x47504653, 0x786f4256, 0xbacbacbc);
-        var names = List.of("nfs", "smb", "cifs", "smb2", "9p", "ceph", "afs", "afs", "coda", "ncp", "lustre", "gpfs", "vboxsf", "vmhgfs");
+                0x0bd00bd0, 0x47504653, 0x786f4256, 0xbacbacbc, 0x7c7c6673, 0x19830326, 0x7461636f, 0x01161970, 0x20030528, 0xaad7aaea,
+                0xbeefdead, 0x61636673, 0x013111a8);
+        var names = List.of("nfs", "smb", "cifs", "smb2", "9p", "ceph", "afs", "afs", "coda", "ncp", "lustre", "gpfs", "vboxsf", "vmhgfs",
+                "prl_fs", "beegfs", "ocfs2", "gfs2", "orangefs", "panfs", "snfs", "acfs", "ibrix");
+        assertEquals(magics.size(), names.size());
         for (var i = 0; i < magics.size(); i++)
             assertEquals(new UnixFilesystem(Kind.NETWORK, names.get(i), null), linux(magics.get(i)));
     }

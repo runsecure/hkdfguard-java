@@ -59,6 +59,10 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
  * each request, not to the client. decryptAsync and findMaxDecryptedLengthAsync fetch without
  * blocking, and cancelling one that started a fetch cancels the GetSecretValue call; decrypt and
  * findMaxDecryptedLength block the calling thread until AWS answers.
+ * <p>
+ * A client whose endpoint is http anywhere but on a loopback IP address (127.0.0.1, say) fails each
+ * fetch with an {@link IllegalStateException} before anything is sent. A client whose HTTP client was
+ * told to trust every certificate can't be recognised: the SDK doesn't show it. Never build one so.
  */
 public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
     /** The longest name Secrets Manager accepts for a secret. */

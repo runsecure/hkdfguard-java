@@ -20,12 +20,24 @@ step below that guards the release exists to keep a mistake from becoming one.
   the bundle whose SHA-256 the `check` job recorded, and signs every file in it with the runner's
   `gpg`, in a keyring of its own that is deleted afterwards. It uploads that bundle to Central itself
   (`skipUpload` in the POM stops Maven from doing so).
-- **Releases come from `main` only.** A tag on a commit that isn't on `main` fails before anything
-  is built.
+- **Releases come from `main` only, and from a release key.** Before anything is built, the workflow
+  fails a tag on a commit that isn't on `main`, and any tag that isn't annotated, signed with SSH by
+  a key in `.github/release-signers`, and made for that name and commit. The keys are read from
+  `main`, never from the tagged commit.
+- **The GitHub Release holds what was signed.** The `github` job checks the files it downloads against
+  the SHA-256 the `publish` job recorded.
 - **Provenance.** Every jar and POM gets a GitHub build-provenance attestation, signed through
-  Sigstore with the workflow's own short-lived identity. Verify one with
-  `gh attestation verify <file> --repo runsecure/hkdfguard-java`. The attestation is made before
-  the upload to Central, so a version on Central always has one.
+  Sigstore with the workflow's own short-lived identity. The attestation is made before the upload to
+  Central, so a version on Central always has one. Verify one with:
+
+  ```sh
+  gh attestation verify <file> --repo runsecure/hkdfguard-java \
+    --signer-workflow runsecure/hkdfguard-java/.github/workflows/release.yml \
+    --source-ref refs/tags/v1.2.3
+  ```
+
+  `--repo` alone would accept an attestation made by any workflow in the repository, run from any
+  branch.
 - **SBOM.** The release profile writes a CycloneDX SBOM of each published module's compile and
   runtime dependencies (`cyclonedx-maven-plugin`), attached as `<artifactId>-<version>-cyclonedx.json`.
   It is in the bundle, so it is signed and published with the jar.
@@ -98,7 +110,20 @@ In **Settings > Rules > Rulesets**:
 - A branch ruleset for `main` that requires a pull request and the CI checks, and blocks force
   pushes.
 
-### 6. Turn publishing on
+### 6. Set up tag signing
+
+The workflow accepts a tag only if one of the SSH keys in `.github/release-signers` on `main` signed
+it. That is not the PGP key of step 3: it stays with the person who releases, best on a hardware key
+or in an agent, and is never stored in GitHub. Add or remove a key only through a pull request to
+`main`. On the machine that tags:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/<release key>.pub
+git config gpg.ssh.allowedSignersFile .github/release-signers  # so git tag -v checks it locally
+```
+
+### 7. Turn publishing on
 
 Until the repository variable `PUBLISH_TO_MAVEN_CENTRAL` is `true`, a tag produces a signed GitHub
 Release and sends nothing to Central. Push a pre-release tag first (see below) and check that run:
@@ -116,12 +141,13 @@ variable in **Settings > Secrets and variables > Actions > Variables**.
    test summary showing no native test skipped - in the description of the pull request that
    merges the release to `main`. Don't tag until all three pass.
 2. Merge the release to `main`, and wait for CI to pass on that commit.
-3. Tag that commit and push the tag. The tag is the version: the workflow stamps it into every POM,
+3. Tag that commit with a signed tag, and push it. The tag is the version: the workflow stamps it into every POM,
    so the POM's own version doesn't need to match.
 
    ```sh
    git checkout main && git pull
-   git tag v1.2.3
+   git tag -s v1.2.3 -m v1.2.3
+   git tag -v v1.2.3
    git push origin v1.2.3
    ```
 

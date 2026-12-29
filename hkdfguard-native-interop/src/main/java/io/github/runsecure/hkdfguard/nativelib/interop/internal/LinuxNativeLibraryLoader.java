@@ -53,6 +53,9 @@ import java.util.Objects;
  * file itself must be owned by root, and no directory or file may be writable by its group or by
  * others. Symbolic links are followed component by component, each one checked where it lies, so a
  * link can only lead somewhere root chose (/lib to usr/lib, say).</li>
+ * <li><b>Version.</b> The package that installed the file, as dpkg or rpm records it, must be
+ * {@link LinuxPackageVersion#MINIMUM_LIBRARY_VERSION} or later. A file no package manager has a record
+ * of is refused, since nothing says which release it is ({@link LinuxPackageVersion}).</li>
  * <li><b>Environment.</b> An absolute path is never searched for, but the library's dependencies
  * are found by name: through LD_LIBRARY_PATH, and after LD_PRELOAD and LD_AUDIT objects that can
  * interpose on any symbol. So every directory on LD_LIBRARY_PATH and every path-named LD_PRELOAD or
@@ -133,7 +136,11 @@ final class LinuxNativeLibraryLoader {
             return library;
 
         var candidates = candidatePaths(CpuArchitecture.current());
-        var path = resolveTrusted(choosePath(candidates, LinuxNative::probe), UnixFileType.REGULAR_FILE, LinuxNative::statusOrNull, LinuxNative::readLink);
+        var chosen = choosePath(candidates, LinuxNative::probe);
+        var path = resolveTrusted(chosen, UnixFileType.REGULAR_FILE, LinuxNative::statusOrNull, LinuxNative::readLink);
+
+        // The file carries no version of its own; the package manager's record says which release it is.
+        LinuxPackageVersion.requireMinimum(path, chosen, CpuArchitecture.current());
 
         var initialEnvironment = LinuxNative.readInitialEnvironment();
         var environment = readEnvironment(System::getenv, initialEnvironment);
@@ -171,8 +178,8 @@ final class LinuxNativeLibraryLoader {
     }
 
     /**
-     * The verified path {@link #load()} loaded, or null before it has. Linux libraries carry no
-     * version the loader can read: the export probe (capabilities) is the version check there.
+     * The verified path {@link #load()} loaded, or null before it has. The library itself
+     * carries no version: {@link LinuxPackageVersion} takes it from the package manager's record.
      */
     static synchronized String loadedPath() {
         return loadedPath;

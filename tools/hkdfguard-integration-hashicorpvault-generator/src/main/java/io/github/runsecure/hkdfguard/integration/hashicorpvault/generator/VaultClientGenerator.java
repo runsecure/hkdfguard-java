@@ -540,7 +540,7 @@ public final class VaultClientGenerator {
     // operation's last parameter is the folder listed, and "" is the engine's root; any other
     // parameter left empty would send the request one level up, so escapePathSegment refuses it.
     // A parameter straight after that mount path (a KV version 1 path) goes through
-    // escapeSecretPath, which refuses sys, auth and identity as its first segment too: when the
+    // escapeSecretPath, which refuses sys, auth and identity as any segment of it too: when the
     // mount path is a namespace, "admin" then "sys/..." is namespace admin's sys API.
     private static String pathExpression(OpenApiSpec.Operation operation, OpenApiSpec.Parameter mount, List<Param> paths, boolean lists) {
         var parts = new ArrayList<String>();

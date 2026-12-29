@@ -34,7 +34,8 @@ public interface SecretPipelineWriter extends AutoCloseable {
      * future to cancel the reads.
      *
      * @return completes once every secret has been read; fails with {@link NoSuchElementException}
-     *         when a secret has no value, every other secret being kept
+     *         when a secret has no value, every other secret being kept - but written only by a writer
+     *         made to allow an incomplete set
      */
     CompletableFuture<Void> pullSecretsAsync();
 
@@ -47,7 +48,7 @@ public interface SecretPipelineWriter extends AutoCloseable {
      * @param folderPath the folder to write to, absolute or relative to the working directory
      * @throws NullPointerException     folderPath is null
      * @throws IllegalArgumentException folderPath is empty
-     * @throws IllegalStateException    no pull has completed
+     * @throws IllegalStateException    no pull has completed, or the last one found some missing
      * @throws IOException              the folder or a file couldn't be written
      */
     void writeProtectedSecretFiles(Path folderPath) throws IOException;
@@ -70,7 +71,7 @@ public interface SecretPipelineWriter extends AutoCloseable {
      *                        {@link #writeProtectedSecretFiles(Path)} does) or refused
      * @throws NullPointerException          folderPath is null
      * @throws IllegalArgumentException      folderPath is empty
-     * @throws IllegalStateException         no pull has completed
+     * @throws IllegalStateException         no pull has completed, or the last one found some missing
      * @throws UnsupportedOperationException replaceExisting is false and the writer can't keep files
      *                                       (the default implementation only)
      * @throws IOException                   replaceExisting is false and a file is already there
@@ -91,7 +92,7 @@ public interface SecretPipelineWriter extends AutoCloseable {
      * @param filePath the file to write, absolute or relative to the working directory
      * @throws NullPointerException     filePath is null
      * @throws IllegalArgumentException filePath is empty
-     * @throws IllegalStateException    no pull has completed
+     * @throws IllegalStateException    no pull has completed, or the last one found some missing
      * @throws IOException              the folder or the file couldn't be written
      */
     void writeJsonSecrets(Path filePath) throws IOException;
@@ -111,7 +112,7 @@ public interface SecretPipelineWriter extends AutoCloseable {
      * @return completes once the archive has been written and flushed; fails with the
      *         {@link IOException} the stream fails with
      * @throws NullPointerException  destination is null
-     * @throws IllegalStateException no pull has completed
+     * @throws IllegalStateException no pull has completed, or the last one found some missing
      */
     CompletableFuture<Void> writeProtectedSecretFilesAsync(OutputStream destination);
 
@@ -126,7 +127,7 @@ public interface SecretPipelineWriter extends AutoCloseable {
      * @return completes once the JSON has been written and flushed; fails with the
      *         {@link IOException} the stream fails with
      * @throws NullPointerException  destination is null
-     * @throws IllegalStateException no pull has completed
+     * @throws IllegalStateException no pull has completed, or the last one found some missing
      */
     CompletableFuture<Void> writeJsonSecretsAsync(OutputStream destination);
 

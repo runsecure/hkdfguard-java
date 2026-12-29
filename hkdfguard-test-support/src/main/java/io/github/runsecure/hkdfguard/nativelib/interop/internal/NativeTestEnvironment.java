@@ -190,7 +190,11 @@ public final class NativeTestEnvironment {
         if (!isMacOs())
             return null;
         try {
-            return MacOsNativeLibraryLoader.choosePath(MacOsNative::probe, System.getProperty("user.home", "")).path();
+            // A test host is a developer machine: its library may be the per-user install.
+            var choice = MacOsNativeLibraryLoader.choosePath(MacOsNative::probe, System.getProperty("user.home", ""), true);
+            if (!choice.isSystem())
+                MacOsNativeLibraryLoader.allowUserInstall();
+            return choice.path();
         } catch (NativeLibraryNotFoundException | SecurityException e) {
             return null;
         }

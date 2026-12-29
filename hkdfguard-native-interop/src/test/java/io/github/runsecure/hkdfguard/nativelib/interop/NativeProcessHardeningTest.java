@@ -192,7 +192,7 @@ class NativeProcessHardeningTest {
     @Test
     void checkJvm_RefusesAJmxConnector_WithoutEchoingItsSettings_AndWarnsWithAllowDebugging() {
         var jvm = new JvmDebugChannels.Jvm(List.of("-Dcom.sun.management.jmxremote.port=9010"), "true", List.of(),
-                List.of("com.sun.management.jmxremote.authenticate", "com.sun.management.jmxremote.port"));
+                List.of("com.sun.management.jmxremote.authenticate", "com.sun.management.jmxremote.port"), false);
 
         var exception = assertThrows(IllegalStateException.class, () -> NativeProcessHardening.checkJvm(jvm, false));
 

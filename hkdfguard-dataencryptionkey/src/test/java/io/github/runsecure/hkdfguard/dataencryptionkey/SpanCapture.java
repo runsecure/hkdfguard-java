@@ -20,6 +20,11 @@ final class SpanCapture implements AutoCloseable {
         HkdfGuardTelemetry.setOpenTelemetry(sdk);
     }
 
+    /** Every finished span, in the order they ended. */
+    List<SpanData> spans() {
+        return exporter.getFinishedSpanItems();
+    }
+
     /** Every finished span with this name. */
     List<SpanData> spans(String name) {
         return exporter.getFinishedSpanItems().stream().filter(s -> s.getName().equals(name)).toList();

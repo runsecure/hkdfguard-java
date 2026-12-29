@@ -83,6 +83,15 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     private final String projectId;
 
     /**
+     * As {@link #GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings, String, PipelineDataProtector, List, boolean)}, refusing to
+     * write what a pull found when it reported secrets missing.
+     */
+    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
+            List<String> secretNames) throws IOException {
+        this(settings, projectId, protector, secretNames, false);
+    }
+
+    /**
      * A writer reading secrets through a new client, made from {@code settings} with the
      * ReceiveBufferScrubber added to its channel, which {@link #close} closes.
      *
@@ -95,6 +104,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
      * @param secretNames the secrets to pull, each a secret ID with the key to read after '#' if any.
      *                    Copied: a later change to the list isn't seen.
+     * @param allowPartial whether what a pull found may be written when it reported secrets missing;
+     *                    a host given an incomplete set runs with some of its secrets missing
      * @throws NullPointerException     settings, projectId, protector or secretNames is null
      * @throws IllegalArgumentException projectId is empty, or holds anything but ASCII letters,
      *                                  digits, hyphens, dots and colons; or secretNames is empty, or
@@ -107,8 +118,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      *                                  every response, secret payloads included
      */
     public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
-            List<String> secretNames) throws IOException {
-        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName);
+            List<String> secretNames, boolean allowPartial) throws IOException {
+        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         Objects.requireNonNull(settings, "settings");
         this.projectId = checkProjectId(projectId);
         this.client = SecretManagerServiceClient.create(withScrubber(settings));
@@ -117,8 +128,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
 
     /** A writer over a client the caller built, and closes: the tests', with the ReceiveBufferScrubber already on its channel. */
     GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceClient client, String projectId, PipelineDataProtector protector,
-            List<String> secretNames) {
-        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName);
+            List<String> secretNames, boolean allowPartial) {
+        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");
         this.projectId = checkProjectId(projectId);
         this.ownsClient = false;

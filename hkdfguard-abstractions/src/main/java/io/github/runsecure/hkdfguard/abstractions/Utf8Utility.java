@@ -12,10 +12,9 @@ import java.util.function.ToIntFunction;
  * UTF-8 conversions that write into caller-owned arrays, so secrets never pass through a String,
  * and that encode exactly as the .NET library does, so every port derives identical bytes:
  * <ul>
- * <li>{@link #encode} substitutes U+FFFD (EF BF BD) for an unpaired surrogate, as .NET's
- * Encoding.UTF8 does - not Java's default '?'.</li>
- * <li>{@link #encodeStrict} refuses an unpaired surrogate instead, for AADs and other identifiers,
- * where a substitution would give two different names the same bytes.</li>
+ * <li>{@link #encode} refuses an unpaired surrogate, which UTF-8 can't represent. Java's own encoder
+ * would write '?' in its place: a secret would then decrypt to something other than what was
+ * encrypted, with nothing to say so, and two different names would give the same AAD.</li>
  * <li>{@link #decode} substitutes U+FFFD for malformed input.</li>
  * </ul>
  */
@@ -23,36 +22,21 @@ public final class Utf8Utility {
     private Utf8Utility() {
     }
 
-    /** The UTF-8 byte count of {@code text}, unpaired surrogates counted as U+FFFD (3 bytes). */
-    public static int encodedLength(CharSequence text) {
-        return encodedLength(text, false);
-    }
-
     /**
-     * Encodes {@code text} as UTF-8 into a new, exactly sized array, substituting U+FFFD for an
-     * unpaired surrogate. The caller owns the result and should zero it once done.
+     * Encodes {@code text} as UTF-8 into a new, exactly sized array. The caller owns the result and
+     * should zero it once done.
+     *
+     * @throws IllegalArgumentException text is not valid UTF-16: it holds an unpaired surrogate. The
+     *                                  message gives its index, and nothing of the text
      */
     public static byte[] encode(CharSequence text) {
-        return encode(text, false);
-    }
-
-    /**
-     * Encodes {@code text} as UTF-8 into a new, exactly sized array, refusing an unpaired surrogate.
-     *
-     * @throws IllegalArgumentException text is not valid UTF-16
-     */
-    public static byte[] encodeStrict(CharSequence text) {
-        return encode(text, true);
-    }
-
-    // Sized in one pass and written in a second: text that changes in between - a CharSequence
-    // another thread is editing - would overrun the array or leave NULs at its end, so that is
-    // refused, and the part already written, which can be a secret's, zeroed.
-    private static byte[] encode(CharSequence text, boolean strict) {
-        var bytes = new byte[encodedLength(text, strict)];
+        // Sized in one pass and written in a second: text that changes in between - a CharSequence
+        // another thread is editing - would overrun the array or leave NULs at its end, so that is
+        // refused, and the part already written, which can be a secret's, zeroed.
+        var bytes = new byte[encodedLength(text)];
         int written;
         try {
-            written = write(text, bytes, strict);
+            written = write(text, bytes);
         } catch (IndexOutOfBoundsException e) {
             ArrayUtility.zeroMemory(bytes);
             throw changedWhileEncoded();
@@ -78,7 +62,7 @@ public final class Utf8Utility {
      * @throws IllegalArgumentException text is not valid UTF-16
      */
     public static void requireWellFormed(CharSequence text) {
-        encodedLength(text, true);
+        encodedLength(text);
     }
 
     /**
@@ -127,7 +111,12 @@ public final class Utf8Utility {
         }
     }
 
-    private static int encodedLength(CharSequence text, boolean strict) {
+    /**
+     * The UTF-8 byte count of {@code text}.
+     *
+     * @throws IllegalArgumentException text is not valid UTF-16
+     */
+    public static int encodedLength(CharSequence text) {
         var length = 0;
         var count = text.length();
         for (var i = 0; i < count; i++) {
@@ -140,9 +129,7 @@ public final class Utf8Utility {
                 length += 4;
                 i++;
             } else if (Character.isSurrogate(c)) {
-                if (strict)
-                    throw unpairedSurrogate(i);
-                length += 3;
+                throw unpairedSurrogate(i);
             } else {
                 length += 3;
             }
@@ -151,7 +138,7 @@ public final class Utf8Utility {
     }
 
     // The bytes written.
-    private static int write(CharSequence text, byte[] destination, boolean strict) {
+    private static int write(CharSequence text, byte[] destination) {
         var position = 0;
         var count = text.length();
         for (var i = 0; i < count; i++) {
@@ -159,9 +146,7 @@ public final class Utf8Utility {
             if (Character.isHighSurrogate((char) c) && i + 1 < count && Character.isLowSurrogate(text.charAt(i + 1))) {
                 c = Character.toCodePoint((char) c, text.charAt(++i));
             } else if (Character.isSurrogate((char) c)) {
-                if (strict)
-                    throw unpairedSurrogate(i);
-                c = 0xFFFD;
+                throw unpairedSurrogate(i);
             }
 
             if (c < 0x80) {

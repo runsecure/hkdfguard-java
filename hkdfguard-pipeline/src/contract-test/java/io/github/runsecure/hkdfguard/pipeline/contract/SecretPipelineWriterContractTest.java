@@ -81,6 +81,9 @@ public abstract class SecretPipelineWriterContractTest {
     /** The store's writer, reading from this test's fake. */
     protected abstract SecretPipelineWriter createWriter(PipelineDataProtector protector, List<String> secretNames);
 
+    /** {@link #createWriter(PipelineDataProtector, List)}, made to allow writing an incomplete set. */
+    protected abstract SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames);
+
     /** Stores text as the value a name without a key reads. */
     protected abstract void setText(String name, String text);
 
@@ -262,9 +265,36 @@ public abstract class SecretPipelineWriterContractTest {
                     + "db-login#nested, db-login#list, plain#key, trailing#key, array#key, blank.", e.getMessage());
             assertEquals(List.of("db-login__username"), List.copyOf(writer.getProtectedSecrets().keySet()));
 
-            // What was found is still written.
+            // An incomplete set isn't written anywhere: a host would run with some secrets missing.
+            var json = folder.resolve("secrets.json");
+            var stream = new java.io.ByteArrayOutputStream();
+            for (org.junit.jupiter.api.function.Executable write : List.<org.junit.jupiter.api.function.Executable>of(
+                    () -> writer.writeProtectedSecretFiles(folder), () -> writer.writeProtectedSecretFiles(folder, false),
+                    () -> writer.writeJsonSecrets(json), () -> writer.writeProtectedSecretFilesAsync(stream),
+                    () -> writer.writeJsonSecretsAsync(stream))) {
+                var refused = assertThrows(IllegalStateException.class, write);
+                assertTrue(refused.getMessage().contains("no value for 10 of the secrets named"), refused.getMessage());
+            }
+            assertFalse(Files.exists(folder));
+            assertEquals(0, stream.size());
+        }
+    }
+
+    @Test
+    void whatAPullFound_IsWritten_OnceNothingIsMissing_OrByAWriterThatAllowsAnIncompleteSet() throws IOException {
+        setText("item", "s3cret");
+        var names = List.of("item", "late");
+        try (var writer = createWriter(protector, names); var partial = createPartialWriter(protector, names)) {
+            assertPullFails(NoSuchElementException.class, partial);
+            partial.writeProtectedSecretFiles(folder);
+            assertEquals(List.of("item"), filesInFolder());
+
+            assertPullFails(NoSuchElementException.class, writer);
+            assertThrows(IllegalStateException.class, () -> writer.writeProtectedSecretFiles(folder));
+            setText("late", "found");
+            pull(writer);
             writer.writeProtectedSecretFiles(folder);
-            assertEquals(List.of("db-login__username"), filesInFolder());
+            assertEquals(names, filesInFolder());
         }
     }
 

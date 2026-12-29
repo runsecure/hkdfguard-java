@@ -81,15 +81,17 @@ final class UnixKeyFileChecks {
      * above it, between this check and the writes that follow it. The filesystem's kind isn't checked, as
      * {@link #resolveTrusted} checks it: what is written is ciphertext, which a reader checks again.
      *
+     * @param forCreating the folder is only where another will be made: held to the rule for one above,
+     *                    so it may be a root-owned sticky one, or a link one of them owns
      * @throws NoSuchFileException   nothing is at the path, or a directory on it is missing
      * @throws AccessDeniedException the folder, or one above it, could be changed by someone else
      * @throws IOException           a component could not be examined
      */
-    static void verifyPrivateFolder(String path, long effectiveUserId, UnixPathResolver.StatusReader getStatus,
+    static void verifyPrivateFolder(String path, boolean forCreating, long effectiveUserId, UnixPathResolver.StatusReader getStatus,
                                     UnixPathResolver.LinkReader readLink) throws IOException {
         var trust = KeyFileTrust.ADMINISTRATORS_ONLY.withUnixUserIds(effectiveUserId);
         var named = getStatus.statusOrNull(path);
-        if (named != null && named.type() == UnixFileType.SYMBOLIC_LINK)
+        if (!forCreating && named != null && named.type() == UnixFileType.SYMBOLIC_LINK)
             throw notPrivate(path, "it is a symbolic link; write to the folder itself");
 
         var resolution = UnixPathResolver.resolve(path, getStatus, readLink, status -> isSharedSticky(status) || whyUntrusted(status, trust) == null,
@@ -98,6 +100,8 @@ final class UnixKeyFileChecks {
             case Resolution.Resolved(var resolved, var type) -> {
                 if (type != UnixFileType.DIRECTORY)
                     throw notPrivate(path, "'" + resolved + "' is not a folder");
+                if (forCreating)
+                    return;
                 // The folder itself has no sticky allowance: it is where the files go.
                 var status = getStatus.statusOrNull(resolved);
                 if (status == null)

@@ -65,6 +65,10 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
  * IRSA or EKS Pod Identity on EKS - region, HTTP client, timeouts, retries), and closes it. The
  * writer never closes it, and changes nothing on it: the capture is attached to each request, not to
  * the client. Cancelling the pull cancels the GetSecretValue call in progress.
+ * <p>
+ * A client whose endpoint is http anywhere but on a loopback IP address (127.0.0.1, say) fails the
+ * pull with an {@link IllegalStateException} before anything is sent. A client whose HTTP client was
+ * told to trust every certificate can't be recognised: the SDK doesn't show it. Never build one so.
  */
 public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipelineWriterBase {
     /** The longest name Secrets Manager accepts for a secret. */
@@ -73,19 +77,30 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
     private final SecretsManagerAsyncClient client;
 
     /**
+     * As {@link #AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient, PipelineDataProtector, List, boolean)}, refusing to
+     * write what a pull found when it reported secrets missing.
+     */
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames) {
+        this(client, protector, secretNames, false);
+    }
+
+    /**
      * @param client      the Secrets Manager client every call is made through. Not closed by the
      *                    writer; its owner closes it.
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
      * @param secretNames the secrets to pull, each a secret name with the key to read after '#' if
      *                    any. Copied: a later change to the list isn't seen.
+     * @param allowPartial whether what a pull found may be written when it reported secrets missing;
+     *                    a host given an incomplete set runs with some of its secrets missing
      * @throws NullPointerException     client, protector or secretNames is null
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name Secrets Manager
      *                                  can't hold (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case
      */
-    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames) {
-        super(protector, secretNames, AwsSecretsManagerSecretPipelineWriterImpl::isValidSecretName);
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames,
+            boolean allowPartial) {
+        super(protector, secretNames, AwsSecretsManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");
     }
 

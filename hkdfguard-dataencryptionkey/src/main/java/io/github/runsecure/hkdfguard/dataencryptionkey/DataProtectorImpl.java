@@ -3,7 +3,6 @@ package io.github.runsecure.hkdfguard.dataencryptionkey;
 import io.github.runsecure.hkdfguard.abstractions.AeadValue;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException;
-import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
@@ -34,16 +33,21 @@ final class DataProtectorImpl implements DataProtector {
     private final KeyRing keyRing;
     private final EncryptedFormatProvider formatProvider;
     private final byte[] aad;
+    private final byte[] unmatchableAad;
 
     /**
-     * @throws IllegalArgumentException name is not valid UTF-16: lenient encoding would give two
-     *                                  different names (an unpaired surrogate each) the same AAD
+     * @throws IllegalArgumentException name is not valid UTF-16 (it holds an unpaired
+     *                                  surrogate)
      */
     DataProtectorImpl(String name, KeyRing keyRing, EncryptedFormatProvider formatProvider) {
         this.name = name;
         this.keyRing = keyRing;
         this.formatProvider = formatProvider;
-        this.aad = Utf8Utility.encodeStrict(name);
+        this.aad = Utf8Utility.encode(name);
+        // As long as the AAD, so authenticating it takes as long, but not UTF-8: no name encodes to it.
+        this.unmatchableAad = aad.clone();
+        if (unmatchableAad.length > 0)
+            unmatchableAad[0] = (byte) 0xFF;
     }
 
     @Override
@@ -89,12 +93,14 @@ final class DataProtectorImpl implements DataProtector {
 
             try {
                 var value = formatProvider.parse(encrypted);
-                var key = keyFor(value.keyVersion());
+                // find, not get: a miss through get opens a span of its own, which a held version doesn't.
+                var key = keyRing.find(value.keyVersion()).orElse(null);
 
                 // The value's length bounds the plaintext it holds (AeadValue.getMaxPlaintextLength):
                 // a safe upper bound for the decrypted UTF-8 byte count.
                 return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(value.value().length),
-                        bytes -> key.decrypt(value.value(), aad, bytes), result);
+                        bytes -> key != null ? key.decrypt(value.value(), aad, bytes)
+                                : refuseUnheldVersion(value.keyVersion(), value.value(), bytes), result);
             } catch (RuntimeException e) {
                 var thrown = alike(e);
                 op.recordException(thrown);
@@ -108,28 +114,29 @@ final class DataProtectorImpl implements DataProtector {
         return formatProvider.getMaxDecryptedLength(encrypted);
     }
 
-    // Every tag mismatch with the one fixed message while sensitive logging is off. A provider's own
-    // says more - the native library's names the key's kind and algorithm - and differs from the
-    // one keyFor gives a version the ring doesn't hold, so it would tell whoever hands in values
-    // which versions are held. Its own message stays with the failure, as its cause.
+    // Every tag mismatch as the same new exception, with one fixed message and no cause, while
+    // sensitive logging is off. A provider's own says more - the native library's names the key's
+    // kind and algorithm - and the reason a version's key is missing says that it is, so either would
+    // tell whoever hands in values, and sees how they fail, which versions are held.
     private static RuntimeException alike(RuntimeException e) {
-        if (!(e instanceof AuthenticationTagMismatchException) || HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()
-                || TAG_MISMATCH_MESSAGE.equals(e.getMessage()))
-            return e;
-        return new AuthenticationTagMismatchException(e);
+        return e instanceof AuthenticationTagMismatchException && !HkdfGuardTelemetry.isAnySensitiveLoggingEnabled()
+                ? new AuthenticationTagMismatchException()
+                : e;
     }
 
-    private static final String TAG_MISMATCH_MESSAGE = new AuthenticationTagMismatchException().getMessage();
-
-    // The key a value names - or, when the ring holds none for that version, the failure a value
-    // under the wrong key gives. Whoever hands in values and sees how they fail would otherwise
-    // learn which versions this process holds, and when an ephemeral key was retired, by trying
-    // each. The reason stays with the failure as its cause, for whoever reads the stack trace.
-    private DataEncryptionKey keyFor(int version) {
+    // Fails for a version the ring doesn't hold as a value under the wrong key does. Whoever hands in
+    // values could otherwise learn which versions this process holds, and when an ephemeral key was
+    // retired, by trying each. A missing key costs nothing to refuse and opens no decrypt span, so the
+    // same work is done under the current key first: against an AAD no protector has, so that it fails
+    // even for a value of the current key whose version was changed.
+    private int refuseUnheldVersion(int version, byte[] value, byte[] result) {
         try {
-            return keyRing.get(version);
-        } catch (NoSuchElementException e) {
-            throw new AuthenticationTagMismatchException(e);
+            keyRing.getCurrent().key().decrypt(value, unmatchableAad, result);
+        } catch (RuntimeException e) {
+            // Expected, or an empty ring's: either way the version is what is reported.
+        } finally {
+            ArrayUtility.zeroMemory(result);
         }
+        throw new AuthenticationTagMismatchException(new NoSuchElementException("No key is registered for version " + version + "."));
     }
 }

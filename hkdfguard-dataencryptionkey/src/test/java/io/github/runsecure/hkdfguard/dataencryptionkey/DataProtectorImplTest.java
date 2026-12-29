@@ -4,6 +4,7 @@ import static io.github.runsecure.hkdfguard.dataencryptionkey.TestKeys.utf8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -138,7 +139,7 @@ class DataProtectorImplTest {
             // A held version fails as one the ring doesn't hold: its message tells no one which.
             var held = assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(token, new char[16]));
             assertEquals(unknown.getMessage(), held.getMessage());
-            assertEquals(DescriptiveMismatchProvider.MESSAGE, held.getCause().getMessage());
+            assertNull(held.getCause());
 
             TestKeys.withSensitiveLogging(() -> assertEquals(DescriptiveMismatchProvider.MESSAGE,
                     assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(token, new char[16])).getMessage()));
@@ -160,10 +161,70 @@ class DataProtectorImplTest {
             assertEquals(mismatch.getClass(), unknown.getClass());
             assertFalse(unknown.getMessage().contains("99"));
 
-            // The cause still says which it was, for whoever holds the exception itself.
-            assertInstanceOf(NoSuchElementException.class, unknown.getCause());
+            // Nor from its cause, which callers log and unwrap.
+            assertNull(unknown.getCause());
+            assertNull(mismatch.getCause());
+            // It says which it was only while sensitive logging is on.
+            TestKeys.withSensitiveLogging(() -> assertInstanceOf(NoSuchElementException.class,
+                    assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(unknownVersion, new char[16])).getCause()));
             // The ring itself, which is no one's oracle, still names a version it lacks.
             assertThrows(NoSuchElementException.class, () -> ring.get(99));
+        }
+    }
+
+    // The same spans, and the same decrypt attempted: neither a trace nor the time taken tells them apart.
+    @Test
+    void decrypt_ForAnUnregisteredVersion_DoesAndTracesWhatATamperedValueDoes() {
+        var decrypts = new java.util.concurrent.atomic.AtomicInteger();
+        var inner = InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM);
+        var counting = new CryptoProvider() {
+            @Override public AeadAlgorithm getAlgorithm() { return inner.getAlgorithm(); }
+            @Override public int encrypt(byte[] plaintext, byte[] aad, byte[] value) { return inner.encrypt(plaintext, aad, value); }
+            @Override public int decrypt(byte[] value, byte[] aad, byte[] result) {
+                decrypts.incrementAndGet();
+                return inner.decrypt(value, aad, result);
+            }
+            @Override public int getValueBufferLength(int plaintextLength) { return inner.getValueBufferLength(plaintextLength); }
+            @Override public int getMaxPlaintextLength(int valueLength) { return inner.getMaxPlaintextLength(valueLength); }
+            @Override public void close() { inner.close(); }
+        };
+        try (var ring = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            ring.add(1, new DataEncryptionKeyImpl(counting));
+            var token = ring.createProtector("purpose").encrypt("hello");
+
+            var tampered = spansOfFailedDecrypt(ring.createProtector("another purpose"), token);
+            assertEquals(1, decrypts.getAndSet(0));
+            // Under the right name and key, with only its version changed: still never decrypted.
+            var unheld = spansOfFailedDecrypt(ring.createProtector("purpose"), token.replace("::v1::", "::v99::"));
+            assertEquals(1, decrypts.get());
+            assertEquals(tampered, unheld);
+        }
+    }
+
+    private static java.util.List<String> spansOfFailedDecrypt(io.github.runsecure.hkdfguard.abstractions.DataProtector protector, String value) {
+        try (var capture = new SpanCapture()) {
+            var result = new char[16];
+            assertThrows(AuthenticationTagMismatchException.class, () -> protector.decrypt(value, result));
+            assertArrayEquals(new char[16], result);
+            return capture.spans().stream().map(s -> s.getName() + " " + s.getStatus() + " " + s.getAttributes()
+                    + s.getEvents().stream().map(e -> e.getName() + e.getAttributes()).toList()).toList();
+        }
+    }
+
+    @Test
+    void decrypt_OnAnEmptyRing_FailsAsATamperedValueDoes() {
+        try (var full = ringWithOneKey(); var empty = new KeyRingImpl(new DefaultFormatProviderImpl())) {
+            var token = full.createProtector("purpose").encrypt("hello");
+            assertNull(assertThrows(AuthenticationTagMismatchException.class,
+                    () -> empty.createProtector("purpose").decrypt(token, new char[16])).getCause());
+        }
+    }
+
+    @Test
+    void encrypt_TextThatIsNotValidUtf16_IsRefused_WithoutQuotingIt() {
+        try (var ring = ringWithOneKey()) {
+            var e = assertThrows(IllegalArgumentException.class, () -> ring.createProtector("purpose").encrypt("secret\uD800"));
+            assertFalse(e.getMessage().contains("secret"), e.getMessage());
         }
     }
 

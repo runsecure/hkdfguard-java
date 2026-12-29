@@ -1,5 +1,7 @@
 package io.github.runsecure.hkdfguard.pipeline.awssecretsmanager;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
+import io.github.runsecure.hkdfguard.remote.LoopbackHost;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
@@ -10,6 +12,7 @@ import software.amazon.awssdk.core.SdkServiceClientConfiguration;
 import software.amazon.awssdk.core.interceptor.Context;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
+import software.amazon.awssdk.http.SdkHttpRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 
 /**
@@ -41,6 +44,24 @@ final class PipelineSecretCapture implements SdkPlugin, ExecutionInterceptor {
     public void configureClient(SdkServiceClientConfiguration.Builder config) {
         var override = config.overrideConfiguration().toBuilder().addExecutionInterceptor(this).build();
         config.overrideConfiguration(override);
+    }
+
+    @Override
+    public void beforeTransmission(Context.BeforeTransmission context, ExecutionAttributes executionAttributes) {
+        if (context.request() instanceof GetSecretValueRequest)
+            requireEncrypted(context.httpRequest());
+    }
+
+    // Checked on the request about to be sent, so whatever set its endpoint is seen: the client's
+    // endpointOverride, AWS_ENDPOINT_URL or a profile, an endpoint provider, another interceptor.
+    private void requireEncrypted(SdkHttpRequest request) {
+        if ("https".equalsIgnoreCase(request.protocol()) || LoopbackHost.isLiteral(request.host()))
+            return;
+        var refused = new IllegalStateException("The Secrets Manager client's endpoint is http://" + LogText.quote(request.host())
+                + ", so the secret would be sent unencrypted; nothing was sent. Use https, or http only on a loopback IP address such as"
+                + " 127.0.0.1 (a name isn't one, localhost included).");
+        failed(refused);
+        throw refused;
     }
 
     @Override

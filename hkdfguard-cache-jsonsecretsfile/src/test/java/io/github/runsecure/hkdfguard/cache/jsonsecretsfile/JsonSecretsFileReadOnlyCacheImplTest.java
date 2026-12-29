@@ -536,7 +536,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         private final Map<String, String> secrets;
 
         InMemoryWriter(PipelineDataProtector protector, Map<String, String> secrets) {
-            super(protector, List.copyOf(secrets.keySet()), name -> true);
+            super(protector, List.copyOf(secrets.keySet()), name -> true, false);
             this.secrets = secrets;
         }
 

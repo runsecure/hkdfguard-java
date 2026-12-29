@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib.interop;
 
 import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.nativelib.interop.internal.MacOsHkdfGuardNativeLibrary;
 import io.github.runsecure.hkdfguard.nativelib.interop.internal.NativeBinding;
 import java.util.Objects;
 import java.util.Set;
@@ -49,6 +50,28 @@ public final class HkdfGuardNative {
     private static volatile NativeBinding binding;
 
     private HkdfGuardNative() {
+    }
+
+    /**
+     * Lets this process load the native library from the per-user install on macOS,
+     * {@code ~/.hkdfguard/v1}, when there is no system-wide one at
+     * {@code /Library/Application Support/HkdfGuard/v1}. Without it, a per-user install is refused
+     * with {@link SecurityException}.
+     * <p>
+     * For developer machines. The library is verified by its path and then loaded by it, so in a
+     * folder the user can write, another process of the same user could swap in a library of its own
+     * between the two - one that would be handed every DEK - or an older, genuinely signed release.
+     * Production hosts install system-wide, where only an administrator can write.
+     * <p>
+     * Call it before the library is first used: before the first key is opened, or
+     * {@link NativeProcessHardening#apply}. It does nothing on Windows and Linux, which have no
+     * per-user install, and nothing if the system-wide install is there.
+     *
+     * @throws IllegalStateException on macOS, the library is already loaded, and this wasn't called before
+     */
+    public static void allowMacUserInstall() {
+        if (OsPlatform.current() == OsPlatform.MAC_OS)
+            MacOsHkdfGuardNativeLibrary.allowUserInstall();
     }
 
     /**

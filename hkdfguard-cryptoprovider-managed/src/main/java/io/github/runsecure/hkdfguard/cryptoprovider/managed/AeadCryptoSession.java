@@ -33,7 +33,9 @@ import org.slf4j.Logger;
  * K_chacha derived from it (native §3.2, {@link AeadKeys}), the DEK then zeroed.
  * <p>
  * The ciphers are the JDK's own (SunJCE's {@code AES/GCM/NoPadding} and {@code ChaCha20-Poly1305}),
- * which use the CPU's AES and carry-less-multiply instructions where it has them.
+ * which use the CPU's AES and carry-less-multiply instructions where it has them. They, and the
+ * random source, are asked for by provider: whichever provider a process has put first in its list,
+ * keys and plaintext go to none but the JDK's.
  * <p>
  * Thread-safe. A JCE {@link Cipher} is not: each instance carries the nonce and buffers of the
  * operation in progress, so two threads sharing one could encrypt one plaintext under the other's
@@ -62,7 +64,7 @@ final class AeadCryptoSession implements AutoCloseable {
 
     // This library's own instance: no other code in the process can replace or reseed it. Also the
     // source of the pipeline's key and the encryption budget's registry key.
-    static final SecureRandom RANDOM = new SecureRandom();
+    static final SecureRandom RANDOM = newRandom();
     private static final byte[] EMPTY = new byte[0];
 
     private static final AttributeKey<String> ALGORITHM = AttributeKey.stringKey(AttributeNames.ALGORITHM);
@@ -248,7 +250,8 @@ final class AeadCryptoSession implements AutoCloseable {
         System.arraycopy(nonce, 0, result, 0, NONCE_SIZE);
 
         try {
-            cipher.init(Cipher.ENCRYPT_MODE, keySpec, parameters(algorithm, nonce));
+            // Without a random source init makes the process's default one, though nothing here uses it.
+            cipher.init(Cipher.ENCRYPT_MODE, keySpec, parameters(algorithm, nonce), RANDOM);
             if (aad.length > 0)
                 cipher.updateAAD(aad);
             return NONCE_SIZE + cipher.doFinal(plaintext, 0, plaintext.length, result, NONCE_SIZE);
@@ -311,7 +314,7 @@ final class AeadCryptoSession implements AutoCloseable {
             throw new IllegalArgumentException("Result buffer too small.");
 
         try {
-            cipher.init(Cipher.DECRYPT_MODE, keySpec, parameters(algorithm, ciphertext));
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, parameters(algorithm, ciphertext), RANDOM);
             if (aad.length > 0)
                 cipher.updateAAD(aad);
             // SunJCE checks the tag before it writes plaintext, but that isn't the JCE's contract:
@@ -417,10 +420,27 @@ final class AeadCryptoSession implements AutoCloseable {
 
     private static Cipher newCipher(AeadAlgorithm algorithm) {
         try {
-            return Cipher.getInstance(algorithm == AeadAlgorithm.AES_256_GCM ? "AES/GCM/NoPadding" : "ChaCha20-Poly1305");
+            return Cipher.getInstance(algorithm == AeadAlgorithm.AES_256_GCM ? "AES/GCM/NoPadding" : "ChaCha20-Poly1305",
+                    AeadKeys.JCE_PROVIDER);
         } catch (GeneralSecurityException e) {
             // Both are in every JDK from 11; a runtime without one is broken or stripped.
-            throw new UnsupportedOperationException(algorithm.portableName() + " is not available in this Java runtime.", e);
+            throw new UnsupportedOperationException(algorithm.portableName() + " is not available from this Java runtime's "
+                    + AeadKeys.JCE_PROVIDER + " provider.", e);
+        }
+    }
+
+    // What new SecureRandom() gives an unchanged JDK: the operating system's generator, or on Windows,
+    // where the SUN provider has none, its DRBG, which the operating system seeds.
+    static SecureRandom newRandom() {
+        final String provider = "SUN";
+        try {
+            return SecureRandom.getInstance("NativePRNG", provider);
+        } catch (GeneralSecurityException e) {
+            try {
+                return SecureRandom.getInstance("DRBG", provider);
+            } catch (GeneralSecurityException missing) {
+                throw new UnsupportedOperationException("This Java runtime's " + provider + " provider has no secure random generator.", missing);
+            }
         }
     }
 

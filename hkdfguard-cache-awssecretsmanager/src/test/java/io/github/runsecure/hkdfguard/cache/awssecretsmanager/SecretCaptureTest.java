@@ -16,6 +16,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.core.interceptor.Context;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
+import software.amazon.awssdk.http.SdkHttpMethod;
+import software.amazon.awssdk.http.SdkHttpRequest;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
 
 /**
@@ -54,7 +56,11 @@ class SecretCaptureTest {
     private static Context.BeforeTransmission attempt(String name) {
         var request = GetSecretValueRequest.builder().secretId(name).build();
         return (Context.BeforeTransmission) Proxy.newProxyInstance(Context.BeforeTransmission.class.getClassLoader(),
-                new Class<?>[] {Context.BeforeTransmission.class}, (proxy, method, args) -> method.getName().equals("request") ? request : null);
+                new Class<?>[] {Context.BeforeTransmission.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "request" -> request;
+                    case "httpRequest" -> SdkHttpRequest.builder().method(SdkHttpMethod.POST).protocol("https").host("example.com").build();
+                    default -> null;
+                });
     }
 
     private static byte[] body(String name, String value) {

@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.interceptor.Context;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
@@ -45,6 +46,11 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
     @Override
     protected SecretPipelineWriter createWriter(PipelineDataProtector protector, List<String> secretNames) {
         return new AwsSecretsManagerSecretPipelineWriterImpl(client, protector, secretNames);
+    }
+
+    @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return new AwsSecretsManagerSecretPipelineWriterImpl(client, protector, secretNames, true);
     }
 
     @Override
@@ -98,6 +104,26 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
                 for (var b : chunk)
                     assertEquals(0, b);
             assertTrue(aws.unexpectedOperations.isEmpty());
+        }
+    }
+
+    // The endpoint as endpointOverride sets it. http is for a local stand-in only, by its IP address:
+    // where "localhost" goes is decided by whatever resolves names.
+    @ParameterizedTest
+    @CsvSource({"http://secretsmanager.example.com,false", "http://localhost:4566,false", "http://10.0.0.5:4566,false",
+            "http://127.0.0.1:4566,true", "https://secretsmanager.example.com,true"})
+    void anUnencryptedEndpoint_IsRefusedBeforeAnythingIsSent_UnlessLoopback(String endpoint, boolean allowed) {
+        aws.setString("item", "s3cret");
+        try (var remote = SecretsManagerAsyncClient.builder().region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .credentialsProvider(software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider.create()).httpClient(aws)
+                .endpointOverride(java.net.URI.create(endpoint)).build();
+                var writer = new AwsSecretsManagerSecretPipelineWriterImpl(remote, protector, List.of("item"))) {
+            if (allowed) {
+                pull(writer);
+            } else {
+                assertPullFails(IllegalStateException.class, writer);
+                assertTrue(aws.gets.isEmpty());
+            }
         }
     }
 

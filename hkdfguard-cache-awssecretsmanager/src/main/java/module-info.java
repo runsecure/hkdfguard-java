@@ -10,6 +10,7 @@ module io.github.runsecure.hkdfguard.cache.awssecretsmanager {
     requires software.amazon.awssdk.awscore;
     requires software.amazon.awssdk.http;
     requires org.reactivestreams;
+    requires io.github.runsecure.hkdfguard.remote;
 
     exports io.github.runsecure.hkdfguard.cache.awssecretsmanager;
 }

@@ -132,7 +132,7 @@ class MacOsNativeLibraryLoaderTest {
 
     @Test
     void choosePath_PrefersTheSystemInstall_EvenWhenAUserInstallExists() {
-        var choice = MacOsNativeLibraryLoader.choosePath(path -> PRESENT, HOME);
+        var choice = MacOsNativeLibraryLoader.choosePath(path -> PRESENT, HOME, true);
 
         assertEquals(MacOsNativeLibraryLoader.systemPath(), choice.path());
         assertTrue(choice.isSystem());
@@ -143,7 +143,7 @@ class MacOsNativeLibraryLoaderTest {
     void choosePath_UsesTheUserInstall_OnlyWhenThereIsNoSystemInstall(int systemErrno) {
         var user = MacOsNativeLibraryLoader.userPath(HOME);
 
-        var choice = MacOsNativeLibraryLoader.choosePath(path -> path.equals(user) ? PRESENT : systemErrno, HOME);
+        var choice = MacOsNativeLibraryLoader.choosePath(path -> path.equals(user) ? PRESENT : systemErrno, HOME, true);
 
         assertEquals(user, choice.path());
         assertFalse(choice.isSystem());
@@ -157,7 +157,7 @@ class MacOsNativeLibraryLoaderTest {
         var ex = assertThrows(SecurityException.class, () -> MacOsNativeLibraryLoader.choosePath(path -> {
             probed.add(path);
             return errno;
-        }, HOME));
+        }, HOME, true));
 
         assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.systemPath()));
         assertTrue(ex.getMessage().contains("errno " + errno));
@@ -167,7 +167,7 @@ class MacOsNativeLibraryLoaderTest {
     @Test
     void choosePath_WhenTheUserInstallCannotBeExamined_Refuses() {
         var ex = assertThrows(SecurityException.class, () ->
-                MacOsNativeLibraryLoader.choosePath(path -> path.equals(MacOsNativeLibraryLoader.systemPath()) ? ENOENT : EACCES, HOME));
+                MacOsNativeLibraryLoader.choosePath(path -> path.equals(MacOsNativeLibraryLoader.systemPath()) ? ENOENT : EACCES, HOME, true));
 
         assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.userPath(HOME)));
     }
@@ -175,7 +175,7 @@ class MacOsNativeLibraryLoaderTest {
     @Test
     void choosePath_WithNeitherInstallUsable_ThrowsNamingBothLocations() {
         var ex = assertThrows(NativeLibraryNotFoundException.class, () ->
-                MacOsNativeLibraryLoader.choosePath(path -> ENOENT, HOME));
+                MacOsNativeLibraryLoader.choosePath(path -> ENOENT, HOME, true));
 
         assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.systemPath()));
         assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.userPath(HOME)));
@@ -187,7 +187,7 @@ class MacOsNativeLibraryLoaderTest {
         var probed = new ArrayList<String>();
 
         var ex = assertThrows(NativeLibraryNotFoundException.class, () ->
-                MacOsNativeLibraryLoader.choosePath(path -> { probed.add(path); return !path.startsWith("/") && path.endsWith(".dylib") ? PRESENT : ENOENT; }, home));
+                MacOsNativeLibraryLoader.choosePath(path -> { probed.add(path); return !path.startsWith("/") && path.endsWith(".dylib") ? PRESENT : ENOENT; }, home, true));
 
         assertEquals(List.of(MacOsNativeLibraryLoader.systemPath()), probed);
         assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.systemPath()));
@@ -196,10 +196,30 @@ class MacOsNativeLibraryLoaderTest {
 
     @Test
     void choosePath_WithNoUsableAccountHome_StillUsesTheSystemInstall() {
-        var choice = MacOsNativeLibraryLoader.choosePath(path -> PRESENT, null);
+        var choice = MacOsNativeLibraryLoader.choosePath(path -> PRESENT, null, true);
 
         assertEquals(MacOsNativeLibraryLoader.systemPath(), choice.path());
         assertTrue(choice.isSystem());
+    }
+
+    @Test
+    void choosePath_WithoutTheOptIn_RefusesAUserInstall() {
+        var user = MacOsNativeLibraryLoader.userPath(HOME);
+
+        var ex = assertThrows(SecurityException.class, () ->
+                MacOsNativeLibraryLoader.choosePath(path -> path.equals(user) ? PRESENT : ENOENT, HOME, false));
+
+        assertTrue(ex.getMessage().contains(user), ex.getMessage());
+        assertTrue(ex.getMessage().contains("allowMacUserInstall()"), ex.getMessage());
+        assertTrue(ex.getMessage().contains(MacOsNativeLibraryLoader.systemPath()), ex.getMessage());
+    }
+
+    @Test
+    void choosePath_WithoutTheOptIn_StillUsesTheSystemInstall_AndReportsNothingInstalled() {
+        assertTrue(MacOsNativeLibraryLoader.choosePath(path -> PRESENT, HOME, false).isSystem());
+
+        var ex = assertThrows(NativeLibraryNotFoundException.class, () -> MacOsNativeLibraryLoader.choosePath(path -> ENOENT, HOME, false));
+        assertTrue(ex.getMessage().contains("allowMacUserInstall()"), ex.getMessage());
     }
 
     // --- The library's version ------------------------------------------------------------------

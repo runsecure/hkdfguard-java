@@ -10,11 +10,11 @@ final class FakeWriter extends SecretPipelineWriterBase {
     boolean closed;
 
     FakeWriter(PipelineDataProtector protector, List<String> secretNames, FakeStore store) {
-        this(protector, secretNames, store, null);
+        this(protector, secretNames, store, null, false);
     }
 
-    FakeWriter(PipelineDataProtector protector, List<String> secretNames, FakeStore store, String defaultKey) {
-        super(protector, secretNames, FakeStore::isValidName, defaultKey);
+    FakeWriter(PipelineDataProtector protector, List<String> secretNames, FakeStore store, String defaultKey, boolean allowPartial) {
+        super(protector, secretNames, FakeStore::isValidName, defaultKey, allowPartial);
         this.store = store;
     }
 

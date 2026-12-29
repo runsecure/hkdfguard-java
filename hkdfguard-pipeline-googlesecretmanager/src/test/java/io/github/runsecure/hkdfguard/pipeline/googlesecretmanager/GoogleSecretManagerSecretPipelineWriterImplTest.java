@@ -44,7 +44,12 @@ class GoogleSecretManagerSecretPipelineWriterImplTest extends SecretPipelineWrit
     // No key ring anywhere: the only key is the protector's.
     @Override
     protected SecretPipelineWriter createWriter(PipelineDataProtector protector, List<String> secretNames) {
-        return create(protector, secretNames);
+        return create(protector, secretNames, false);
+    }
+
+    @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return create(protector, secretNames, true);
     }
 
     @Override
@@ -73,7 +78,11 @@ class GoogleSecretManagerSecretPipelineWriterImplTest extends SecretPipelineWrit
     }
 
     private GoogleSecretManagerSecretPipelineWriterImpl create(PipelineDataProtector protector, List<String> secretNames) {
-        return new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), FakeSecretManager.PROJECT_ID, protector, secretNames);
+        return create(protector, secretNames, false);
+    }
+
+    private GoogleSecretManagerSecretPipelineWriterImpl create(PipelineDataProtector protector, List<String> secretNames, boolean allowPartial) {
+        return new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), FakeSecretManager.PROJECT_ID, protector, secretNames, allowPartial);
     }
 
     private static void assertZeroed(byte[] bytes) {
@@ -279,14 +288,14 @@ class GoogleSecretManagerSecretPipelineWriterImplTest extends SecretPipelineWrit
     void constructor_ChecksTheClientAndProject() {
         assertThrows(NullPointerException.class,
                 () -> new GoogleSecretManagerSecretPipelineWriterImpl((com.google.cloud.secretmanager.v1.SecretManagerServiceClient) null,
-                        FakeSecretManager.PROJECT_ID, protector, List.of("item")));
-        assertThrows(NullPointerException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), null, protector, List.of("item")));
-        assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "", protector, List.of("item")));
+                        FakeSecretManager.PROJECT_ID, protector, List.of("item"), false));
+        assertThrows(NullPointerException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), null, protector, List.of("item"), false));
+        assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "", protector, List.of("item"), false));
         // The refused ID is quoted (LogText), so it can't forge a log line.
         assertFalse(assertThrows(IllegalArgumentException.class,
-                () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "p\nforged", protector, List.of("item"))).getMessage().contains("\n"));
+                () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "p\nforged", protector, List.of("item"), false)).getMessage().contains("\n"));
         assertThrows(IllegalArgumentException.class,
-                () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "projects/x", protector, List.of("item")));
+                () -> new GoogleSecretManagerSecretPipelineWriterImpl(google.client(), "projects/x", protector, List.of("item"), false));
     }
 
     @Test

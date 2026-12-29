@@ -38,7 +38,9 @@ import java.util.Objects;
  * framework's heap-dump endpoint (the Spring Boot starter refuses Actuator's), is beyond this check. {@link ProcessHardeningOption#ALLOW_DEBUGGING}
  * turns that refusal into a warning, for development. It also warns when
  * {@code -XX:+HeapDumpOnOutOfMemoryError}, {@code -XX:+HeapDumpBeforeFullGC} or
- * {@code -XX:+HeapDumpAfterFullGC} is on, since those write the heap to a file.
+ * {@code -XX:+HeapDumpAfterFullGC} is on, since those write the heap to a file, and on Windows when
+ * the JVM would write a dump of its own if it crashed (the default on Windows Server), unless started
+ * with {@code -XX:-CreateCoredumpOnCrash}.
  * <p>
  * It is opt-in because it is process-wide: native debuggers (lldb, gdb, Visual Studio), the
  * attach-based tools and crash dumps stop working for the application. Java debuggers keep working
@@ -80,6 +82,8 @@ public final class NativeProcessHardening {
         var heapDumpFlags = JvmDebugChannels.heapDumpFlags(jvm);
         if (!heapDumpFlags.isEmpty())
             logger.log(System.Logger.Level.WARNING, heapDumpWarning(heapDumpFlags));
+        if (jvm.writesCrashDump())
+            logger.log(System.Logger.Level.WARNING, CRASH_DUMP_WARNING);
         if (leavesLaterThreadsOpen(OsPlatform.current(), flags))
             logger.log(System.Logger.Level.WARNING,
                     "Process hardening was applied without REQUIRE_PROTECTED_SIGNATURE. On Windows that covers only the threads that "
@@ -87,6 +91,11 @@ public final class NativeProcessHardening {
                             + "change those. Pass ProcessHardeningOption.REQUIRE_PROTECTED_SIGNATURE unless this process shares named "
                             + "objects with others.");
     }
+
+    /** The warning for a JVM on Windows that writes a dump of its memory when it crashes. */
+    static final String CRASH_DUMP_WARNING = "Process hardening was applied, but if this JVM crashes it writes its memory, which can hold "
+            + "plaintexts and secrets, to a dump file of its own (hs_err_pid<pid>.mdmp), which the hardening can't prevent on Windows. "
+            + "Start it with -XX:-CreateCoredumpOnCrash.";
 
     /** The warning for a JVM that writes its heap to a file by itself, with these options. */
     static String heapDumpWarning(List<String> heapDumpFlags) {

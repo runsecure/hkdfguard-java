@@ -126,9 +126,9 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
     // The object every success response holds, whatever the secret does.
     private final List<String> envelopePath;
     private final String defaultKey;
-    // Whether a secret's name may start with sys, auth or identity: always for KV version 2, whose
+    // Whether a secret's name may have a segment sys, auth or identity: always for KV version 2, whose
     // reads go to {mount}/data/{name}; for version 1, only with allowReservedMountSegments.
-    private final boolean allowReservedFirstSegment;
+    private final boolean allowReservedNameSegments;
     private volatile boolean closed;
 
     /**
@@ -188,7 +188,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
             this.dataPath = List.of("data");
             this.envelopePath = dataPath;
         }
-        this.allowReservedFirstSegment = options.kvVersion() == VaultKvVersion.V2 || options.allowReservedMountSegments();
+        this.allowReservedNameSegments = options.kvVersion() == VaultKvVersion.V2 || options.allowReservedMountSegments();
 
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
         this.ownsHttp = supplied == null;
@@ -239,7 +239,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         // namespace's sys, auth or identity API. A failure, not a missing secret: the engine may well
         // hold the name, and a collection told it is missing would go on to answer with a later
         // source's value. Before the token is asked for, so nothing is sent.
-        VaultHttp.checkSecretPathAfterMount(name, allowReservedFirstSegment);
+        VaultHttp.checkSecretPathAfterMount(name, allowReservedNameSegments);
 
         // Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
         var protectedToken = getToken();

@@ -42,7 +42,10 @@ public record UnixFilesystem(Kind kind, String name, Long mountedBy) {
     private static final Map<Integer, String> LINUX_NETWORK = Map.ofEntries(Map.entry(0x6969, "nfs"), Map.entry(0x517b, "smb"),
             Map.entry(0xff534d42, "cifs"), Map.entry(0xfe534d42, "smb2"), Map.entry(0x01021997, "9p"), Map.entry(0x00c36400, "ceph"),
             Map.entry(0x5346414f, "afs"), Map.entry(0x6b414653, "afs"), Map.entry(0x73757245, "coda"), Map.entry(0x564c, "ncp"),
-            Map.entry(0x0bd00bd0, "lustre"), Map.entry(0x47504653, "gpfs"), Map.entry(0x786f4256, "vboxsf"), Map.entry(0xbacbacbc, "vmhgfs"));
+            Map.entry(0x0bd00bd0, "lustre"), Map.entry(0x47504653, "gpfs"), Map.entry(0x786f4256, "vboxsf"), Map.entry(0xbacbacbc, "vmhgfs"),
+            Map.entry(0x7c7c6673, "prl_fs"), Map.entry(0x19830326, "beegfs"), Map.entry(0x7461636f, "ocfs2"), Map.entry(0x01161970, "gfs2"),
+            Map.entry(0x20030528, "orangefs"), Map.entry(0xaad7aaea, "panfs"), Map.entry(0xbeefdead, "snfs"), Map.entry(0x61636673, "acfs"),
+            Map.entry(0x013111a8, "ibrix"));
 
     // macOS statfs f_flags (sys/mount.h).
     static final int MNT_LOCAL = 0x0000_1000;

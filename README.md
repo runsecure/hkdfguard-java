@@ -177,10 +177,11 @@ older configuration values were written under), `HkdfGuard.Integration.*` and `H
   `CryptographicException`, `AuthenticationTagMismatchException` and
   `EncryptionLimitReachedException` keep their names.
   One difference: `DataProtector.decrypt` reports a value whose key version the ring doesn't hold
-  as an `AuthenticationTagMismatchException` (the `NoSuchElementException` is its cause), the same
-  error a tampered value gets, so whoever submits values can't learn which versions exist. Don't
-  return the cause, or how long the failure took, to that caller. `KeyRing.get` and the caches
-  still throw `NoSuchElementException`.
+  as an `AuthenticationTagMismatchException` with no cause, the same error a tampered value gets, and
+  first does the work of one decryption under the current key, so whoever submits values can't learn
+  which versions exist. `KeyRing.get` and the caches still throw `NoSuchElementException`.
+- **Malformed text** (a `CharSequence` or `char[]` holding an unpaired surrogate) is refused with
+  `IllegalArgumentException` rather than encrypted with U+FFFD in its place.
 - **Logs and spans** carry an exception's type and stack trace but not its message while sensitive
   logging is off (the default): the logged exception is a `RedactedException` naming the type and
   its causes' types, and a span gets only `exception.type`. Messages can quote secret names, file
@@ -197,7 +198,7 @@ older configuration values were written under), `HkdfGuard.Integration.*` and `H
   the unprotected-private-key warning omits the file; the Vault client's retry and redirect
   events omit request paths (a redirect names only its target's origin); a pipeline protector's
   wrong-version failure omits the versions; every tag mismatch from `DataProtector.decrypt` has the
-  one fixed message (a provider's own is its cause); a Vault refusal whose body isn't Vault's error
+  one fixed message and no cause; a Vault refusal whose body isn't Vault's error
   list (a proxy's page, say, or a refused transit batch, whose envelope holds the plaintexts of the
   items that succeeded) gives only the body's length - with sensitive logging on, a JSON body with
   every value replaced by `REDACTED`, another body's first 256 characters; and a Spring Boot startup that can't build the
@@ -488,10 +489,11 @@ and its key from `keyPath`: an "ENCRYPTED PRIVATE KEY" decrypted through `Encryp
 and the JDK's PBES2 cipher - PBKDF2 with HMAC-SHA224/256/384/512, then AES-128 or AES-256 in CBC
 mode, what OpenSSL 3 and .NET write - or, with `allowUnprotectedPrivateKey` and no password, a plain
 "PRIVATE KEY". Any other scheme (PBES1, a PKCS#12 PBE scheme, DES, PBKDF2 with HMAC-SHA1), fewer
-than 2,048 or more than 10,000,000 iterations, and a salt shorter than 8 bytes are refused before
+than 2,000 or more than 10,000,000 iterations, and a salt shorter than 8 bytes are refused before
 the password is used: re-encrypt such a key with
-`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. The 2,048 minimum is what OpenSSL
-writes unless told otherwise (`-iter`): it refuses a file weakened on purpose, where one iteration
+`openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256`. The 2,000 minimum is what
+Windows and .NET write when they export a `.pfx`, whose iteration counts have the same limits
+(OpenSSL writes 2,048 unless told otherwise with `-iter`): it refuses a file weakened on purpose, where one iteration
 used to pass as "encrypted", and is no substitute for a long, random password. Both must be PKCS#8: convert a PKCS#1 ("RSA PRIVATE KEY") or SEC1 key with
 `openssl pkcs8 -topk8`. The key must be the certificate's. A certificate file - `path`, or a Linux
 provider's `certificateFile` - that also holds a private key (any `PRIVATE KEY` PEM block) is
@@ -615,7 +617,7 @@ Installed locations:
 |----------|-------------------------------------------------------------|------------------------------------------|
 | Windows  | `%ProgramFiles%\HkdfGuard\v1\HkdfGuard.dll`                  | `%ProgramFiles%\HkdfGuard\v1\hkdfguard.exe` |
 | Linux    | `/usr/lib/<multiarch>/libhkdfguard.so.1` or `/usr/lib64/libhkdfguard.so.1` (the `libhkdfguard1` package; `hkdfguard-libs` on RPM distributions); x64 and arm64 | `/usr/bin/hkdfguard` |
-| macOS    | `/Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib` or `~/.hkdfguard/v1/` | `hkdfguard`, beside the library |
+| macOS    | `/Library/Application Support/HkdfGuard/v1/libhkdfguard.dylib`; `~/.hkdfguard/v1/` only if the application allows it | `hkdfguard`, beside the library |
 
 On **Windows**, after the location, ACL, signer and PE checks have all passed, a second
 Authenticode verification checks every certificate in the signer's chain for revocation, once per
@@ -625,8 +627,9 @@ load; if revocation servers can't be reached, or give no answer, the library loa
 with no network still starts. On a host whose network silently drops traffic rather than refusing
 it, the first load can stall once until the revocation lookup times out.
 
-On **macOS**, `MacOsNativeLibraryLoader` uses the system install whenever it exists, and the
-per-user install only when there is none. `~` is the effective user's home from the account
+On **macOS**, `MacOsNativeLibraryLoader` uses the system install whenever it exists. The per-user
+install is used only when there is none and the application has called
+`HkdfGuardNative.allowMacUserInstall()` before the first native call; otherwise the load is refused. `~` is the effective user's home from the account
 database (`getpwuid_r`), never the `user.home` property, which `-Duser.home` on the command line
 could point anywhere; with no usable entry, only the system install is considered. Besides the
 location and ownership checks - which read each component's extended ACL too, so an allow entry
@@ -639,8 +642,7 @@ though genuinely signed, is refused. The file must be a thin arm64 library, as e
 universal (fat) file is refused, because the table that says which slice dyld loads is covered by
 no signature, so the slice whose version was read need not be the one loaded. On
 Windows the same 0.9.4 floor applies to `HkdfGuard.dll`'s signed version resource; a DLL with none
-is refused. On Linux an older library lacks the functions this release calls, and they fail with
-`UnsupportedOperationException` (status `NOT_SUPPORTED`).
+is refused. On Linux the floor applies to the installed package's version, below.
 
 These checks name the file by path, and `dlopen` opens the path again. So the loader records which
 file the path names (device and inode), its size and its times of last change, and the same for
@@ -659,16 +661,28 @@ A per-user install is not protected from other code running as the same user, wi
 stolen certificate. That user owns the file, so such code can put another file at the path between
 the signature check and the load. The comparison above detects a swap that is undone afterwards
 (only root can set a change time back), but the checks and the load are still separate steps, and
-code running as the user can interfere with the process in other ways. Treat the per-user install
-as a convenience for development, and use the system install, which only an administrator can
-write, in production.
+code running as the user can interfere with the process in other ways. That is why it is off
+unless the application asks: call `HkdfGuardNative.allowMacUserInstall()` for development only, and
+use the system install, which only an administrator can write, in production.
 
 On **Linux**, `LinuxNativeLibraryLoader` uses the package's file in the Debian multiarch directory
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`) if it is there, otherwise the one in
 `/usr/lib64`. Only "nothing is there" moves on; a location that can't be examined is refused.
-The file's content is not pinned: verify a release's Sigstore attestation (`cosign` or
-`gh attestation verify`) before installing the package, so path integrity is what the loader
-enforces. Before loading, it requires all of the following:
+The file's content is not pinned, so path integrity is what the loader enforces: verify the native
+package's Sigstore attestation before installing it, naming the workflow and tag, since `--repo`
+alone would accept one made by any workflow of that repository:
+
+```sh
+gh attestation verify hkdfguard_0.9.5-1_amd64.deb --repo runsecure/hkdfguard-native-linux \
+  --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.9.5
+```
+
+Before loading, it requires all of the following:
+- The installed package is version 0.9.4 or later. The library carries no version the loader can
+  read before loading it, so the version comes from the package manager that installed it: dpkg's
+  status file or, where dpkg has no record, `/usr/bin/rpm`. A library neither knows (copied into
+  place by hand, say) is refused.
 - Every directory on the path, every symbolic link followed, and the file itself are owned by root,
   and no directory or file is writable by its group or by others - nor, through a POSIX ACL, by any
   named user or group but root. Links are followed one component
@@ -852,7 +866,9 @@ and other JVMs aren't supported. `ALLOW_DEBUGGING` (below) gets past the refusal
 JDWP being refused, so it is no way to run a non-HotSpot JVM in production.
 `-XX:+HeapDumpOnOutOfMemoryError`, `-XX:+HeapDumpBeforeFullGC` and `-XX:+HeapDumpAfterFullGC` are
 no way in, but they write the heap, plaintexts included, to a file, so `apply()` logs a warning
-naming any that is on.
+naming any that is on. On Windows a JVM that crashes can also write its memory to a dump of its own
+(`hs_err_pid<pid>.mdmp`), which hardening can't prevent, so `apply()` warns unless the JVM was
+started with `-XX:-CreateCoredumpOnCrash`; on Linux and macOS the zero core limit prevents it.
 
 What the check can't see is a way in the application opens itself, inside the JVM: a JMX
 connector it starts with `JMXConnectorServerFactory`, or an HTTP endpoint that dumps the heap or
@@ -1124,8 +1140,8 @@ writer.writeProtectedSecretFiles(Path.of("/etc/hkdfguard/secrets/myapp"), false)
 Then the writer writes nothing if anything is already in the folder by one of its files' names, even
 in another case, and fails with `FileAlreadyExistsException` naming them, so one run can't replace
 another's value. Each file is then put in place by a hard link that fails if anything has appeared
-at its name since (on a file system without links, a move without `REPLACE_EXISTING`), and its
-temporary file is removed. Empty the folder before writing the next release into it. The
+at its name since, and its temporary file is removed. A file system without hard links is refused,
+since nothing else there puts a file in place without a chance of replacing another. Empty the folder before writing the next release into it. The
 one-argument `writeProtectedSecretFiles(folder)`, the same as passing `true`, replaces each file
 in place, which suits a folder only one run writes. `SecretPipelineWriter` declares both; its
 default for the two-argument form, kept for implementations written before it, replaces with
@@ -1137,14 +1153,18 @@ files too: unpack into a folder just emptied, or add GNU tar's `--keep-old-files
 `pullSecretsAsync` reads every secret, one after another, replacing whatever an earlier pull kept;
 `getProtectedSecrets()` then holds each encrypted value by file name. Secrets that don't exist, or
 have no such key, are all reported together in one `NoSuchElementException` failing the future,
-once every other secret has been kept, so the rest can still be written. Any other failure (access
+once every other secret has been kept. What was kept can't be written after such a pull - every
+`write` method throws `IllegalStateException` - because a release missing a secret should not look
+like a complete one; to write it anyway, construct the writer with `allowPartial` (a last constructor
+argument, or `HashiCorpVaultPipelineOptions.allowPartial`). Any other failure (access
 denied, the store unreachable) fails the future with the store's exception, and nothing is kept.
 `writeProtectedSecretFiles` creates the folder if it doesn't exist and writes one UTF-8 file per
 secret, without a byte order mark, replacing a file by that name (unless `replaceExisting` is
 `false`, above) and leaving every other file as it is; before a pull it throws `IllegalStateException`. Only ciphertext is written, but
 `FilePerSecretCacheImpl` refuses a folder or file anyone but administrators and the principals it
 trusts can modify, so write where the deployment can set that. The folder must already be one only
-this user and administrators can change, all the way up. On Windows, a folder made directly under a
+this user and administrators can change, all the way up; where it doesn't exist yet, the lowest folder
+above it that does is checked before anything is created. On Windows, a folder made directly under a
 drive's root usually lets every signed-in user modify it, and is refused; so is one whose permissions let
 anyone else change only the files created in it.
 Each file is written to a new file beside it, then renamed over the old one, so a reader never sees
@@ -1206,7 +1226,7 @@ public final class MySecretStoreWriter extends SecretPipelineWriterBase {
     private final MyClient client;
 
     public MySecretStoreWriter(MyClient client, PipelineDataProtector protector, List<String> secretNames) {
-        super(protector, secretNames, name -> name.chars().allMatch(Character::isLetterOrDigit));
+        super(protector, secretNames, name -> name.chars().allMatch(Character::isLetterOrDigit), false); // no partial writes
         this.client = client;
     }
 
@@ -1312,6 +1332,12 @@ var buffer = new char[256];
 int written = secrets.decrypt("prod/Db-Password", buffer); // 0 if the secret doesn't exist
 ```
 
+The cache and the AWS pipeline writer refuse to send a request over plain `http`
+(`IllegalStateException`), wherever the client's endpoint came from - code, a profile or an
+`AWS_ENDPOINT_URL` variable - except to a loopback IP address such as `127.0.0.1`, for a local
+emulator (not `localhost`). The SDK doesn't show whether an HTTP client you gave it checks
+certificates, so never give it one that doesn't.
+
 `GetSecretValue` reads the secret's `AWSCURRENT` version; the principal needs only
 `secretsmanager:GetSecretValue` (plus `kms:Decrypt` on a customer managed key that encrypts it).
 Names match exactly, as Secrets Manager's do: anything but 1-512 ASCII letters, digits and
@@ -1402,7 +1428,8 @@ be https - plain http is accepted only when the options set `allowLoopbackHttp`,
 loopback IP address such as `127.0.0.1`, never a name such as `localhost` - and the cache's own
 client follows no redirects, which would carry the token elsewhere; a client you supply that follows redirects is refused unless `allowRedirects` is
 set. A private CA or a client certificate is set with `tls`, the same `VaultTlsOptions` the
-pipeline writer takes. "Not found" is Vault's own 404 alone: an empty `errors` list, or the
+pipeline writer takes; a file it names is read only through its `fileReader`, which decides whether
+the file can be trusted ([how](docs/how-to/use-hashicorp-vault-client.md#2-create-a-client)). "Not found" is Vault's own 404 alone: an empty `errors` list, or the
 `data.metadata` of a secret whose latest version is deleted. A 404 with any other body (`{}`, a
 proxy's page, anything over 64 KiB) is a failure. A failure throws `VaultRequestException` with Vault's status and
 errors, never the token. Transient failures (no answer, a timed-out attempt, 429, a 5xx other than
@@ -1810,7 +1837,7 @@ exists but your account may not use it, add the account to the `HkdfGuardUsers` 
 out and in), or run the tests elevated.
 
 **macOS.** The installed-library tests need `libhkdfguard.dylib` at
-`/Library/Application Support/HkdfGuard/v1` (or `~/.hkdfguard/v1`) and `hkdfguard` beside it. The
+`/Library/Application Support/HkdfGuard/v1` (or `~/.hkdfguard/v1`, which the tests allow) and `hkdfguard` beside it. The
 first call from the test JVM can raise a keychain dialog (click "Always Allow"); it is made with a
 60-second deadline, so a dialog nobody answers fails the run instead of hanging it.
 

@@ -293,20 +293,22 @@ class HashiCorpVaultSecretCacheImplTest {
 
     /**
      * Security review L-09: a KV version 1 name goes straight after the mount path, so with a mount
-     * path that is really a namespace ("admin"), "sys/..." would read namespace admin's sys API. It
+     * path that is really a namespace ("admin"), "sys/..." would read namespace admin's sys API,
+     * and "team/sys/..." that of namespace admin/team. It
      * fails, rather than reading as missing: a later source would then answer for it.
      */
     @Test
-    void kvVersion1_ANameStartingWithVaultsOwnApi_Fails_UnlessReservedSegmentsAreAllowed() {
+    void kvVersion1_ANameHoldingVaultsOwnApi_Fails_UnlessReservedSegmentsAreAllowed() {
         var v1 = track(new FakeVault("admin", VaultKvVersion.V1, ""));
         var cache = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("admin"), null, null);
         v1.setData("sys/policies/acl/root", Map.of("value", "policy"));
         v1.setData("system/db", Map.of("value", "fine"));
 
-        for (var name : List.of("sys/policies/acl/root", "SYS/policies/acl/root", "auth/token/lookup-self", "identity/entity#value"))
+        for (var name : List.of("sys/policies/acl/root", "SYS/policies/acl/root", "auth/token/lookup-self", "identity/entity#value",
+                "team/sys/policies/acl/root", "a/b/Auth/token/lookup-self"))
             assertThrows(IllegalArgumentException.class, () -> cache.decrypt(name, new byte[16]), name);
         assertEquals(List.of(), v1.reads());
-        // Only the first segment, and only the whole segment.
+        // Only a whole segment.
         assertEquals("fine", decryptString(cache, "system/db"));
 
         var allowed = create(v1, v1.address(), options -> options.kvVersion(VaultKvVersion.V1).mountPath("admin").allowReservedMountSegments(true), null, null);
@@ -1142,8 +1144,12 @@ class HashiCorpVaultSecretCacheImplTest {
         var e = assertThrows(IllegalArgumentException.class, () -> newCache(options().httpClient(client).tls(tls)));
         assertTrue(e.getMessage().contains("SSLContext"), e.getMessage());
         var unreadable = io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTlsOptions.builder()
-                .trustStoreFile(java.nio.file.Path.of("no-such-trust-store.p12")).build();
+                .fileReader(io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultFileReader.unchecked())
+                .serverCertificateFile(java.nio.file.Path.of("no-such-ca.pem")).build();
         assertThrows(IllegalArgumentException.class, () -> newCache(options().tls(unreadable)));
+        // A file isn't read at all without a reader that decides whether it can be trusted.
+        var unguarded = assertThrows(IllegalArgumentException.class, () -> newCache(options().tls(unreadable.toBuilder().fileReader(null).build())));
+        assertTrue(unguarded.getMessage().contains("fileReader"), unguarded.getMessage());
 
         assertEquals(0, newCache(options().tls(tls)).decrypt("not:a:path", new byte[16]));
     }

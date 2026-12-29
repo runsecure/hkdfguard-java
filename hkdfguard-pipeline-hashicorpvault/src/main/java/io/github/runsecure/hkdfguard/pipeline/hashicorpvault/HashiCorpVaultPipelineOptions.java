@@ -16,6 +16,7 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
     private final boolean allowReservedMountSegments;
     private final VaultKvVersion kvVersion;
     private final String defaultKey;
+    private final boolean allowPartial;
 
     private HashiCorpVaultPipelineOptions(Builder builder) {
         super(builder);
@@ -23,6 +24,7 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
         allowReservedMountSegments = builder.allowReservedMountSegments;
         kvVersion = builder.kvVersion;
         defaultKey = builder.defaultKey;
+        allowPartial = builder.allowPartial;
     }
 
     /** A builder holding the defaults. */
@@ -36,7 +38,8 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
                 .mountPath(mountPath)
                 .allowReservedMountSegments(allowReservedMountSegments)
                 .kvVersion(kvVersion)
-                .defaultKey(defaultKey);
+                .defaultKey(defaultKey)
+                .allowPartial(allowPartial);
     }
 
     /** Where the KV secrets engine is mounted, e.g. "secret" (the default) or "kv/team-a". */
@@ -49,7 +52,7 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
      * in "team/sys": for an engine really mounted there. Off by default, since under Vault
      * Enterprise and HCP Vault "admin/sys" is namespace admin's sys API; the first segment is
      * refused regardless (see VaultHttp.checkSecretsMountPath). With KV version 1 it also lets a
-     * secret name start with sys, auth or identity, which otherwise is refused: the name goes
+     * secret name hold sys, auth or identity as a segment, which otherwise is refused: the name goes
      * straight after the mount path, and "admin" then "sys/..." is namespace admin's sys API too
      * (see VaultHttp.checkSecretPathAfterMount).
      */
@@ -70,12 +73,21 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
         return defaultKey;
     }
 
+    /**
+     * Whether what a pull found may be written when it reported secrets missing. Off by default: a
+     * host given an incomplete set runs with some of its secrets missing.
+     */
+    public boolean allowPartial() {
+        return allowPartial;
+    }
+
     /** Builds a {@link HashiCorpVaultPipelineOptions}; every value starts at its default. */
     public static final class Builder extends VaultConnectionOptions.Builder<Builder> {
         private String mountPath = "secret";
         private boolean allowReservedMountSegments;
         private VaultKvVersion kvVersion = VaultKvVersion.V2;
         private String defaultKey = "value";
+        private boolean allowPartial;
 
         private Builder() {
         }
@@ -110,6 +122,12 @@ public final class HashiCorpVaultPipelineOptions extends VaultConnectionOptions 
         /** See {@link HashiCorpVaultPipelineOptions#defaultKey()}. */
         public Builder defaultKey(String defaultKey) {
             this.defaultKey = defaultKey;
+            return this;
+        }
+
+        /** See {@link HashiCorpVaultPipelineOptions#allowPartial()}. */
+        public Builder allowPartial(boolean allowPartial) {
+            this.allowPartial = allowPartial;
             return this;
         }
 

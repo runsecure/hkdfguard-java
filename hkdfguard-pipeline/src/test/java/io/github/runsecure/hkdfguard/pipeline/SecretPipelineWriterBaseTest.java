@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.pipeline;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,6 +46,11 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     }
 
     @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return new FakeWriter(protector, secretNames, store, null, true);
+    }
+
+    @Override
     protected void setText(String name, String text) {
         store.set(name, text);
     }
@@ -73,7 +79,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     void aNameWithoutAKey_ReadsTheWholeValue_OrTheDefaultKeyWhenThereIsOne() {
         store.set("app", "{\"value\":\"s3cret\"}");
         try (var whole = new FakeWriter(protector, List.of("app"), store);
-                var byDefault = new FakeWriter(protector, List.of("app"), store, "value")) {
+                var byDefault = new FakeWriter(protector, List.of("app"), store, "value", false)) {
             pull(whole);
             pull(byDefault);
 
@@ -135,7 +141,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     void cancellingAPull_CancelsTheReadInProgress_AndKeepsNothing() throws InterruptedException {
         var started = new CountDownLatch(1);
         var interrupted = new CountDownLatch(1);
-        try (var writer = new SecretPipelineWriterBase(protector, List.of("item"), FakeStore::isValidName) {
+        try (var writer = new SecretPipelineWriterBase(protector, List.of("item"), FakeStore::isValidName, false) {
             @Override
             protected void readSecret(String name, List<SecretRequest> requests, Map<String, String> values) {
                 started.countDown();
@@ -161,7 +167,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void anAsynchronousStore_IsReadOneSecretAfterAnother() {
         var order = new ArrayList<String>();
-        try (var writer = new SecretPipelineWriterBase(protector, List.of("a", "b", "c"), FakeStore::isValidName) {
+        try (var writer = new SecretPipelineWriterBase(protector, List.of("a", "b", "c"), FakeStore::isValidName, false) {
             @Override
             protected void readSecret(String name, List<SecretRequest> requests, Map<String, String> values) {
                 throw new AssertionError("readSecretAsync is overridden.");
@@ -211,7 +217,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
     @Test
     void aPullThatFoundNothing_WritesAnEmptyObject_AndAnEmptyArchive() throws IOException {
-        try (var writer = new FakeWriter(protector, List.of("absent"), store)) {
+        try (var writer = new FakeWriter(protector, List.of("absent"), store, null, true)) {
             assertPullFails(NoSuchElementException.class, writer);
             var tar = new RecordingStream();
             var json = new RecordingStream();
@@ -252,7 +258,8 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
         java.nio.file.Files.setPosixFilePermissions(shared, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
 
         writeItem(writer -> {
-            for (var folder : List.of(shared, below)) {
+            // The last is missing: nothing is created there either before it is refused.
+            for (var folder : List.of(shared, below, shared.resolve("new").resolve("out"))) {
                 assertThrows(java.nio.file.AccessDeniedException.class, () -> writer.writeProtectedSecretFiles(folder));
                 assertThrows(java.nio.file.AccessDeniedException.class, () -> writer.writeJsonSecrets(folder.resolve("secrets.json")));
             }
@@ -560,7 +567,7 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     void theDefaultKey_IsNotCheckedAgainstTheKeyRules() {
         // N4 applies only to a key written in the name; the default key may not hold '#' (checked
         // apart) but may hold '/'.
-        try (var writer = new FakeWriter(protector, List.of("app"), store, "a/b")) {
+        try (var writer = new FakeWriter(protector, List.of("app"), store, "a/b", false)) {
             assertEquals("app", SecretPipelineWriterBase.getFileName("app"));
         }
     }
@@ -614,6 +621,27 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
 
         assertEquals("theirs", Files.readString(path));
         assertEquals(List.of("api-key"), filesInFolder());
+    }
+
+    // FAT and exFAT, say. A check and then a move could replace a file that appears in between.
+    @Test
+    void withoutReplacing_OnAFileSystemWithoutHardLinks_IsRefused() throws IOException {
+        createFolder(folder);
+        var temporary = Files.writeString(folder.resolve("temporary"), "mine");
+        var path = folder.resolve("api-key");
+        var failures = List.of(new java.nio.file.FileSystemException(path.toString(), temporary.toString(), "Operation not permitted"),
+                new UnsupportedOperationException());
+
+        for (var failure : failures) {
+            var e = assertThrows(java.nio.file.FileSystemException.class, () -> SecretPipelineWriterBase.placeWithoutReplacing(temporary, path, (link, existing) -> {
+                if (failure instanceof IOException io)
+                    throw io;
+                throw (RuntimeException) failure;
+            }));
+            assertTrue(e.getMessage().contains("hard links"), e.getMessage());
+            assertEquals(failure, e.getCause());
+            assertFalse(Files.exists(path));
+        }
     }
 
     /**
@@ -695,9 +723,9 @@ class SecretPipelineWriterBaseTest extends SecretPipelineWriterContractTest {
     @Test
     void constructor_ChecksTheDefaultKeyAndTheNameRule() {
         assertThrows(NullPointerException.class, () -> SecretPipelineWriterBase.getFileName(null));
-        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("app"), store, ""));
-        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("app"), store, "a#b"));
-        assertThrows(NullPointerException.class, () -> new SecretPipelineWriterBase(protector, List.of("app"), null) {
+        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("app"), store, "", false));
+        assertThrows(IllegalArgumentException.class, () -> new FakeWriter(protector, List.of("app"), store, "a#b", false));
+        assertThrows(NullPointerException.class, () -> new SecretPipelineWriterBase(protector, List.of("app"), null, false) {
             @Override
             protected void readSecret(String name, List<SecretRequest> requests, Map<String, String> values) {
             }

@@ -47,6 +47,11 @@ class AzureKeyVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCont
     }
 
     @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return new AzureKeyVaultSecretPipelineWriterImpl(vault.builder(), protector, secretNames, true);
+    }
+
+    @Override
     protected void setText(String name, String text) {
         vault.set(name, text);
     }

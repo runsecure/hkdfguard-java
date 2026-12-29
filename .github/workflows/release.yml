@@ -9,7 +9,9 @@
 #
 #   version  turns the tag into a Maven version; fails on a malformed tag.
 #   on-main  fails unless the tagged commit is on main, so a release is only
-#            ever cut from code that was merged there.
+#            ever cut from code that was merged there, and unless the tag is an
+#            annotated tag, signed by a key in main's .github/release-signers,
+#            that names this tag and this commit. Every later job needs it.
 #   build    build.yml, the same reusable workflow ci.yml runs: build and test
 #            on Linux, Windows and macOS with the version stamped in, and
 #            upload every file a release publishes, from Linux. Holds no
@@ -28,13 +30,16 @@
 #            code: it takes the bundle whose hash check recorded, signs its
 #            files with gpg, attests them and only then, if enabled, uploads
 #            them to Central - permanent, so it comes last.
-#   github   creates the GitHub Release from publish's files.
+#   github   creates the GitHub Release from publish's files, once their hash
+#            is the one publish recorded.
 #
 # Publishing to Maven Central is PERMANENT: a version can never be deleted or
 # replaced. Give the "release" environment a required reviewer, so a pushed
 # tag waits for a human before anything is published.
 #
-# To cut a release: git tag v1.0.0; git push origin v1.0.0
+# To cut a release: git tag -s v1.0.0 -m v1.0.0; git push origin v1.0.0
+# The tag must be signed (SSH) by a key in .github/release-signers on main; see
+# docs/how-to/publish-a-release.md.
 # Any v0.x.y tag, and any tag with a pre-release suffix, is marked a GitHub
 # pre-release. (On Central every version is simply a version.)
 #
@@ -101,9 +106,11 @@ jobs:
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   # A tag can point at any commit, including one that was never reviewed or
-  # merged. Releases are cut from main only. (This workflow file is itself read
-  # from the tagged commit, so the "release" environment's required reviewer
-  # and tag rules remain the gate against a tag that rewrites it.)
+  # merged, and anyone who can push a tag could push one. Releases are cut from
+  # main only, by someone holding a release key. (This workflow file is itself
+  # read from the tagged commit, so the tag ruleset and the "release"
+  # environment's required reviewer remain the gate against a tag that rewrites
+  # it.)
   on-main:
     runs-on: ubuntu-24.04
     permissions:
@@ -125,6 +132,46 @@ jobs:
             exit 1
           fi
           echo "$GITHUB_SHA is on main."
+
+      # The tag is fetched again as itself: on a tag push, checkout can leave it
+      # as a plain ref without its tag object, and so without its signature. The
+      # allowed signers come from main, never from the tagged commit, so a tag
+      # can't bring its own key. The token is passed to this one fetch only,
+      # since checkout keeps no credentials.
+      #
+      # verify-tag checks the signature on whatever tag object the ref points
+      # at, so two more checks bind that object to this release: its own "tag"
+      # header must name this tag, and it must resolve to the commit being
+      # built (the one placed on main above). Without them, a new ref pointing
+      # at an old release's signed tag object would pass and publish old code as
+      # a new version.
+      - name: Require a tag signed by a release signer
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=$auth" \
+            fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] \
+            || { echo "::error::$TAG is not an annotated, signed tag"; exit 1; }
+          signers="$RUNNER_TEMP/release-signers"
+          git show refs/remotes/origin/main:.github/release-signers > "$signers" \
+            || { echo "::error::main has no .github/release-signers"; exit 1; }
+          # git picks the verifier from the signature itself, not from gpg.format:
+          # OpenPGP's and X.509's are replaced with a program that always
+          # fails, so only an SSH signature is ever accepted.
+          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+            -c gpg.ssh.allowedSignersFile="$signers" verify-tag "$TAG" \
+            || { echo "::error::$TAG is not signed by a key in main's .github/release-signers"; exit 1; }
+          named="$(git cat-file tag "refs/tags/$TAG" | sed -n '/^$/q; s/^tag //p')"
+          [ "$named" = "$TAG" ] \
+            || { echo "::error::$TAG points at the signed tag object for '$named', not for $TAG"; exit 1; }
+          [ "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$COMMIT" ] \
+            || { echo "::error::$TAG does not resolve to the commit being built ($COMMIT)"; exit 1; }
+          echo "$TAG is signed by a release signer and names $COMMIT."
 
   # Build and test on every platform; uploads build-output. The same workflow
   # ci.yml runs on every push.
@@ -291,6 +338,8 @@ jobs:
     permissions:
       id-token: write     # build provenance attestation (signing)
       attestations: write # build provenance attestation (storage)
+    outputs:
+      sha256: ${{ steps.collect.outputs.sha256 }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -364,8 +413,11 @@ jobs:
 
       # Each module's jars (main, sources, javadoc), its POM, and the .asc
       # signature of every one of them: exactly the files the bundle holds,
-      # without its checksum files.
+      # without its checksum files. Their hash goes to the github job as a job
+      # output: an artifact can be replaced by any job of the same run, an output
+      # can't. (A list of every file's SHA-256, hashed.)
       - name: Collect the release files
+        id: collect
         run: |
           set -euo pipefail
           mkdir -p artifacts/release
@@ -376,12 +428,17 @@ jobs:
             sha256sum "$file" | cut -d' ' -f1 > "$file.sha256"
           done
           ls -l
+          find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/files"
+          echo "sha256=$(sha256sum < "$RUNNER_TEMP/files" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       # Signed, verifiable statement that these exact files (by SHA-256) were
       # built by this workflow, from this commit, in this repository. Made
       # before the upload to Central, so a version on Central always has its
-      # attestation. Verify one with:
-      #   gh attestation verify <file> --repo runsecure/hkdfguard-java
+      # attestation. Verify one with (--repo alone would accept an attestation
+      # made by any workflow of the repository, run from any branch):
+      #   gh attestation verify <file> --repo runsecure/hkdfguard-java \
+      #     --signer-workflow runsecure/hkdfguard-java/.github/workflows/release.yml \
+      #     --source-ref refs/tags/v<version>
       # Attestations need a public repository, or GitHub Enterprise Cloud for
       # a private one.
       - name: Attest build provenance
@@ -477,6 +534,19 @@ jobs:
         with:
           name: release-assets
           path: release-assets
+
+      - name: Check they are the files publish signed
+        env:
+          SIGNED: ${{ needs.publish.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/files"
+          cat "$RUNNER_TEMP/files"
+          if [[ -z "$SIGNED" || "$(sha256sum < "$RUNNER_TEMP/files" | cut -d' ' -f1)" != "$SIGNED" ]]; then
+            echo "::error::release-assets is not what the publish job uploaded."
+            exit 1
+          fi
 
       - name: Create GitHub Release
         env:

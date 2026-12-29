@@ -44,6 +44,12 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
         return create(protector, secretNames, null);
     }
 
+    @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return create(protector, secretNames,
+                HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).allowPartial(true).build().toBuilder().build());
+    }
+
     // A name without a key reads the default key, "value".
     @Override
     protected void setText(String name, String text) {
@@ -314,12 +320,12 @@ class HashiCorpVaultSecretPipelineWriterImplTest extends SecretPipelineWriterCon
                 HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("identity/kv").allowReservedMountSegments(true).build()));
         assertTrue(HashiCorpVaultPipelineOptions.builder().allowReservedMountSegments(true).build().toBuilder().build().allowReservedMountSegments());
         // Security review L-09: a KV version 1 name goes straight after the mount path, which may be a
-        // namespace ("admin"), so one starting with sys, auth or identity is refused unless allowed.
+        // namespace ("admin"), as may what follows it, so one with a segment sys, auth or identity is refused unless allowed.
         var v1 = HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).kvVersion(VaultKvVersion.V1).mountPath("admin");
-        for (var name : List.of("sys/policies/acl/x#value", "AUTH/token", "identity#name"))
+        for (var name : List.of("sys/policies/acl/x#value", "AUTH/token", "identity#name", "team/sys/policies/acl/x", "app/sys"))
             assertThrows(IllegalArgumentException.class, () -> create(protector, List.of("item", name), v1.build()), name);
-        create(protector, List.of("system/x#value", "app/sys"), v1.build()).close();
-        create(protector, List.of("sys/x#value"), v1.allowReservedMountSegments(true).build()).close();
+        create(protector, List.of("system/x#value", "app/system"), v1.build()).close();
+        create(protector, List.of("sys/x#value", "team/sys/x"), v1.allowReservedMountSegments(true).build()).close();
         create(protector, List.of("sys/x#value"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).mountPath("admin").build()).close();
         assertThrows(IllegalArgumentException.class,
                 () -> create(protector, List.of("item"), HashiCorpVaultPipelineOptions.builder().allowLoopbackHttp(true).timeout(Duration.ZERO).build()));

@@ -23,7 +23,8 @@ import java.util.function.ToIntFunction;
  * secret.
  * <ol>
  * <li><b>Location.</b> The system install, {@link #SYSTEM_DIRECTORY}, is used whenever it exists;
- * the per-user install, {@code ~/.hkdfguard/v1}, only when there is no system install. "~" is the
+ * the per-user install, {@code ~/.hkdfguard/v1}, only when there is no system install and the
+ * application opted in first ({@link #allowUserInstall}). "~" is the
  * effective user's home from the account database (getpwuid_r), never the user.home property,
  * which {@code -Duser.home} on the command line could point anywhere. Anything
  * running as the user can write to the user's home, so a per-user file must never be able to
@@ -64,7 +65,7 @@ import java.util.function.ToIntFunction;
  * </ol>
  * Any failed check throws; there is deliberately no other fallback and no override.
  * <p>
- * <b>What a per-user install does not give.</b> The current user owns a per-user install, so these
+ * <b>What a per-user install does not give</b>, and why it needs the opt-in. The current user owns a per-user install, so these
  * checks can't hold against other code running as that user: it can replace the file between a
  * check and the load (the last check narrows that to a swap it can't hide, short of changing the
  * clock, but does not make the checks and the load one operation), and it can change this process
@@ -122,6 +123,7 @@ final class MacOsNativeLibraryLoader {
     private static final int ENOENT = 2;
     private static final int ENOTDIR = 20;
 
+    private static boolean userInstallAllowed;
     private static MemorySegment handle;
     private static String loadedPath;
     private static String loadedVersion;
@@ -140,11 +142,28 @@ final class MacOsNativeLibraryLoader {
     }
 
     /**
+     * Lets {@link #load()} use the per-user install when there is no system one. Once the library is
+     * loaded, which install it came from is settled: a repeated call does nothing, and a first one is
+     * refused rather than looking as if it took effect.
+     *
+     * @throws IllegalStateException the library is already loaded, and this wasn't called before
+     */
+    static synchronized void allowUserInstall() {
+        if (userInstallAllowed)
+            return;
+        if (handle != null)
+            throw new IllegalStateException("The HkdfGuard native library is already loaded: call allowMacUserInstall() before the library is first used"
+                    + " (the first key opened, or process hardening).");
+        userInstallAllowed = true;
+    }
+
+    /**
      * Verifies and loads the installed library, once per process; later calls return the same
      * handle. A failure isn't cached, so a fixed installation is picked up on the next call.
      *
      * @throws NativeLibraryNotFoundException the library is installed at neither location
-     * @throws SecurityException              the installed file or its location failed verification
+     * @throws SecurityException              the installed file or its location failed verification, or only a
+     *                                        per-user install exists and {@link #allowUserInstall} wasn't called
      */
     static synchronized MemorySegment load() {
         if (handle != null)
@@ -152,7 +171,7 @@ final class MacOsNativeLibraryLoader {
 
         requireSupportedPlatform(CpuArchitecture.current(), System.getProperty("os.version", ""));
 
-        var choice = choosePath(MacOsNative::probe, MacOsNative.accountHomeDirectory());
+        var choice = choosePath(MacOsNative::probe, MacOsNative.accountHomeDirectory(), userInstallAllowed);
         List<Long> trustedOwners = choice.isSystem() ? List.of(0L) : List.of(0L, MacOsNative.effectiveUserId());
         // Every check below names the file by path, and so does dlopen: what the path named
         // before the first of them must be what it still names after the last.
@@ -294,14 +313,16 @@ final class MacOsNativeLibraryLoader {
     }
 
     /**
-     * The system install if it exists, otherwise the user install if that exists. "Exists" is
-     * decided by lstat, so that "can't look" is never mistaken for "not there".
+     * The system install if it exists, otherwise the user install if that exists and
+     * {@code allowUserInstall} is true. "Exists" is decided by lstat, so that "can't look" is never
+     * mistaken for "not there".
      *
      * @param probe lstat's result for a path: 0 if it exists, else the errno
      * @throws NativeLibraryNotFoundException neither exists
-     * @throws SecurityException              an install location could not be examined
+     * @throws SecurityException              an install location could not be examined, or only the user
+     *                                        install exists and it isn't allowed
      */
-    static PathChoice choosePath(ToIntFunction<String> probe, String homeDirectory) {
+    static PathChoice choosePath(ToIntFunction<String> probe, String homeDirectory, boolean allowUserInstall) {
         if (isPresent(systemPath(), probe, "system-wide"))
             return new PathChoice(systemPath(), true);
 
@@ -312,11 +333,17 @@ final class MacOsNativeLibraryLoader {
                     + "' (system-wide); it is never loaded from anywhere else.");
 
         var user = userPath(homeDirectory);
-        if (isPresent(user, probe, "per-user"))
+        if (isPresent(user, probe, "per-user")) {
+            if (!allowUserInstall)
+                throw new SecurityException("The HkdfGuard native library is installed only for this user, at '" + user
+                        + "', which is loaded only when the application opts in with HkdfGuardNative.allowMacUserInstall() before it first uses the library:"
+                        + " another process of this user could replace that library as it is loaded, so it is for developer machines. Install it system-wide, at '"
+                        + systemPath() + "', for production.");
             return new PathChoice(user, false);
+        }
 
         throw new NativeLibraryNotFoundException("The HkdfGuard native library is not installed. Install it at '" + systemPath()
-                + "' (system-wide) or '" + user + "' (this user); it is never loaded from anywhere else.");
+                + "' (system-wide), or - on a developer machine, with HkdfGuardNative.allowMacUserInstall() - at '" + user + "' (this user); it is never loaded from anywhere else.");
     }
 
     /**

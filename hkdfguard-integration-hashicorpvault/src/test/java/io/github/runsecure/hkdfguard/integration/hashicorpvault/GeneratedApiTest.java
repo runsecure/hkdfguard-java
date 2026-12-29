@@ -185,7 +185,8 @@ class GeneratedApiTest {
             var admin = VaultRequestOptions.builder().mountPath("admin").build();
             var secrets = t.client().secrets();
 
-            for (var path : List.of("sys/policies/acl/x", "/sys/policies/acl/x", "SYS/x", "auth/token/create", "identity", "identity/entity")) {
+            for (var path : List.of("sys/policies/acl/x", "/sys/policies/acl/x", "SYS/x", "auth/token/create", "identity", "identity/entity",
+                    "team/sys/policies/acl/x", "a/b/AUTH/token/create", "team//identity", "app/sys")) {
                 var e = assertThrows(IllegalArgumentException.class, () -> secrets.kvV1ReadAsync(path, admin), path);
                 assertTrue(e.getMessage().contains("Vault's own API"), e.getMessage());
                 assertThrows(IllegalArgumentException.class, () -> secrets.kvV1WriteAsync(path, Map.of("a", "b"), admin), path);
@@ -195,12 +196,12 @@ class GeneratedApiTest {
             assertTrue(t.vault().requests().isEmpty());
 
             await(secrets.kvV1ReadAsync("system/x", admin));
-            await(secrets.kvV1ReadAsync("app/sys", admin));
-            await(secrets.kvV1ReadAsync("sys/x", VaultRequestOptions.builder().mountPath("admin").allowReservedMountSegments(true).build()));
+            await(secrets.kvV1ReadAsync("app/system", admin));
+            await(secrets.kvV1ReadAsync("team/sys/x", VaultRequestOptions.builder().mountPath("admin").allowReservedMountSegments(true).build()));
             // KV version 2's path follows "data/": nothing to refuse.
             await(secrets.kvV2ReadAsync("sys/x", VaultRequestOptions.builder().mountPath("admin").build()));
 
-            assertEquals(List.of("/v1/admin/system%2Fx", "/v1/admin/app%2Fsys", "/v1/admin/sys%2Fx", "/v1/admin/data/sys%2Fx"),
+            assertEquals(List.of("/v1/admin/system%2Fx", "/v1/admin/app%2Fsystem", "/v1/admin/team%2Fsys%2Fx", "/v1/admin/data/sys%2Fx"),
                     t.vault().requests().stream().map(FakeVault.Received::pathAndQuery).toList());
         }
     }

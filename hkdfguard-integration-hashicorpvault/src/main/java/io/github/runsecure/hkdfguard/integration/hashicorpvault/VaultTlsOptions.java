@@ -4,6 +4,7 @@ import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -52,7 +53,7 @@ import javax.net.ssl.X509TrustManager;
  * cache - trusts Vault's to be signed by, and which it presents for the cert auth method
  * (https://developer.hashicorp.com/vault/docs/auth/cert) or a Vault requiring mutual TLS. All unset,
  * the JDK's default trust store decides. Immutable: build one with {@link #builder()}. Files are read
- * when the client is created.
+ * when the client is created, through {@link #fileReader()}, which must be set for any of them to be.
  * <p>
  * Certificates are PEM ("CERTIFICATE" blocks). A client key is a PEM "PRIVATE KEY" (PKCS#8),
  * "RSA PRIVATE KEY" (PKCS#1) or "EC PRIVATE KEY" (SEC1, with a named curve) - unencrypted, as
@@ -68,6 +69,9 @@ import javax.net.ssl.X509TrustManager;
 public final class VaultTlsOptions {
     private static final Pattern IPV4_LITERAL = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
     private static final String CLIENT_ALIAS = "vault-client";
+
+    /** The longest certificate, key or key store file read, in bytes. */
+    public static final int MAX_FILE_BYTES = 1024 * 1024;
 
     /**
      * The purpose to create the key store password protector with -
@@ -91,6 +95,9 @@ public final class VaultTlsOptions {
     private final String clientKeyStorePassword;
     private final String clientKeyStoreAlias;
     private final DataProtector passwordProtector;
+    private final VaultFileReader fileReader;
+    // The environment variables VaultClientOptions.fromEnvironment took the CA certificates from.
+    private final List<String> caFromEnvironment;
 
     private VaultTlsOptions(Builder builder) {
         serverCertificateFile = builder.serverCertificateFile;
@@ -108,6 +115,8 @@ public final class VaultTlsOptions {
         clientKeyStorePassword = builder.clientKeyStorePassword;
         clientKeyStoreAlias = builder.clientKeyStoreAlias;
         passwordProtector = builder.passwordProtector;
+        fileReader = builder.fileReader;
+        caFromEnvironment = builder.caFromEnvironment;
     }
 
     /** A builder holding the defaults: nothing set. */
@@ -132,7 +141,14 @@ public final class VaultTlsOptions {
                 .clientKeyStoreFile(clientKeyStoreFile)
                 .clientKeyStorePassword(clientKeyStorePassword)
                 .clientKeyStoreAlias(clientKeyStoreAlias)
-                .passwordProtector(passwordProtector);
+                .passwordProtector(passwordProtector)
+                .fileReader(fileReader)
+                .caFromEnvironment(caFromEnvironment);
+    }
+
+    /** The environment variables the CA certificates in use came from, to warn of; empty for none. */
+    List<String> caFromEnvironment() {
+        return serverCertificateFile == null && serverCertificatePem == null && serverCertificateDirectory == null ? List.of() : caFromEnvironment;
     }
 
     /**
@@ -254,7 +270,15 @@ public final class VaultTlsOptions {
         return passwordProtector;
     }
 
-    /** Whether nothing is set, so the JDK's defaults decide. */
+    /**
+     * Reads every file these options name, deciding whether it can be trusted; null, the default, when
+     * none is set, and naming a file is then refused as the client is created.
+     */
+    public VaultFileReader fileReader() {
+        return fileReader;
+    }
+
+    /** Whether no certificate, key or check is set, so the JDK's defaults decide. */
     public boolean isEmpty() {
         return serverCertificateFile == null && isEmpty(serverCertificatePem) && serverCertificateDirectory == null
                 && clientCertificateFile == null && isEmpty(clientCertificatePem)
@@ -266,7 +290,8 @@ public final class VaultTlsOptions {
     /**
      * An SSLContext trusting and presenting what these options say.
      *
-     * @throws IllegalArgumentException a certificate, key or key store can't be read; a client
+     * @throws IllegalArgumentException a certificate, key or key store can't be read, or is in a file
+     *                                  and no fileReader is set; a client
      *                                  certificate has no key or a key no certificate; a key store has
      *                                  no password, or one passwordProtector didn't protect; or a key
      *                                  store is combined with the PEM it replaces
@@ -483,8 +508,8 @@ public final class VaultTlsOptions {
     // holds is checked first (Pkcs12Protection), in the very bytes then loaded; they may hold a key
     // in the clear, so are zeroed. A Java key store, known by its first four bytes, always carries a
     // digest keyed by its password, which KeyStore checks.
-    private static KeyStore loadKeyStore(Path file, char[] password, String what) throws GeneralSecurityException, IOException {
-        var contents = Files.readAllBytes(file);
+    private KeyStore loadKeyStore(Path file, char[] password, String what) throws GeneralSecurityException, IOException {
+        var contents = readFile(file);
         try {
             var type = switch (contents.length < 4 ? 0 : ByteBuffer.wrap(contents).getInt()) {
                 case JKS_MAGIC -> "JKS";
@@ -663,13 +688,36 @@ public final class VaultTlsOptions {
         return -1;
     }
 
-    private static byte[] read(Path file) {
+    private byte[] read(Path file) {
         try {
-            return Files.readAllBytes(file);
+            return readFile(file);
         } catch (IOException e) {
             throw new IllegalArgumentException("Could not read '" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "': "
                     + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
+    }
+
+    // file's content through fileReader, whatever it fails with reported as an IOException.
+    private byte[] readFile(Path file) throws IOException {
+        if (fileReader == null)
+            throw new IllegalArgumentException("'" + LogText.quote(String.valueOf(file), LogText.MAX_QUOTED_PATH_LENGTH) + "' isn't read: whoever can"
+                    + " change it decides which server gets every token, or who the client is, so set VaultTlsOptions' fileReader to one that"
+                    + " checks who can - TrustedFile in hkdfguard-securefile - or, for a file already protected, VaultFileReader.unchecked().");
+        byte[] content;
+        try {
+            content = fileReader.read(file, MAX_FILE_BYTES);
+        } catch (RuntimeException e) {
+            // TrustedFile.readAsync(...).join() wraps its IOException.
+            var cause = FutureUtility.unwrap(e);
+            throw cause instanceof IOException io ? io : new IOException(cause.getMessage(), cause);
+        }
+        if (content == null)
+            throw new IOException("the file reader returned nothing");
+        if (content.length > MAX_FILE_BYTES) {
+            ArrayUtility.zeroMemory(content);
+            throw new IOException("the file is longer than " + MAX_FILE_BYTES + " bytes");
+        }
+        return content;
     }
 
     private static boolean isEmpty(byte[] bytes) {
@@ -1177,6 +1225,8 @@ public final class VaultTlsOptions {
         private String clientKeyStorePassword;
         private String clientKeyStoreAlias;
         private DataProtector passwordProtector;
+        private VaultFileReader fileReader;
+        private List<String> caFromEnvironment = List.of();
 
         private Builder() {
         }
@@ -1268,6 +1318,20 @@ public final class VaultTlsOptions {
         /** See {@link VaultTlsOptions#passwordProtector()}. */
         public Builder passwordProtector(DataProtector passwordProtector) {
             this.passwordProtector = passwordProtector;
+            return this;
+        }
+
+        /**
+         * See {@link VaultTlsOptions#fileReader()}: how to read every file named here, such as
+         * {@code (path, maxBytes) -> TrustedFile.readAsync(path, trust, maxBytes).join()}.
+         */
+        public Builder fileReader(VaultFileReader fileReader) {
+            this.fileReader = fileReader;
+            return this;
+        }
+
+        Builder caFromEnvironment(List<String> variables) {
+            this.caFromEnvironment = List.copyOf(variables);
             return this;
         }
 

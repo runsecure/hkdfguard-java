@@ -23,6 +23,10 @@
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-cache</artifactId>
     </dependency>
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-remote-common</artifactId>
+    </dependency>
 
     <!-- The application builds, configures and closes the SecretsManagerAsyncClient, and with it
          chooses the HTTP client it runs on (netty-nio-client, aws-crt-client, ...): both transports the SDK declares are excluded, so depending on

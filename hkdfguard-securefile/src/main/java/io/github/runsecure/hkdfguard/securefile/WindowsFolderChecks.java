@@ -52,14 +52,16 @@ final class WindowsFolderChecks {
 
     /**
      * @param folders       the drive root, then each folder down to the one to write into
+     * @param forCreating   the last folder is only where another will be made: held to the rules for one
+     *                      above the folder written into
      * @param user          the SID of the user writing
      * @param getAttributes a folder's own GetFileAttributesW value
      * @param accountName   the account a SID string maps to, or null
      * @throws AccessDeniedException someone else could change the folder, or swap it for another
      * @throws IOException           a folder could not be examined
      */
-    static void verifyPrivateFolder(List<String> folders, String user, SecurityReader getSecurity, ToIntFunction<String> getAttributes,
-                                    Function<String, String> accountName) throws IOException {
+    static void verifyPrivateFolder(List<String> folders, boolean forCreating, String user, SecurityReader getSecurity,
+                                    ToIntFunction<String> getAttributes, Function<String, String> accountName) throws IOException {
         var trusted = new ArrayList<>(WindowsAccessRules.ALWAYS_TRUSTED);
         trusted.add(user);
         trusted.add(OWNER_RIGHTS);
@@ -73,13 +75,15 @@ final class WindowsFolderChecks {
             if (i > 0 && (getAttributes.applyAsInt(folder) & WindowsSecurity.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
                 throw refused(path, "'" + folder + "' is a symbolic link, junction or other reparse point; write to the real folder");
 
-            var guarded = i == folders.size() - 1 ? WindowsAccessRules.GUARDED_RIGHTS
+            var guarded = i == folders.size() - 1 && !forCreating ? WindowsAccessRules.GUARDED_RIGHTS
                     : i == 0 ? WindowsAccessRules.GUARDED_ROOT_RIGHTS : WindowsAccessRules.GUARDED_PARENT_RIGHTS;
             var violation = WindowsAccessRules.findViolation(security, guarded, trusted);
             if (violation != null)
                 throw refused(path, WindowsKeyFileChecks.describe(violation, folder, OWNERS, accountName));
         }
 
+        if (forCreating)
+            return;
         trusted.add(CREATOR_OWNER);
         var violation = WindowsAccessRules.findViolation(onlyInherited(security), WindowsAccessRules.GUARDED_RIGHTS, trusted);
         if (violation != null)

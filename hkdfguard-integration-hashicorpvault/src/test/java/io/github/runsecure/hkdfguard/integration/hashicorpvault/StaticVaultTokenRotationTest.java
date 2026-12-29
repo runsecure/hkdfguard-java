@@ -95,7 +95,7 @@ class StaticVaultTokenRotationTest {
 
         assertEquals(before, token.toString());
         var e = assertThrows(IllegalStateException.class, () -> decrypt(token));
-        assertTrue(e.getMessage().contains("isn't protected by the token protector"), e.getMessage());
+        assertTrue(e.getMessage().contains("isn't protected by that protector"), e.getMessage());
     }
 
     @Test
@@ -110,7 +110,7 @@ class StaticVaultTokenRotationTest {
 
     @Test
     void fromEnvironment_WithTheRing_KeepsVaultTokenDecrypting() {
-        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_TOKEN", "hvs.from-env")::get, protector, ring, false);
+        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_TOKEN", "hvs.from-env")::get, protector, ring, false, false);
 
         rotateAndRetire();
 

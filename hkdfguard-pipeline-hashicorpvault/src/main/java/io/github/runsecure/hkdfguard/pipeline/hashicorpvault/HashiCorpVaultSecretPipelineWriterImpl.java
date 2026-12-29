@@ -126,8 +126,8 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      *                                  path (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case, or (KV version 1, without
-     *                                  allowReservedMountSegments) one starting sys, auth or
-     *                                  identity; or the options are invalid: a mount path,
+     *                                  allowReservedMountSegments) one with a segment sys, auth
+     *                                  or identity; or the options are invalid: a mount path,
      *                                  default key or namespace that isn't one, a timeout that isn't
      *                                  positive, a retry count or delay out of range, an HttpClient
      *                                  that follows redirects without allowRedirects, or TLS options
@@ -137,7 +137,8 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      */
     public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineDataProtector protector,
             List<String> secretNames, HashiCorpVaultPipelineOptions options) {
-        super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey());
+        super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey(),
+                orDefaults(options).allowPartial());
         this.tokenSource = Objects.requireNonNull(tokenSource, "tokenSource");
         options = orDefaults(options);
         var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
@@ -161,7 +162,7 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
             this.envelopePath = dataPath;
         }
         // A KV version 1 name goes straight after the mount path; if that is really a namespace, a
-        // name starting sys, auth or identity reads the namespace's own API.
+        // name with a segment sys, auth or identity can read the namespace's own API.
         if (options.kvVersion() != VaultKvVersion.V2) {
             for (var secretName : secretNames) {
                 var separator = secretName.indexOf(KEY_SEPARATOR);

@@ -40,14 +40,14 @@ class JvmDebugChannelsTest {
     @Test
     void open_ReportsAJmxConnector_EvenWithAttachOff() {
         var jvm = new JvmDebugChannels.Jvm(List.of("-Dcom.sun.management.jmxremote.port=9010"), "true", List.of(),
-                List.of("com.sun.management.jmxremote.port"));
+                List.of("com.sun.management.jmxremote.port"), false);
 
         assertEquals(List.of(JvmDebugChannels.JMX), JvmDebugChannels.open(jvm));
     }
 
     @Test
     void open_ReportsAllThree_InOrder() {
-        var jvm = new JvmDebugChannels.Jvm(List.of("-agentlib:jdwp"), "false", List.of(), List.of("com.sun.management.jmxremote"));
+        var jvm = new JvmDebugChannels.Jvm(List.of("-agentlib:jdwp"), "false", List.of(), List.of("com.sun.management.jmxremote"), false);
 
         assertEquals(List.of(JvmDebugChannels.ATTACH_API, JvmDebugChannels.JDWP, JvmDebugChannels.JMX), JvmDebugChannels.open(jvm));
     }
@@ -111,9 +111,21 @@ class JvmDebugChannelsTest {
     }
 
     @Test
+    void writesCrashDump_IsOnlyForWindows_WhereADesktopEditionNeedsTheOptionGiven() {
+        assertTrue(JvmDebugChannels.writesCrashDump("Windows Server 2022", "true", true));
+        assertTrue(JvmDebugChannels.writesCrashDump("Windows Server 2022", "true", false));
+        assertTrue(JvmDebugChannels.writesCrashDump("Windows 11", "true", false));
+        assertFalse(JvmDebugChannels.writesCrashDump("Windows 11", "true", true));
+        assertFalse(JvmDebugChannels.writesCrashDump("Windows Server 2022", "false", false));
+        assertFalse(JvmDebugChannels.writesCrashDump("Windows Server 2022", null, false));
+        assertFalse(JvmDebugChannels.writesCrashDump("Linux", "true", false));
+        assertFalse(JvmDebugChannels.writesCrashDump("Mac OS X", "true", true));
+    }
+
+    @Test
     void heapDumpFlags_AreTheCommandLineOptions() {
         assertEquals(List.of("-XX:+HeapDumpOnOutOfMemoryError", "-XX:+HeapDumpBeforeFullGC"), JvmDebugChannels.heapDumpFlags(
-                new JvmDebugChannels.Jvm(List.of(), "true", List.of("HeapDumpOnOutOfMemoryError", "HeapDumpBeforeFullGC"), List.of())));
+                new JvmDebugChannels.Jvm(List.of(), "true", List.of("HeapDumpOnOutOfMemoryError", "HeapDumpBeforeFullGC"), List.of(), false)));
         assertEquals(List.of(), JvmDebugChannels.heapDumpFlags(new JvmDebugChannels.Jvm(List.of(), "true")));
     }
 

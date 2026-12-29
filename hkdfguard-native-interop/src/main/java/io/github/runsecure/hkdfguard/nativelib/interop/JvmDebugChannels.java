@@ -1,6 +1,7 @@
 package io.github.runsecure.hkdfguard.nativelib.interop;
 
 import com.sun.management.HotSpotDiagnosticMXBean;
+import com.sun.management.VMOption;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,8 +28,9 @@ import java.util.function.Function;
  * which runs code. Any such property counts: the check fails closed. A connector the application
  * starts itself (JMXConnectorServerFactory) can't be seen from here.</li>
  * </ul>
- * The {@linkplain #HEAP_DUMP_OPTIONS heap-dump options} are reported apart from these: they are no
- * way in, but write the heap to a file.
+ * The {@linkplain #HEAP_DUMP_OPTIONS heap-dump options}, and on Windows the JVM's own crash dump
+ * ({@link #CRASH_DUMP_OPTION}), are reported apart from these: they are no way in, but write the
+ * heap to a file.
  */
 final class JvmDebugChannels {
     static final String ATTACH_API = "the Attach API (jcmd, jstack, jmap, profilers, dynamically loaded agents) is enabled: "
@@ -47,31 +49,54 @@ final class JvmDebugChannels {
      */
     static final List<String> HEAP_DUMP_OPTIONS = List.of("HeapDumpOnOutOfMemoryError", "HeapDumpBeforeFullGC", "HeapDumpAfterFullGC");
 
+    /**
+     * The HotSpot option that makes the JVM write a dump of its memory when it crashes. On Windows it
+     * writes that file itself (MiniDumpWriteDump), so the native hardening's crash-report flags don't
+     * reach it. On Linux and macOS it only aborts, and the core file limit the hardening sets to zero
+     * keeps the core from being written.
+     */
+    static final String CRASH_DUMP_OPTION = "CreateCoredumpOnCrash";
+
     private JvmDebugChannels() {
     }
 
     /**
      * What the JVM was started with: its input arguments, the value of DisableAttachMechanism (null
      * where the JVM doesn't report it), those of the {@link #HEAP_DUMP_OPTIONS} that are on, and the
-     * names of the system properties that configure its JMX management agent ({@link #isJmxProperty}).
+     * names of the system properties that configure its JMX management agent ({@link #isJmxProperty}),
+     * and whether it writes a dump of its own when it crashes ({@link #writesCrashDump}).
      */
-    record Jvm(List<String> inputArguments, String disableAttachMechanism, List<String> heapDumpOptions, List<String> jmxProperties) {
+    record Jvm(List<String> inputArguments, String disableAttachMechanism, List<String> heapDumpOptions, List<String> jmxProperties,
+               boolean writesCrashDump) {
         Jvm {
             inputArguments = List.copyOf(inputArguments);
             heapDumpOptions = List.copyOf(heapDumpOptions);
             jmxProperties = List.copyOf(jmxProperties);
         }
 
-        /** A JVM with no heap-dump option on and no JMX connector. */
+        /** A JVM with no heap-dump option on, no JMX connector and no crash dump. */
         Jvm(List<String> inputArguments, String disableAttachMechanism) {
-            this(inputArguments, disableAttachMechanism, List.of(), List.of());
+            this(inputArguments, disableAttachMechanism, List.of(), List.of(), false);
         }
     }
 
     /** This JVM. */
     static Jvm current() {
         return new Jvm(ManagementFactory.getRuntimeMXBean().getInputArguments(),
-                vmOption("DisableAttachMechanism"), heapDumpOptions(JvmDebugChannels::vmOption), jmxProperties(System.getProperties()));
+                vmOption("DisableAttachMechanism"), heapDumpOptions(JvmDebugChannels::vmOption), jmxProperties(System.getProperties()),
+                writesCrashDump(System.getProperty("os.name", ""), vmOption(CRASH_DUMP_OPTION), isDefault(CRASH_DUMP_OPTION)));
+    }
+
+    /**
+     * Whether a JVM on {@code osName} writes a dump of its memory when it crashes: on Windows, with
+     * {@link #CRASH_DUMP_OPTION} on. It is on by default, but a desktop edition of Windows ignores the
+     * default and writes one only if the option was given.
+     *
+     * @param option    the option's value, or null where the JVM doesn't report it
+     * @param isDefault whether nothing set it
+     */
+    static boolean writesCrashDump(String osName, String option, boolean isDefault) {
+        return osName.startsWith("Windows") && "true".equals(option) && (!isDefault || osName.contains("Server"));
     }
 
     /** Those of the {@link #HEAP_DUMP_OPTIONS} that {@code vmOption} reports as true, in that order. */
@@ -155,6 +180,16 @@ final class JvmDebugChannels {
             return true;
         var next = argument.charAt(name.length());
         return next == '=' || next == ':';
+    }
+
+    /** Whether nothing set a HotSpot option; false if this JVM doesn't report it. */
+    private static boolean isDefault(String name) {
+        try {
+            var diagnostics = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+            return diagnostics != null && diagnostics.getVMOption(name).getOrigin() == VMOption.Origin.DEFAULT;
+        } catch (IllegalArgumentException | UnsupportedOperationException | SecurityException e) {
+            return false;
+        }
     }
 
     /** The value of a HotSpot option, or null if this JVM doesn't report it. */

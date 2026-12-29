@@ -12,6 +12,9 @@ import javax.crypto.spec.SecretKeySpec;
 final class AeadKeys {
     static final int KEY_LENGTH = 32;
 
+    /** The JDK's own provider, asked for by name so that no other one is ever handed a key. */
+    static final String JCE_PROVIDER = "SunJCE";
+
     private static final byte[] LABEL = "hkdfguard-aead-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte CHACHA_CONTEXT = 0x02;
 
@@ -52,12 +55,12 @@ final class AeadKeys {
 
         var keySpec = new SecretKeySpec(dek, "HmacSHA256");
         try {
-            var mac = Mac.getInstance("HmacSHA256");
+            var mac = Mac.getInstance("HmacSHA256", JCE_PROVIDER);
             mac.init(keySpec);
             mac.update(chaCha20Poly1305KdfInput());
             mac.doFinal(destination, 0);
         } catch (GeneralSecurityException e) {
-            throw new UnsupportedOperationException("HmacSHA256 is not available in this Java runtime.", e);
+            throw new UnsupportedOperationException("HmacSHA256 is not available from this Java runtime's " + JCE_PROVIDER + " provider.", e);
         }
         // keySpec's copy of the DEK can't be wiped: no supported JDK implements
         // SecretKeySpec.destroy(). It is left to the garbage collector.

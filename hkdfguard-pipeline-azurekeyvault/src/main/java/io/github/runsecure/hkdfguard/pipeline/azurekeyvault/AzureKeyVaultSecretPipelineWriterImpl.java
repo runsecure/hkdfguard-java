@@ -68,6 +68,14 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
     private final SecretClient client;
 
     /**
+     * As {@link #AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder, PipelineDataProtector, List, boolean)}, refusing to
+     * write what a pull found when it reported secrets missing.
+     */
+    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames) {
+        this(builder, protector, secretNames, false);
+    }
+
+    /**
      * A writer over the vault {@code builder} is set up for. No call is made until a pull.
      * <p>
      * The application configures the builder: the vault URL, the credential, and as it needs the
@@ -95,6 +103,8 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
      * @param secretNames the secrets to pull, each a secret name with the key to read after '#' if
      *                    any. Copied: a later change to the list isn't seen.
+     * @param allowPartial whether what a pull found may be written when it reported secrets missing;
+     *                    a host given an incomplete set runs with some of its secrets missing
      * @throws NullPointerException     builder, protector or secretNames is null
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name Key Vault can't
      *                                  hold (with a key), one whose file name isn't one
@@ -104,8 +114,9 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
      *                                  a query or a fragment
      * @throws IllegalStateException    the builder has no vault URL or credential
      */
-    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames) {
-        super(protector, secretNames, AzureKeyVaultSecretPipelineWriterImpl::isValidSecretName);
+    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames,
+            boolean allowPartial) {
+        super(protector, secretNames, AzureKeyVaultSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         Objects.requireNonNull(builder, "builder");
 
         client = builder.pipeline(null)

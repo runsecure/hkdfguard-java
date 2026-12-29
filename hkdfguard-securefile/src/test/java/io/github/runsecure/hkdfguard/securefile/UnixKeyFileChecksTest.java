@@ -363,7 +363,7 @@ class UnixKeyFileChecksTest {
     }
 
     private static void verifyFolder(FileSystem fs, String folder) throws IOException {
-        UnixKeyFileChecks.verifyPrivateFolder(folder, APP, fs.entries::get, fs.links::get);
+        UnixKeyFileChecks.verifyPrivateFolder(folder, false, APP, fs.entries::get, fs.links::get);
     }
 
     private static void assertNotPrivate(FileSystem fs, String folder, String why) {
@@ -403,6 +403,18 @@ class UnixKeyFileChecksTest {
     void aLinkedFolder_IsNotPrivate_NorOneThroughAnothersLink() {
         assertNotPrivate(writerFiles().link("/home/app/link", "/home/app/out", APP), "/home/app/link", "symbolic link");
         assertNotPrivate(writerFiles().link("/tmp/link", "/home/app", DEPLOYER), "/tmp/link/out", "uid " + DEPLOYER);
+    }
+
+    // Where a new folder will be made: what may be above a private folder, and nothing else.
+    @Test
+    void aFolderToCreateIn_MayBeWhatIsAllowedAboveAPrivateOne() throws IOException {
+        var fs = writerFiles().link("/work", "/home/app").link("/tmp/planted", "/home/app", DEPLOYER)
+                .dir("/shared", ROOT, 0777, ROOT).dir("/theirs", DEPLOYER, MODE_755, DEPLOYER);
+        for (var folder : List.of("/home/app", "/home", "/tmp", "/work"))
+            UnixKeyFileChecks.verifyPrivateFolder(folder, true, APP, fs.entries::get, fs.links::get);
+        for (var folder : List.of("/tmp/planted", "/shared", "/theirs"))
+            assertThrows(AccessDeniedException.class,
+                    () -> UnixKeyFileChecks.verifyPrivateFolder(folder, true, APP, fs.entries::get, fs.links::get), folder);
     }
 
     @Test

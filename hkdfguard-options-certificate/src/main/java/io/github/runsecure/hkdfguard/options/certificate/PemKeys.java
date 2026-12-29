@@ -45,16 +45,16 @@ final class PemKeys {
     private static final String PLAIN = "PRIVATE KEY";
     private static final String PBES2_OID = "1.2.840.113549.1.5.13";
 
-    /** The most PBKDF2 iterations accepted: far above what OpenSSL (2048) and .NET write. */
+    /** The most PBKDF2 iterations accepted: far above what OpenSSL (2,048) and .NET write. */
     static final int MAX_ITERATIONS = 10_000_000;
 
     /**
-     * The fewest PBKDF2 iterations accepted: what OpenSSL writes unless told otherwise, the lowest
-     * count a mainstream tool produces. It refuses a file weakened on purpose; it is not a count
+     * The fewest PBKDF2 iterations accepted: what Windows and .NET write when they export a .pfx, the
+     * lowest count a mainstream tool produces (OpenSSL's default is 2,048). It refuses a file weakened on purpose; it is not a count
      * that makes a guessable password safe - use a long random one, or more iterations
      * (openssl's -iter).
      */
-    static final int MIN_ITERATIONS = 2_048;
+    static final int MIN_ITERATIONS = 2_000;
 
     /** The shortest PBKDF2 salt accepted, in bytes: what OpenSSL writes, and the least RFC 8018 recommends. */
     static final int MIN_SALT_LENGTH = 8;

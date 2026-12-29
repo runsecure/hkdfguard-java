@@ -4,16 +4,20 @@ import io.github.runsecure.hkdfguard.platform.unix.UnixFiles;
 import io.github.runsecure.hkdfguard.platform.windows.WindowsSecurity;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Locale;
 
-/** Checks a folder files are about to be written into. */
+/** Checks, or makes, a folder files are about to be written into. */
 public final class SecureFileSystem {
     private SecureFileSystem() {
     }
@@ -43,15 +47,79 @@ public final class SecureFileSystem {
      * @throws UnsupportedOperationException macOS on an Intel processor
      */
     public static void verifyPrivateFolder(Path folder) throws IOException {
-        var full = folder.toAbsolutePath().normalize();
-        if (!System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+        verify(fullPath(folder), false);
+    }
+
+    /**
+     * Creates {@code folder}, and any folder above it that is missing, then checks it as
+     * {@link #verifyPrivateFolder} does; one that exists is only checked. What is there already is checked
+     * before anything is created in it: the lowest existing folder, and every one above it, must be one
+     * nobody else could swap for another or plant a link in, so that a refusal leaves nothing behind and
+     * nothing is made where somebody else's link points. Each new folder is checked before the next is made
+     * inside it.
+     * <p>
+     * On Linux and macOS a new folder's permissions are 0755 less what the umask takes away; on Windows it
+     * inherits those of the folder it is in.
+     *
+     * @param folder as for {@link #verifyPrivateFolder}
+     * @throws AccessDeniedException as {@link #verifyPrivateFolder}, for the folder or an existing one above it
+     * @throws IOException           a folder could not be examined or created
+     * @throws NullPointerException     folder is null
+     * @throws IllegalArgumentException on Linux and macOS, folder holds {@code ..}
+     */
+    public static void createPrivateFolder(Path folder) throws IOException {
+        var full = fullPath(folder);
+        var missing = new ArrayDeque<Path>();
+        var existing = full;
+        // A link counts as there whatever it points to: the check decides about it, not what creating does.
+        while (!Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            missing.push(existing);
+            existing = existing.getParent();
+            if (existing == null)
+                throw new NoSuchFileException(full.toString());
+        }
+
+        if (!missing.isEmpty())
+            verify(existing, true);
+        // Asked for as 0755, which the umask can only narrow: one that leaves the group's write permission
+        // (002) would otherwise have the check refuse the folder just created.
+        var asked = full.getFileSystem().supportedFileAttributeViews().contains("posix")
+                ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))}
+                : new FileAttribute<?>[0];
+        for (var item : missing) {
+            try {
+                Files.createDirectory(item, asked);
+            } catch (FileAlreadyExistsException e) {
+                // Made in the meantime, perhaps by another run of this user's: checked like any other.
+            }
+            verify(item, false);
+        }
+        if (missing.isEmpty())
+            verify(full, false);
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
+    }
+
+    private static Path fullPath(Path folder) {
+        if (!isWindows()) {
             // normalize removes ".." as text; the system resolves it after following links. (Windows removes it as text too.)
             for (var name : folder) {
                 if (name.toString().equals(".."))
                     throw new IllegalArgumentException("'" + folder + "' holds '..', which the system resolves only after following symbolic links,"
                             + " so the folder checked might not be the one written to. Pass the full path, and write to that same path.");
             }
-            UnixKeyFileChecks.verifyPrivateFolder(full.toString(), UnixFiles.effectiveUserId(), UnixFiles::statusOrNull, UnixFiles::readLink);
+        }
+        return folder.toAbsolutePath().normalize();
+    }
+
+    // forCreating: full is only where a new folder will be made, so it is held to the rules for a folder
+    // above the one written into, which others may create in (/tmp, a Windows drive's root).
+    private static void verify(Path full, boolean forCreating) throws IOException {
+        if (!isWindows()) {
+            UnixKeyFileChecks.verifyPrivateFolder(full.toString(), forCreating, UnixFiles.effectiveUserId(), UnixFiles::statusOrNull,
+                    UnixFiles::readLink);
             return;
         }
 
@@ -66,7 +134,7 @@ public final class SecureFileSystem {
         var folders = new ArrayList<String>();
         for (var item = full; item != null; item = item.getParent())
             folders.addFirst(item.toString());
-        WindowsFolderChecks.verifyPrivateFolder(folders, WindowsSecurity.currentUserSid(),
+        WindowsFolderChecks.verifyPrivateFolder(folders, forCreating, WindowsSecurity.currentUserSid(),
                 item -> WindowsSecurity.securityDescriptorOf(WindowsFolderChecks.extendedLength(item)),
                 item -> WindowsSecurity.fileAttributes(WindowsFolderChecks.extendedLength(item)), WindowsSecurity::accountName);
     }

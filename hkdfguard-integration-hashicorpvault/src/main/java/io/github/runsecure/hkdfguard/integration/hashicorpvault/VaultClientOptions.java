@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
@@ -191,16 +192,17 @@ public final class VaultClientOptions {
      * <li>VAULT_NAMESPACE - {@link #namespace()}</li>
      * <li>VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
      * VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - {@link #tls()}. VAULT_SKIP_VERIFY turning
-     * verification off is refused here: unlike vault-client-go, a variable alone never turns off the
-     * check that the server is Vault. For development,
-     * {@link #fromEnvironment(DataProtector, KeyRing, boolean)} can allow it.</li>
+     * verification off, and VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH, are refused here: unlike
+     * vault-client-go, a variable alone never decides which server is trusted to be Vault.
+     * {@link #fromEnvironment(DataProtector, KeyRing, boolean, boolean)} can allow each. The files
+     * named are read only once {@link #tls()} is given a {@link VaultTlsOptions#fileReader()}.</li>
      * <li>VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - {@link #retry()}</li>
      * </ul>
      *
      * @param tokenProtector the protector the client will be given, to protect VAULT_TOKEN with;
      *                       null to ignore VAULT_TOKEN
-     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
-     *                                  VAULT_SKIP_VERIFY is true
+     * @throws IllegalArgumentException a variable is set to a value that isn't one,
+     *                                  VAULT_SKIP_VERIFY is true, or a CA variable is set
      */
     public static VaultClientOptions fromEnvironment(DataProtector tokenProtector) {
         return fromEnvironment(System::getenv, tokenProtector);
@@ -216,35 +218,41 @@ public final class VaultClientOptions {
      *                       ignore VAULT_TOKEN
      * @param keyRing        the ring tokenProtector is on
      * @throws NullPointerException     keyRing is null
-     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
-     *                                  VAULT_SKIP_VERIFY is true
+     * @throws IllegalArgumentException a variable is set to a value that isn't one,
+     *                                  VAULT_SKIP_VERIFY is true, or a CA variable is set
      */
     public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing) {
-        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"), false);
+        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"), false, false);
     }
 
     /**
      * {@link #fromEnvironment(DataProtector, KeyRing)}, saying whether VAULT_SKIP_VERIFY may turn TLS
-     * certificate verification off.
+     * certificate verification off, and whether VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH may
+     * replace the CAs Vault's certificate must chain to. Either lets whoever sets a variable choose which
+     * server gets every token, so each that is used is logged as a warning.
      *
      * @param tokenProtector               the protector the client will be given; null to ignore VAULT_TOKEN
      * @param keyRing                      the ring tokenProtector is on, to keep VAULT_TOKEN encrypted
      *                                     under its current key; null to protect it once
      * @param allowInsecureFromEnvironment true to let VAULT_SKIP_VERIFY turn verification off - for
      *                                     development only
-     * @throws IllegalArgumentException a variable is set to a value that isn't one, or
-     *                                  VAULT_SKIP_VERIFY is true without allowInsecureFromEnvironment
+     * @param allowCaFromEnvironment       true to let VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH
+     *                                     replace the trusted CAs
+     * @throws IllegalArgumentException a variable is set to a value that isn't one, VAULT_SKIP_VERIFY is
+     *                                  true without allowInsecureFromEnvironment, or a CA variable is
+     *                                  set without allowCaFromEnvironment
      */
-    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing, boolean allowInsecureFromEnvironment) {
-        return fromEnvironment(System::getenv, tokenProtector, keyRing, allowInsecureFromEnvironment);
+    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing, boolean allowInsecureFromEnvironment,
+                                                     boolean allowCaFromEnvironment) {
+        return fromEnvironment(System::getenv, tokenProtector, keyRing, allowInsecureFromEnvironment, allowCaFromEnvironment);
     }
 
     static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector) {
-        return fromEnvironment(variable, tokenProtector, null, false);
+        return fromEnvironment(variable, tokenProtector, null, false, false);
     }
 
     static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector, KeyRing keyRing,
-                                              boolean allowInsecureFromEnvironment) {
+                                              boolean allowInsecureFromEnvironment, boolean allowCaFromEnvironment) {
         var options = builder();
 
         // Later variables win, as in vault-client-go.
@@ -286,6 +294,17 @@ public final class VaultClientOptions {
                         + " only with fromEnvironment's allowInsecureFromEnvironment parameter - for development only. Unset it, or set it to false.");
             tls.insecureSkipVerify(insecure);
         }
+        var caVariables = new ArrayList<String>();
+        for (var name : new String[] {"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH"}) {
+            if (value(variable, name) == null)
+                continue;
+            if (!allowCaFromEnvironment)
+                throw new IllegalArgumentException(name + " replaces the certificate authorities Vault's certificate must come from, and is taken from"
+                        + " the environment only with fromEnvironment's allowCaFromEnvironment parameter: whoever sets it chooses which server gets"
+                        + " every token. Unset it, or set the CA in code.");
+            caVariables.add(name);
+        }
+        tls.caFromEnvironment(caVariables);
         var caCert = value(variable, "VAULT_CACERT");
         if (caCert != null)
             tls.serverCertificateFile(Path.of(caCert));

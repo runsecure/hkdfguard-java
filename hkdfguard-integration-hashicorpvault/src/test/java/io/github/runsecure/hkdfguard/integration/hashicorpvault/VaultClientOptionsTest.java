@@ -178,7 +178,7 @@ class VaultClientOptionsTest {
     @CsvSource({"1,true", "t,true", "T,true", "TRUE,true", "true,true", "True,true",
         "0,false", "f,false", "F,false", "FALSE,false", "false,false", "False,false"})
     void fromEnvironment_ReadsBooleansAsGoDoes(String value, boolean expected) {
-        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", value)::get, null, null, true);
+        var options = VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", value)::get, null, null, true, false);
         assertEquals(expected, options.tls().insecureSkipVerify());
     }
 
@@ -190,8 +190,22 @@ class VaultClientOptionsTest {
 
         assertTrue(refused.getMessage().contains("VAULT_SKIP_VERIFY"), refused.getMessage());
         assertTrue(refused.getMessage().contains("allowInsecureFromEnvironment"), refused.getMessage());
-        assertTrue(VaultClientOptions.fromEnvironment(variables::get, null, null, true).tls().insecureSkipVerify());
+        assertTrue(VaultClientOptions.fromEnvironment(variables::get, null, null, true, false).tls().insecureSkipVerify());
         assertFalse(VaultClientOptions.fromEnvironment(Map.of("VAULT_SKIP_VERIFY", "false")::get, null).tls().insecureSkipVerify());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH"})
+    void fromEnvironment_ReplacesTheTrustedCas_OnlyWhenTheCallerAllowsIt(String name) {
+        var variables = Map.of(name, "planted");
+
+        var refused = assertThrows(IllegalArgumentException.class, () -> VaultClientOptions.fromEnvironment(variables::get, null, null, true, false));
+
+        assertTrue(refused.getMessage().startsWith(name + " "), refused.getMessage());
+        assertTrue(refused.getMessage().contains("allowCaFromEnvironment"), refused.getMessage());
+        assertFalse(refused.getMessage().contains("planted"), refused.getMessage());
+        assertFalse(VaultClientOptions.fromEnvironment(variables::get, null, null, false, true).tls().isEmpty());
+        assertTrue(VaultClientOptions.fromEnvironment(Map.of(name, "")::get, null).tls().isEmpty());
     }
 
     @Test
@@ -217,7 +231,7 @@ class VaultClientOptionsTest {
         variables.put("VAULT_RETRY_WAIT_MAX", "2s");
         variables.put("VAULT_MAX_RETRIES", "7");
 
-        var options = VaultClientOptions.fromEnvironment(variables::get, protector);
+        var options = VaultClientOptions.fromEnvironment(variables::get, protector, null, false, true);
 
         assertEquals(URI.create("https://agent.example.com:8100"), options.address());
         assertEquals(Duration.ofSeconds(90), options.requestTimeout());
@@ -259,7 +273,7 @@ class VaultClientOptionsTest {
                 : System.getenv("VAULT_ADDR") != null && !System.getenv("VAULT_ADDR").isEmpty() ? System.getenv("VAULT_ADDR") : null;
         assertEquals(address == null ? VaultClientOptions.DEFAULT_ADDRESS : URI.create(address), options.address());
         assertNull(options.token());
-        assertEquals(options.address(), VaultClientOptions.fromEnvironment(null, null, true).address());
+        assertEquals(options.address(), VaultClientOptions.fromEnvironment(null, null, true, true).address());
     }
 
     @ParameterizedTest

@@ -30,6 +30,7 @@ import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.event.Level;
 import software.amazon.awssdk.core.exception.SdkClientException;
@@ -108,6 +109,27 @@ class AwsSecretsManagerSecretCacheImplTest {
 
         assertEquals(List.of("prod/Db-Password"), List.copyOf(aws.gets));
         assertTrue(aws.unexpectedOperations.isEmpty());
+    }
+
+    // The endpoint as endpointOverride sets it. http is for a local stand-in only, by its IP address:
+    // where "localhost" goes is decided by whatever resolves names.
+    @ParameterizedTest
+    @CsvSource({"http://secretsmanager.example.com,false", "http://localhost:4566,false", "http://10.0.0.5:4566,false",
+            "http://127.0.0.1:4566,true", "https://secretsmanager.example.com,true"})
+    void anUnencryptedEndpoint_IsRefusedBeforeAnythingIsSent_UnlessLoopback(String endpoint, boolean allowed) {
+        aws.setString("item", "s3cret");
+        try (var remote = SecretsManagerAsyncClient.builder().region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .credentialsProvider(software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider.create()).httpClient(aws)
+                .endpointOverride(java.net.URI.create(endpoint)).build()) {
+            var reader = new AwsSecretsManagerSecretCacheImpl(remote, ring, null);
+            if (allowed) {
+                assertEquals("s3cret", decryptString(reader, "item"));
+            } else {
+                var e = assertThrows(IllegalStateException.class, () -> reader.decrypt("item", new byte[16]));
+                assertTrue(e.getMessage().contains("unencrypted"), e.getMessage());
+                assertTrue(aws.gets.isEmpty());
+            }
+        }
     }
 
     @Test

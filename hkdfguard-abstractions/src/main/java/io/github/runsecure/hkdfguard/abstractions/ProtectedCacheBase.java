@@ -83,7 +83,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
      */
     public static byte[] aadFor(String name) {
         Objects.requireNonNull(name, "name");
-        var nameBytes = Utf8Utility.encodeStrict(name);
+        var nameBytes = Utf8Utility.encode(name);
         var prefix = AAD_PREFIX.getBytes(StandardCharsets.US_ASCII);
 
         var aad = new byte[prefix.length + nameBytes.length];

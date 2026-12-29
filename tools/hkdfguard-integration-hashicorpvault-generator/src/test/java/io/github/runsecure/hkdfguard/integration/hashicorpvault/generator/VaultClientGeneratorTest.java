@@ -617,7 +617,7 @@ class VaultClientGeneratorTest {
                 """, ""), null).get(P + "SecretsApi.java");
 
         // Straight under /v1, where sys, auth and identity are: the mount path is checked, and so is
-        // the first segment of a path straight after it (a namespace "admin", then "sys/...").
+        // every segment of a path straight after it (a namespace "admin", then "sys/...").
         assertContains("\"/v1/\" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" "
                 + "+ VaultClient.escapeSecretPath(path, options);", secrets);
         // What a list lists may be "", the root.

@@ -51,7 +51,7 @@ public final class ProtectedConfigurationPurpose {
      */
     public static byte[] aadFor(CharSequence configurationKey) {
         requireKey(configurationKey);
-        return Utf8Utility.encodeStrict(CharBuffer.wrap(purposeChars(configurationKey)));
+        return Utf8Utility.encode(CharBuffer.wrap(purposeChars(configurationKey)));
     }
 
     private static void requireKey(CharSequence configurationKey) {

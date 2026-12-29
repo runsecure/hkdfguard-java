@@ -586,10 +586,10 @@ public final class VaultClient implements VaultApis, AutoCloseable {
 
     /**
      * {@link #escapePathSegment} for a parameter that goes straight after a secrets engine's mount
-     * path (a KV version 1 path): refused too if its first segment is sys, auth or identity, unless
+     * path (a KV version 1 path): refused too if any segment of it is sys, auth or identity, unless
      * options allow reserved mount segments ({@link VaultHttp#checkSecretPathAfterMount}).
      *
-     * @throws IllegalArgumentException value is empty, has a "." or ".." segment, or starts with a
+     * @throws IllegalArgumentException value is empty, or has a "." or ".." segment, or a
      *                                  reserved segment where it may not
      */
     static String escapeSecretPath(String value, VaultRequestOptions options) {
@@ -600,8 +600,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     /**
      * {@link #escapeSecretPath}, but "" is allowed: for the folder a list operation lists.
      *
-     * @throws IllegalArgumentException value has a "." or ".." segment, or starts with a reserved
-     *                                  segment where it may not
+     * @throws IllegalArgumentException value has a "." or ".." segment, or a reserved segment
+     *                                  where it may not
      */
     static String escapeSecretPathOrEmpty(String value, VaultRequestOptions options) {
         VaultHttp.checkSecretPathAfterMount(value, options != null && options.allowReservedMountSegments());
