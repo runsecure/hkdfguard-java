@@ -681,14 +681,16 @@ On **Linux**, `LinuxNativeLibraryLoader` uses the package's file in the Debian m
 (`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`) if it is there, otherwise the one in
 `/usr/lib64`. Only "nothing is there" moves on; a location that can't be examined is refused.
 The file's content is not pinned, so path integrity is what the loader enforces: verify the native
-package's Sigstore attestation before installing it, naming the workflow and tag, since `--repo`
-alone would accept one made by any workflow of that repository:
+package's Sigstore attestation before installing it, naming the workflow and branch, since `--repo`
+alone would accept one made by any workflow of that repository, on any branch:
 
 ```sh
 gh attestation verify hkdfguard_0.9.5-1_amd64.deb --repo runsecure/hkdfguard-native-linux \
   --signer-workflow runsecure/hkdfguard-native-linux/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.9.5
+  --source-ref refs/heads/main
 ```
+
+0.9.4 was released from its tag: use `--source-ref refs/tags/v0.9.4` for it.
 
 Before loading, it requires all of the following:
 - The library is version 0.9.4 or later. From 0.9.5 on it states its version in an ELF note, which the
@@ -781,7 +783,7 @@ Other failures of a native key, at any call:
 | -119 `KEY_ROTATION_REQUIRED` | `EncryptionLimitReachedException` | Past the policy's `encrypt_max_age_seconds`; deploy a new key file. Decryption still works |
 | -120 `PAYLOAD_EXPIRED` | `CryptographicException` | Past the policy's `max_age_seconds`; the key can't be used |
 | -17 / -18 `KEK_NOT_FOUND` / `KEK_ACCESS_DENIED` | `CryptographicException` | No KEK for the service, or this account may not use it |
-| `NOT_SUPPORTED` | `UnsupportedOperationException` | The installed library is older than 0.9.4, or lacks this function group (`HkdfGuardNative.getCapabilities()`) |
+| `NOT_SUPPORTED` | `UnsupportedOperationException` | The installed library lacks this function group; one older than 0.9.4 is refused when it is loaded (`SecurityException`) (`HkdfGuardNative.getCapabilities()`) |
 
 A failed authentication - `CIPHERTEXT_AUTH_FAILED`, `PAYLOAD_AUTH_FAILED` (a key file, wrapped key
 or protected secret that doesn't unwrap under the service's KEK) or `ENVELOPE_AUTH_FAILED` - names
@@ -1686,6 +1688,12 @@ This repository keeps no separate release notes; this section is the list of bre
   `enc::v{n}::`, as ASCII bytes), and a custom `EncryptedFormatProvider`'s `format` takes a value
   and its length.
 
+- `Utf8Utility.encode` refuses text with an unpaired surrogate, with `IllegalArgumentException`, where it
+  used to encode U+FFFD in its place: malformed text now fails to encrypt instead of changing. `encodeStrict`,
+  which did this, is gone: call `encode`.
+- A protector's name can't start with `HkdfGuard.`, which HkdfGuard keeps for its own use, apart from the
+  purposes it publishes: `ProtectedConfigurationPurpose`, `HkdfGuard.Integration.*` and `HkdfGuard.Cache.*`.
+- One key file can't be registered at two versions.
 - Managed keys and `PipelineDataProtectorImpl` use the JDK's `SunJCE` and `SUN` providers by name,
   whatever is before them in the provider list. A Java runtime with either removed, as some FIPS
   configurations have, now fails to create one.
@@ -1699,8 +1707,54 @@ This repository keeps no separate release notes; this section is the list of bre
 - A 404 means a missing secret only when its body is Vault's: `{"errors":[]}`, or one without
   `errors` that has an object at `data.metadata`. Any other - `{}`, `{"message":"not found"}`, a
   body over 64 KiB - used to read as missing too, and now fails with a `VaultRequestException`.
+- A mount path with a segment that is Vault's own API - `sys`, `auth` or `identity` - is refused, with
+  `IllegalArgumentException`, and so is such a secret path for KV version 1: under a namespace it could
+  call that API. If an engine really is mounted there, set `allowReservedMountSegments`; the mount path's
+  first segment is refused even so. A cache lookup of such a name fails rather than reporting the secret
+  missing, so a collection doesn't go on to its next source.
+- `VaultClientOptions.fromEnvironment` refuses `VAULT_SKIP_VERIFY=true`, and any of `VAULT_CACERT`,
+  `VAULT_CACERT_BYTES` and `VAULT_CAPATH`, with `IllegalArgumentException`: whoever sets them chooses which
+  server gets the token. Unset them and give the certificates in `VaultTlsOptions`, or allow them with
+  `fromEnvironment(tokenProtector, keyRing, allowInsecureFromEnvironment, allowCaFromEnvironment)`.
+- Every file `VaultTlsOptions` names, those the `VAULT_*` variables name included, is read only through the
+  `fileReader` you set; without one it fails with `IllegalArgumentException`. Use `TrustedFile` in
+  hkdfguard-securefile, which checks who can change the file (it needs Java 25), or
+  `VaultFileReader.unchecked()` for a file already protected some other way. A file may be at most 1 MiB.
 - `VaultTlsOptions` refuses a PKCS#12 trust store or client key store its password doesn't protect:
   one with no MAC, or with a private key in the clear. JKS stores are unaffected.
+
+**Other secret stores**
+
+- The AWS Secrets Manager cache and pipeline writer refuse a plain-http endpoint, with
+  `IllegalStateException`, except to a loopback IP address such as `127.0.0.1` - never the name `localhost`,
+  so a local emulator needs the address.
+- The Azure Key Vault cache and pipeline writer refuse a vault URL that isn't `https` and the vault's
+  address alone (`IllegalArgumentException`), and a sign-in challenge that asks for another service's
+  token (`CryptographicException`).
+- The Google Secret Manager cache and pipeline writer aren't created while the `GOOGLE_SDK_JAVA_LOGGING`
+  environment variable is `true` (`IllegalStateException`), since the SDK would log every secret it reads.
+
+**Files and folders**
+
+- **Linux and macOS: trusted files must be on a local filesystem.** `TrustedFile`, and so the file caches
+  and certificate files, refuses one on a network filesystem (NFS, SMB, Ceph, AFS and others), on a cluster
+  filesystem (Lustre, GPFS, BeeGFS, OCFS2, GFS2, OrangeFS, PanFS, StorNext, ACFS, Ibrix), in a virtual
+  machine's shared folder, or on a FUSE mount or macOS volume that neither root nor a trusted user mounted.
+- `FilePerSecretCacheImpl` matches names ignoring ASCII case on Linux too, and refuses, with
+  `InvalidSecretDataException`, a name the folder holds two files for in different cases.
+
+**Pipeline writers**
+
+- After a pull that found no value for some of the secrets, writing them fails with
+  `IllegalStateException`. To write what was found, make the writer with `allowPartial` (its last
+  constructor argument, or `HashiCorpVaultPipelineOptions.allowPartial`). A subclass of
+  `SecretPipelineWriterBase` passes it to the base constructor.
+- The output folder, and every folder above it, must be one only this user and the administrators can
+  change, with no link on the way; otherwise nothing is written (`AccessDeniedException`). It used to be
+  trusted as given. On Windows a folder made directly under a drive's root usually fails this. The check
+  needs `--enable-native-access` for hkdfguard-securefile and hkdfguard-platform.
+- `writeProtectedSecretFiles(folder, false)` fails on a filesystem without hard links, such as FAT or
+  exFAT, where a file that appeared meanwhile could have been replaced.
 
 **Certificates**
 
@@ -1717,6 +1771,9 @@ This repository keeps no separate release notes; this section is the list of bre
 
 - **Linux: the `java` launcher's `DT_RPATH` is checked**, so a JDK installed where anyone but root
   can write no longer loads the library. Install it as root (see [Native access](#native-access)).
+- **macOS: a per-user install is refused** (`SecurityException`) unless the application calls
+  `HkdfGuardNative.allowMacUserInstall()` before its first native call, since anything running as the
+  user can replace it. For development only; install system-wide in production.
 - macOS: `DYLD_FALLBACK_LIBRARY_PATH` and `DYLD_FALLBACK_FRAMEWORK_PATH` refuse the load whenever
   they are set.
 - Windows: a signer's certificate the revocation provider reports revoked (`CRYPT_E_REVOKED`), or
