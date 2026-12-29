@@ -3,7 +3,7 @@ package io.github.runsecure.hkdfguard.pipeline;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.abstractions.SecretPipelineWriter;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
@@ -112,7 +112,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     private static final String TEMPORARY_NAME_PREFIX = ".hkdfguard-";
     private static final int TEMPORARY_NAME_BYTES = 16;
 
-    private final PipelineDataProtector protector;
+    private final PipelineValueEncryptor protector;
 
     // The secrets to pull, by the store's name, in the order named: each is read once, for its whole
     // value and its keys.
@@ -130,9 +130,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
     /**
      * A writer whose names without a key read the secret's whole value.
      *
-     * @see #SecretPipelineWriterBase(PipelineDataProtector, List, Predicate, String, boolean)
+     * @see #SecretPipelineWriterBase(PipelineValueEncryptor, List, Predicate, String, boolean)
      */
-    protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName,
+    protected SecretPipelineWriterBase(PipelineValueEncryptor protector, List<String> secretNames, Predicate<String> isValidSecretName,
             boolean allowPartial) {
         this(protector, secretNames, isValidSecretName, null, allowPartial);
     }
@@ -156,7 +156,7 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      *                                  one FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case; or defaultKey is empty or holds '#'
      */
-    protected SecretPipelineWriterBase(PipelineDataProtector protector, List<String> secretNames, Predicate<String> isValidSecretName,
+    protected SecretPipelineWriterBase(PipelineValueEncryptor protector, List<String> secretNames, Predicate<String> isValidSecretName,
             String defaultKey, boolean allowPartial) {
         this.protector = Objects.requireNonNull(protector, "protector");
         Objects.requireNonNull(secretNames, "secretNames");

@@ -10,7 +10,7 @@ import java.util.concurrent.CompletableFuture;
 /**
  * The end of a provisioning pipeline that delivers secrets from a secret store as one encrypted file
  * per secret - the folder layout FilePerSecretCacheImpl reads at runtime - before a durable KEK
- * exists. An implementation is given the secrets to pull and a {@link PipelineDataProtector} when it
+ * exists. An implementation is given the secrets to pull and a {@link PipelineValueEncryptor} when it
  * is created; {@link #pullSecretsAsync} reads each secret and encrypts it at once, bound to its file
  * name, keeping only the encrypted value; {@link #writeProtectedSecretFiles} then writes one file per
  * secret, or {@link #writeJsonSecrets} one JSON file of them all - and each also to a stream, as a

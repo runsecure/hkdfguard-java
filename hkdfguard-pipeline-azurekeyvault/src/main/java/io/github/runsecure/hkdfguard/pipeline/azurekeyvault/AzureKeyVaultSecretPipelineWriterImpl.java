@@ -7,7 +7,7 @@ import com.azure.security.keyvault.secrets.SecretClient;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
@@ -20,7 +20,7 @@ import java.util.Objects;
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from one Azure Key Vault,
- * encrypts each with a {@link PipelineDataProtector} as soon as it is read, and writes them out as
+ * encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and writes them out as
  * one file per secret - the folder layout FilePerSecretCacheImpl reads at runtime. It is independent
  * of hkdfguard-cache-azurekeyvault's runtime cache, and of any key ring, with its own SecretClient.
  * Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
@@ -68,10 +68,10 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
     private final SecretClient client;
 
     /**
-     * As {@link #AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder, PipelineDataProtector, List, boolean)}, refusing to
+     * As {@link #AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder, PipelineValueEncryptor, List, boolean)}, refusing to
      * write what a pull found when it reported secrets missing.
      */
-    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames) {
+    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineValueEncryptor protector, List<String> secretNames) {
         this(builder, protector, secretNames, false);
     }
 
@@ -114,7 +114,7 @@ public final class AzureKeyVaultSecretPipelineWriterImpl extends SecretPipelineW
      *                                  a query or a fragment
      * @throws IllegalStateException    the builder has no vault URL or credential
      */
-    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineDataProtector protector, List<String> secretNames,
+    public AzureKeyVaultSecretPipelineWriterImpl(SecretClientBuilder builder, PipelineValueEncryptor protector, List<String> secretNames,
             boolean allowPartial) {
         super(protector, secretNames, AzureKeyVaultSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         Objects.requireNonNull(builder, "builder");

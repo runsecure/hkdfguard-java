@@ -21,7 +21,8 @@
     One copy of code that hkdfguard-cache and hkdfguard-integration-hashicorpvault both need but
     can't take from one another. A fix to the JSON reader lands once for both - and for the pipeline writers (hkdfguard-pipeline and the HashiCorp
     Vault, AWS Secrets Manager and Azure Key Vault writers), which read secrets out of response
-    bodies with it too. The Vault rules this module once held as well are VaultHttp, in
+    bodies with it too. hkdfguard-cryptoprovider-pipelineagent reads the native tool's
+    manifest with it. The Vault rules this module once held as well are VaultHttp, in
     hkdfguard-integration-hashicorpvault, which the Vault cache and pipeline writer share with the
     Vault client.
 

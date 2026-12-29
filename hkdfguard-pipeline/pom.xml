@@ -67,6 +67,12 @@
       <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- PipelineAgentIntegrationTest: the writers over the native hkdfguard-pipeline tool. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-cryptoprovider-pipelineagent</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

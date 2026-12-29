@@ -63,6 +63,9 @@
     <!-- Test-only helpers shared by other modules' tests; never published (see its POM). -->
     <module>hkdfguard-test-support</module>
     <module>hkdfguard-dataencryptionkey</module>
+    <!-- The pipeline's encryptor over the native hkdfguard-pipeline tool, whose agent process holds the
+         DEK. Linux only at run time; it builds, and most of its tests are skipped, elsewhere. -->
+    <module>hkdfguard-cryptoprovider-pipelineagent</module>
     <module>hkdfguard-cache</module>
     <!-- Java 25: the CryptoProviderFactory over the native library, through hkdfguard-native-interop. -->
     <module>hkdfguard-native</module>
@@ -194,6 +197,11 @@
       <dependency>
         <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-dataencryptionkey</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.runsecure</groupId>
+        <artifactId>hkdfguard-cryptoprovider-pipelineagent</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

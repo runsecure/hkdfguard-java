@@ -233,6 +233,67 @@ clock passes the earlier envelope's time. The refusal says when that is. A pipel
 delivery after such a refusal must wait at least that long. Keep the sealing machine's clock
 right, and deliver a service's envelopes in the order they were sealed.
 
+### Keep the DEK out of the pipeline's process (Linux)
+
+In the steps above the DEK is in the JVM's memory, which isn't locked, so it can reach swap or a crash
+dump. On a Linux runner, the native library's `hkdfguard-pipeline` tool (0.9.5 or later) can hold it
+instead: an agent process generates the DEK in locked memory, encrypts each value Java sends it, and
+seals the DEK to your hosts itself. This replaces step 2's code and the sealing above. The rules for
+naming secrets, and the host's side, are the same.
+
+You need:
+
+- `hkdfguard-pipeline` on the runner. The
+  [installation guide](https://github.com/runsecure/hkdfguard-native-linux/blob/main/docs/installation.md)
+  puts it in `/usr/local/bin`; otherwise set `toolPath`.
+- `hkdfguard-cryptoprovider-pipelineagent`, in place of `hkdfguard-cryptoprovider-managed`.
+- 4 MiB of lockable memory (`ulimit -l`; `docker run --ulimit memlock=...`).
+- `$XDG_RUNTIME_DIR`, or in `agentFolder` another folder that only this user can change, all the way
+  up. Nothing beneath `/tmp` will do.
+- A hosts file, committed and changed only through review, since it decides who can read the release:
+
+  ```toml
+  # deploy/hosts.toml
+  [[hosts]]
+  name = "orders-01"
+  encapsulation_key = "orders.ek"   # relative to this file
+  fingerprint = "<64 hex>"          # what delivery-key create printed on the host
+  ```
+
+```java
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
+import io.github.runsecure.hkdfguard.cryptoprovider.pipelineagent.ExportSealedOptions;
+import io.github.runsecure.hkdfguard.cryptoprovider.pipelineagent.PipelineAgent;
+import io.github.runsecure.hkdfguard.cryptoprovider.pipelineagent.PipelineAgentOptions;
+import io.github.runsecure.hkdfguard.pipeline.awssecretsmanager.AwsSecretsManagerSecretPipelineWriterImpl;
+
+var options = PipelineAgentOptions.builder()
+        .serviceName("com.company.orders")
+        .hostsFile(Path.of("deploy/hosts.toml"))
+        .keyVersion(keyVersion)
+        .algorithm(AeadAlgorithm.AES_256_GCM) // or AeadAlgorithm.CHACHA20_POLY1305
+        .build();
+try (var agent = PipelineAgent.start(options); // closing it ends the agent and wipes the DEK, if nothing was exported
+        var writer = new AwsSecretsManagerSecretPipelineWriterImpl(client, agent, // in the protector's place
+                List.of("prod/orders#db-password", "prod/orders#api-key"))) {
+    writer.pullSecretsAsync().join();
+    writer.writeJsonSecrets(Path.of("out/secrets.json"));
+
+    // Last: the agent ends with its one export. out/release must not exist yet.
+    var release = agent.exportSealed(Path.of("out/release"),
+            ExportSealedOptions.signedWith(Path.of("signer.key"), Duration.ofMinutes(15))); // or unsignedFor, to sign with a KMS or HSM
+    for (var host : release.hosts()) {
+        // Deliver host.envelopeFile() and out/secrets.json to host.name(), and run hkdfguard wrap there, as above.
+    }
+}
+```
+
+In step 4, take the entry's values from `agent.getKeyVersion()` and `agent.getAlgorithm()`.
+
+> **Security:** a secret's name is an argument of the tool's, which other accounts on the runner may be
+> able to read while it runs, and `out/release/manifest.json` lists every name. Its value goes only to
+> the tool's standard input.
+
 ## 3b. Deliver it in plaintext
 
 Where the host can't take envelopes, pipe the DEK straight to `wrap` on the host. Over SSH:
@@ -332,6 +393,8 @@ JVM.
 | `error: the envelope was not accepted` ... `ENVELOPE_SIGNER_UNTRUSTED` | The pipeline's signer isn't pinned for this service | Add its line under `[delivery.pinned_signers]` |
 | ... `ENVELOPE_EXPIRED` | The envelope outlived `--expires-in`, or `--expires-in` is longer than the host allows | Seal again, with `--expires-in` at or below the host's limit |
 | ... `ENVELOPE_REPLAYED` | An envelope as new or newer was already accepted for this service | Wait until the time the message names, then seal and deliver again |
+| `PipelineToolException` from `PipelineAgent.start`, naming `--agent-dir` or `RLIMIT_MEMLOCK` | The agent's folder, or one above it, can be changed by others (`/tmp` always can), or too little memory can be locked | Set `agentFolder` to a private folder; raise the limit |
+| `PipelineAgentException` naming `sun.jnu.encoding` | A path isn't ASCII, and the JVM's locale isn't UTF-8 | Start the JVM with `LC_ALL=C.UTF-8` |
 | `AuthenticationTagMismatchException` naming a version and an algorithm | The configured algorithm isn't the one the pipeline used, or the values and the key file come from different runs | Deploy the pipeline's key file entry with its key file and values |
 
 `buildAsync().join()` wraps the failure in a `CompletionException`; the exception above is its

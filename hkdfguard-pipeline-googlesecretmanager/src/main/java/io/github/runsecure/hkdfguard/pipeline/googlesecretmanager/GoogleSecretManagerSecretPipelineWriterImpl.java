@@ -17,7 +17,7 @@ import com.google.protobuf.UnsafeByteOperations;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
@@ -35,7 +35,7 @@ import java.util.zip.CRC32C;
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from one Google Cloud project's
- * Secret Manager, encrypts each with a {@link PipelineDataProtector} as soon as it is read, and
+ * Secret Manager, encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and
  * writes them out as one file per secret - the folder layout FilePerSecretCacheImpl reads at runtime.
  * It is independent of hkdfguard-cache-googlesecretmanager's runtime cache, and of any key ring, with
  * its own client. Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
@@ -83,10 +83,10 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     private final String projectId;
 
     /**
-     * As {@link #GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings, String, PipelineDataProtector, List, boolean)}, refusing to
+     * As {@link #GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings, String, PipelineValueEncryptor, List, boolean)}, refusing to
      * write what a pull found when it reported secrets missing.
      */
-    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
+    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineValueEncryptor protector,
             List<String> secretNames) throws IOException {
         this(settings, projectId, protector, secretNames, false);
     }
@@ -117,7 +117,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
      *                                  every response, secret payloads included
      */
-    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
+    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineValueEncryptor protector,
             List<String> secretNames, boolean allowPartial) throws IOException {
         super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         Objects.requireNonNull(settings, "settings");
@@ -127,7 +127,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     }
 
     /** A writer over a client the caller built, and closes: the tests', with the ReceiveBufferScrubber already on its channel. */
-    GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceClient client, String projectId, PipelineDataProtector protector,
+    GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceClient client, String projectId, PipelineValueEncryptor protector,
             List<String> secretNames, boolean allowPartial) {
         super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");
@@ -149,7 +149,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
      *                                  every response, secret payloads included
      */
-    public static GoogleSecretManagerSecretPipelineWriterImpl create(String projectId, PipelineDataProtector protector, List<String> secretNames)
+    public static GoogleSecretManagerSecretPipelineWriterImpl create(String projectId, PipelineValueEncryptor protector, List<String> secretNames)
             throws IOException {
         return new GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings.newBuilder().build(), projectId, protector, secretNames);
     }

@@ -1,7 +1,7 @@
 package io.github.runsecure.hkdfguard.pipeline.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.diagnostics.LogText;
@@ -31,7 +31,7 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from one HashiCorp Vault KV
- * secrets engine, encrypts each with a {@link PipelineDataProtector} as soon as it is read, and
+ * secrets engine, encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and
  * writes them out as one file per secret - the folder layout FilePerSecretCacheImpl reads at
  * runtime. It is independent of hkdfguard-cache-hashicorpvault's runtime cache, and of any key ring.
  * Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
@@ -135,7 +135,7 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      *                                  isn't https (or allowed http on loopback), or holds credentials, a
      *                                  query or a fragment
      */
-    public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineDataProtector protector,
+    public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineValueEncryptor protector,
             List<String> secretNames, HashiCorpVaultPipelineOptions options) {
         super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey(),
                 orDefaults(options).allowPartial());

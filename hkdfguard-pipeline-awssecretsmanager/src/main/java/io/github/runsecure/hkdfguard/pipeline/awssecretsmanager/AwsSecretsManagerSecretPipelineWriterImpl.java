@@ -3,7 +3,7 @@ package io.github.runsecure.hkdfguard.pipeline.awssecretsmanager;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
@@ -23,7 +23,7 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from AWS Secrets Manager,
- * encrypts each with a {@link PipelineDataProtector} as soon as it is read, and writes them out as
+ * encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and writes them out as
  * one file per secret - the folder layout FilePerSecretCacheImpl reads at runtime. It is independent
  * of hkdfguard-cache-awssecretsmanager's runtime cache, and of any key ring. Naming, encrypting,
  * keeping and writing are {@link SecretPipelineWriterBase}'s.
@@ -77,10 +77,10 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
     private final SecretsManagerAsyncClient client;
 
     /**
-     * As {@link #AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient, PipelineDataProtector, List, boolean)}, refusing to
+     * As {@link #AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient, PipelineValueEncryptor, List, boolean)}, refusing to
      * write what a pull found when it reported secrets missing.
      */
-    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames) {
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineValueEncryptor protector, List<String> secretNames) {
         this(client, protector, secretNames, false);
     }
 
@@ -98,7 +98,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
      *                                  FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case
      */
-    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames,
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineValueEncryptor protector, List<String> secretNames,
             boolean allowPartial) {
         super(protector, secretNames, AwsSecretsManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");

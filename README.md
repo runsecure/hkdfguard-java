@@ -87,9 +87,10 @@ Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
 | Artifact (`io.github.runsecure`)      | .NET assembly                        | Contents |
 |---------------------------------------|--------------------------------------|----------|
 | `hkdfguard-diagnostics`               | HkdfGuard.Diagnostics                | `HkdfGuardTelemetry`, span/attribute/event/metric names, `HkdfGuardLog` |
-| `hkdfguard-abstractions`              | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `SecretPipelineWriter`, ... ; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose` |
+| `hkdfguard-abstractions`              | HkdfGuard.Abstractions               | `CryptoProvider`, `CryptoProviderFactory`, `KeyRing`, `DataProtector`, `PipelineDataProtector`, `PipelineValueEncryptor`, `SecretPipelineWriter`, ... ; `ProtectedCacheBase`, `ServiceNames`, `ProtectedConfigurationPurpose` |
 | `hkdfguard-cryptoprovider-managed`    | HkdfGuard.CryptoProvider.Managed     | Keys held in the JVM, encrypted through the JDK's JCE: `ManagedCryptoProviderFactory` (managed ephemeral keys only; it can't open key files) and `PipelineDataProtectorImpl`, the pipeline's protector over a DEK it generates. AES-256-GCM and ChaCha20-Poly1305 |
-| `hkdfguard-remote-common`             | -                                    | Internal: the strict JSON reader `hkdfguard-cache`, the HashiCorp Vault modules and the pipeline writers take secrets out of response bodies with. Not an API for applications |
+| `hkdfguard-cryptoprovider-pipelineagent` | HkdfGuard.CryptoProvider.PipelineAgent | `PipelineAgent`, for a pipeline on Linux whose DEK never enters the JVM: it drives the native library's `hkdfguard-pipeline` tool (0.9.5 or later), whose agent process generates the DEK in locked memory, encrypts each value (`encrypt`, as a `PipelineValueEncryptor`) and seals the DEK to each host pinned in `hosts.toml` (`exportSealed`). Loads no native library, and runs on Java 21 |
+| `hkdfguard-remote-common`             | -                                    | Internal: the strict JSON reader `hkdfguard-cache`, the HashiCorp Vault modules and the pipeline writers take secrets out of response bodies with, and `hkdfguard-cryptoprovider-pipelineagent` reads the tool's manifest with. Not an API for applications |
 | `hkdfguard-integration-hashicorpvault` | HkdfGuard.Integration.HashiCorpVault | `VaultClient`, a port of vault-client-go generated from Vault's OpenAPI spec for the endpoints HkdfGuard needs (logins and tokens, KV, cubbyhole, transit, a few of `sys/`), holding tokens only protected by a key ring; and what the two HashiCorp Vault modules share: `VaultTokenProvider`, `StaticVaultToken`, `VaultTokenSource`, `StaticVaultTokenSource`, `VaultRequestException`, `VaultHttp` |
 | `hkdfguard-platform`                  | -                                    | Internal: the OS calls and path checks `hkdfguard-native-interop` and `hkdfguard-securefile` share - Windows security descriptors and SIDs, Linux and macOS file status, the symbolic-link-following path walk (Java 25+). Not an API for applications |
 | `hkdfguard-native-interop`            | HkdfGuard.Native.Interop             | Loads and verifies the native library (0.9.4 or later) and binds its C API: `HkdfGuardNative` (the calls, and `getCapabilities()`, what the installed library supports), `NativeCapability`, `NativeStatus`, `NativeProcessHardening` (Java 25+) |
@@ -103,7 +104,7 @@ Java 21 runtime. Hosts need the native library **0.9.4 or later**: see
 | `hkdfguard-cache-hashicorpvault`      | HkdfGuard.Cache.HashiCorpVault       | `HashiCorpVaultSecretCacheImpl` over one HashiCorp Vault KV secrets engine, through `java.net.http`, with a `VaultTokenProvider` |
 | `hkdfguard-cache-filepersecret`       | HkdfGuard.Cache (`FilePerSecretCache`) | `FilePerSecretCacheImpl` over a local folder of one already-encrypted file per secret, each read through `TrustedFile` on its first lookup and cached still encrypted, as the file holds it; each value bound to its file name through `ProtectedConfigurationPurpose`, and names that can't be a file name inside the folder reported missing. A module of its own because `TrustedFile` needs Java 25 and `hkdfguard-cache` targets 21 (Java 25+) |
 | `hkdfguard-cache-jsonsecretsfile`     | HkdfGuard.Cache.JsonSecretsFile      | `JsonSecretsFileReadOnlyCacheImpl` over one JSON file holding every secret, as `SecretPipelineWriter.writeJsonSecrets` writes it: a single object mapping each secret's name to its already-encrypted value. The whole file is read through `TrustedFile` on the first lookup, every value authenticated under its name (any failure refuses the whole file, which is read again next time), and the values kept still encrypted; names match ignoring ASCII case, and follow `FilePerSecretCacheImpl`'s name rule (see [Reading secrets from one JSON file](#reading-secrets-from-one-json-file)) (Java 25+) |
-| `hkdfguard-pipeline`                  | HkdfGuard.Pipeline                   | `SecretPipelineWriterBase`, the shared base of the secret stores' `SecretPipelineWriter`s: takes a fixed list of secret names - `name` or `name#key` - and a `PipelineDataProtector`, reads each secret once however many of its keys are listed, encrypts every value at once bound to its file name (`/` and `#` become `__`; a name is refused if it holds `__`, has `_` beside `/` or `#`, has an empty part, or has `/` or `#` in its key, so a file name comes from only one secret name - see [Name the secrets](#name-the-secrets)), keeps only the encrypted values, and writes them as one file per secret, the layout `FilePerSecretCacheImpl` reads (replacing a file already there, or with `writeProtectedSecretFiles(folder, false)` refusing to, for a folder runs share), or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCacheImpl` reads - each also to a stream, as a PAX tar archive of the files or as the JSON, for a remote command's stdin such as `ssh -T host sudo -n tar -x …`; no key ring is involved - a store's writer supplies only `readSecret` (and `readSecretAsync` for an asynchronous client). A value that isn't UTF-8 text is refused, since the protector encrypts text. Never depends on the runtime caches, only on `FilePerSecretCacheImpl`'s file-name rule, which is why it needs Java 25 (see [Writing secret files in a provisioning pipeline](#writing-secret-files-in-a-provisioning-pipeline)) (Java 25+) |
+| `hkdfguard-pipeline`                  | HkdfGuard.Pipeline                   | `SecretPipelineWriterBase`, the shared base of the secret stores' `SecretPipelineWriter`s: takes a fixed list of secret names - `name` or `name#key` - and a `PipelineValueEncryptor` (every `PipelineDataProtector` is one), reads each secret once however many of its keys are listed, encrypts every value at once bound to its file name (`/` and `#` become `__`; a name is refused if it holds `__`, has `_` beside `/` or `#`, has an empty part, or has `/` or `#` in its key, so a file name comes from only one secret name - see [Name the secrets](#name-the-secrets)), keeps only the encrypted values, and writes them as one file per secret, the layout `FilePerSecretCacheImpl` reads (replacing a file already there, or with `writeProtectedSecretFiles(folder, false)` refusing to, for a folder runs share), or as one JSON file of them all (`writeJsonSecrets`), the file `JsonSecretsFileReadOnlyCacheImpl` reads - each also to a stream, as a PAX tar archive of the files or as the JSON, for a remote command's stdin such as `ssh -T host sudo -n tar -x …`; no key ring is involved - a store's writer supplies only `readSecret` (and `readSecretAsync` for an asynchronous client). A value that isn't UTF-8 text is refused, since the protector encrypts text. Never depends on the runtime caches, only on `FilePerSecretCacheImpl`'s file-name rule, which is why it needs Java 25 (see [Writing secret files in a provisioning pipeline](#writing-secret-files-in-a-provisioning-pipeline)) (Java 25+) |
 | `hkdfguard-pipeline-awssecretsmanager` | HkdfGuard.Pipeline.AwsSecretsManager | `AwsSecretsManagerSecretPipelineWriterImpl`: `name` for the whole SecretString or `name#key` for a member of a key/value secret, read with `GetSecretValue` through the application's `SecretsManagerAsyncClient`, whose per-request plugin hands the response body to the writer and the SDK an empty object; a SecretBinary is refused (Java 25+) |
 | `hkdfguard-pipeline-azurekeyvault`    | HkdfGuard.Pipeline.AzureKeyVault     | `AzureKeyVaultSecretPipelineWriterImpl`: `name` for a secret's whole value or `name#key` for a member of a JSON object value, read with Get Secret through the writer's own `SecretClient`, whose pipeline policy hands the response body to the writer and `SecretClient` an empty object (Java 25+) |
 | `hkdfguard-pipeline-googlesecretmanager` | HkdfGuard.Pipeline.GoogleSecretManager | `GoogleSecretManagerSecretPipelineWriterImpl`: `id` for the latest version's whole payload or `id#key` for a member of a JSON object payload, read with AccessSecretVersion; each payload checked against its CRC32C and the secret it names, encrypted straight from the parsed bytes and zeroed, as is gRPC's receive buffer (Java 25+) |
@@ -1080,15 +1081,16 @@ See [Protect a certificate's password](docs/how-to/protect-a-certificate-passwor
 
 ## Writing secret files in a provisioning pipeline
 
-The five `hkdfguard-pipeline` modules are the other end of `FilePerSecretCacheImpl`: a
-provisioning pipeline pulls a fixed list of secrets from a secret store, encrypts each one with a
-`PipelineDataProtector` as soon as it is read, keeps only the ciphertext, and writes one file per
-secret. No key ring is involved - the protector's in-memory key is the only one - and none of them
-depends on the runtime caches. `PipelineDataProtectorImpl` (in `hkdfguard-cryptoprovider-managed`)
-generates a fresh DEK for each run; no public constructor, method or option takes one, so no two
-runs share a DEK. Give it the key version the host will register the key file at, and the
-algorithm. Once the files are written, deliver the DEK to the host's `hkdfguard` tool on standard
-input, and deploy the key file's version, path and algorithm with the values:
+The five `hkdfguard-pipeline` modules are the other end of `FilePerSecretCacheImpl`: a provisioning
+pipeline pulls a fixed list of secrets from a secret store, encrypts each one with a
+`PipelineValueEncryptor` as soon as it is read, keeps only the ciphertext, and writes one file per
+secret. Every `PipelineDataProtector` is a `PipelineValueEncryptor`. No key ring is involved - the
+protector's in-memory key is the only one - and none of them depends on the runtime caches.
+`PipelineDataProtectorImpl` (in `hkdfguard-cryptoprovider-managed`) generates a fresh DEK for each
+run; no public constructor, method or option takes one, so no two runs share a DEK. Give it the key
+version the host will register the key file at, and the algorithm. Once the files are written,
+deliver the DEK to the host's `hkdfguard` tool on standard input, and deploy the key file's version,
+path and algorithm with the values:
 
 ```java
 try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3, AeadAlgorithm.AES_256_GCM);
@@ -1111,6 +1113,29 @@ constructor, `PipelineDataProtectorImpl(format, keyVersion)`, means AES-256-GCM.
 ChaCha20-Poly1305 the values are encrypted under a key derived from the DEK, exactly as the native
 library derives it, so they decrypt on the host; `writeDekAsync` and `getKeyAsBase64` still hand
 over the DEK itself.
+
+**On Linux, the DEK can stay out of the JVM altogether.** `PipelineAgent` (in
+`hkdfguard-cryptoprovider-pipelineagent`) is a `PipelineValueEncryptor` too, so every writer takes it in
+the protector's place. It drives `hkdfguard-pipeline`, the native library's pipeline tool (0.9.5 or
+later): `start` has the tool generate the DEK in an agent process, in locked memory, `encrypt` sends it
+one value at a time, and `exportSealed` has it seal the DEK, signed, to each host pinned in `hosts.toml`,
+and end. The values are the same as `PipelineDataProtectorImpl`'s.
+
+```java
+try (var agent = PipelineAgent.start(PipelineAgentOptions.builder()
+        .serviceName("com.company.orders").hostsFile(Path.of("deploy/hosts.toml"))
+        .keyVersion(3).algorithm(AeadAlgorithm.AES_256_GCM)
+        .build())) {
+    // write the secrets, with agent as the writer's protector, then:
+    agent.exportSealed(Path.of("out/release"), ExportSealedOptions.signedWith(Path.of("signer.key"), Duration.ofMinutes(15)));
+} // ends the agent, unless exportSealed already has
+```
+
+Secret values still pass through the JVM, and each secret's name is an argument of the tool's, which
+other accounts on the machine may be able to read. Elsewhere than Linux, `start` throws
+`UnsupportedOperationException`: use `PipelineDataProtectorImpl`. [Keep the DEK out of the pipeline's
+process](docs/how-to/deliver-a-dek.md#keep-the-dek-out-of-the-pipelines-process-linux) shows a whole
+run.
 
 A name is the store's name for a secret, optionally with a key it holds after `#`: `myapp/db#password`
 reads the password member of a secret holding a JSON object, and `myapp/api` the whole value (or, for
@@ -1240,7 +1265,7 @@ thread unless overridden:
 public final class MySecretStoreWriter extends SecretPipelineWriterBase {
     private final MyClient client;
 
-    public MySecretStoreWriter(MyClient client, PipelineDataProtector protector, List<String> secretNames) {
+    public MySecretStoreWriter(MyClient client, PipelineValueEncryptor protector, List<String> secretNames) {
         super(protector, secretNames, name -> name.chars().allMatch(Character::isLetterOrDigit), false); // no partial writes
         this.client = client;
     }
@@ -1749,6 +1774,9 @@ This repository keeps no separate release notes; this section is the list of bre
   `IllegalStateException`. To write what was found, make the writer with `allowPartial` (its last
   constructor argument, or `HashiCorpVaultPipelineOptions.allowPartial`). A subclass of
   `SecretPipelineWriterBase` passes it to the base constructor.
+- The writers' constructors, and `SecretPipelineWriterBase`'s, take a `PipelineValueEncryptor`, which
+  every `PipelineDataProtector` is and which `hkdfguard-cryptoprovider-pipelineagent`'s new
+  `PipelineAgent` is too. Code that calls them needs only recompiling.
 - The output folder, and every folder above it, must be one only this user and the administrators can
   change, with no link on the way; otherwise nothing is written (`AccessDeniedException`). It used to be
   trusted as given. On Windows a folder made directly under a drive's root usually fails this. The check
@@ -1830,6 +1858,21 @@ This repository keeps no separate release notes; this section is the list of bre
 
 Releases are published to Maven Central by `.github/workflows/release.yml` when a version tag is
 pushed: see [Publish a release to Maven Central](docs/how-to/publish-a-release.md).
+
+## Pipeline agent tests
+
+`hkdfguard-cryptoprovider-pipelineagent`'s tests run `PipelineAgent` against a fake tool, on Linux.
+`hkdfguard-pipeline`'s `PipelineAgentIntegrationTest` runs it end to end against the real
+`hkdfguard-pipeline` tool, and is skipped without one. It needs no installed library or provisioned
+service, only a checkout of `hkdfguard-native-linux` and Rust to build it with:
+
+```bash
+scripts/check-pipeline-agent.sh ../hkdfguard-native-linux
+```
+
+CI runs that script against a commit of `hkdfguard-native-linux` pinned in `build.yml`. Nothing moves
+that commit automatically: when the tool changes, update it there, so that CI tests the agent against
+the new one.
 
 ## Native integration tests
 
