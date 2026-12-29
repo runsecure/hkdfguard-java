@@ -679,10 +679,11 @@ gh attestation verify hkdfguard_0.9.5-1_amd64.deb --repo runsecure/hkdfguard-nat
 ```
 
 Before loading, it requires all of the following:
-- The installed package is version 0.9.4 or later. The library carries no version the loader can
-  read before loading it, so the version comes from the package manager that installed it: dpkg's
-  status file or, where dpkg has no record, `/usr/bin/rpm`. A library neither knows (copied into
-  place by hand, say) is refused.
+- The library is version 0.9.4 or later. From 0.9.5 on it states its version in an ELF note, which the
+  loader reads from the file, however it was installed: by a package, from the container overlay image
+  or from the tarball. 0.9.4 has no note, so its installed package's version is used: dpkg's status file
+  or, where dpkg has no record, `/usr/bin/rpm`. A library with neither is refused, and so is one without
+  a note whose package is recorded as 0.9.5 or later, since it can't be that package's file.
 - Every directory on the path, every symbolic link followed, and the file itself are owned by root,
   and no directory or file is writable by its group or by others - nor, through a POSIX ACL, by any
   named user or group but root. Links are followed one component
@@ -1622,9 +1623,10 @@ This repository keeps no separate release notes; this section is the list of bre
 
 **Hosts**
 
-- **The native library 0.9.4 or later** on every host. The macOS and Windows loaders refuse
-  anything older; on Linux an older library lacks the functions this release calls, and they fail
-  with `UnsupportedOperationException`.
+- **The native library 0.9.4 or later** on every host. The loaders refuse anything older, with
+  `SecurityException`. On Linux the version is the one the library states itself, which it does from
+  0.9.5 on. For 0.9.4 it is the installed dpkg or RPM package's, so a 0.9.4 library copied from the
+  container overlay image or the tarball is refused; 0.9.5's loads.
 - **Key files wrapped by 0.9.4.** Its wrapped payload records when the DEK was created. A key file
   or protected-secret file written by an earlier build fails with `InvalidKeyFileException`
   (status -35, "must be wrapped again"): deliver the DEK to `hkdfguard wrap` again, or redeploy.

@@ -73,9 +73,37 @@ class LinuxPackageVersionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"0.9.4", "0.9.4-1", "0.9.4-1ubuntu1~24.04", "1:0.9.4-1", "0.9.4+build.7-1", "0.9.4.1", "0.9.5~rc1", "0.9.10", "0.10.0-1", "1.0.0"})
-    void theMinimumAndAbove_AreAccepted(String version) {
+    @ValueSource(strings = {"0.9.4", "0.9.4-1", "0.9.4-1ubuntu1~24.04", "1:0.9.4-1", "0.9.4+build.7-1", "0.9.4.1", "0.9.5~rc1"})
+    void releasesFromTheMinimum_ThatHaveNoNote_AreAccepted(String version) {
         assertDoesNotThrow(() -> require(dpkgStatus(stanza("install ok installed", "amd64", version))));
+    }
+
+    // From 0.9.5 on, the package's file has a version note: one without isn't the package's.
+    @ParameterizedTest
+    @ValueSource(strings = {"0.9.5", "0.9.5-1", "0.9.5-1~ubuntu24.04.1", "0.9.10", "0.10.0-1", "1.0.0", "1:0.9.5-1"})
+    void withoutANote_aPackageWhoseFileWouldHaveOne_IsRefused(String version) {
+        assertRefused(dpkgStatus(stanza("install ok installed", "amd64", version)), "not that package's", version, LIBRARY);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.9.4", "0.9.5", "0.9.5-rc.1", "0.9.10", "0.10.0", "1.0.0", "1.0.0-alpha-2", "65535.65535.65535"})
+    void aStatedVersion_FromTheMinimumOn_IsAccepted(String version) {
+        assertDoesNotThrow(() -> LinuxPackageVersion.requireStatedVersion(LIBRARY, version));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.9.3", "0.9.4-rc.1", "0.8.65535", "0.0.0"})
+    void anOlderStatedVersion_IsRefused(String version) {
+        var message = assertThrows(SecurityException.class, () -> LinuxPackageVersion.requireStatedVersion(LIBRARY, version)).getMessage();
+        assertTrue(message.contains("older than the minimum") && message.contains("0.9.4") && message.contains(version) && message.contains(LIBRARY), message);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "0.9", "0.9.5.1", "v0.9.5", "0.9.5-", "0.9.5~rc1", "0.9.5 ", "0.9.5\n", "0.9.5\0", "1:0.9.5", "+1.0.0", "1.0.65536", "1..0",
+            "1.0.0-a\nb", "99999999999999999999.0.0"})
+    void aStatedVersionItCannotRead_IsRefused(String version) {
+        var message = assertThrows(SecurityException.class, () -> LinuxPackageVersion.requireStatedVersion(LIBRARY, version)).getMessage();
+        assertTrue(message.contains("can't read") && message.contains(LIBRARY) && message.indexOf('\n') < 0, message);
     }
 
     @ParameterizedTest

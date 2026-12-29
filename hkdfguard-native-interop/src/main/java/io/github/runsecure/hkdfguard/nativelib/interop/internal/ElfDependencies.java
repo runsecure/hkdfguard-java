@@ -15,9 +15,10 @@ import java.util.List;
 
 /**
  * Reads the DT_NEEDED entries - the shared libraries an ELF object asks the dynamic linker to load
- * - its DT_RPATH and DT_RUNPATH search paths, and the PT_INTERP path - the dynamic linker an executable names - from a 64-bit little-endian
+ * - its DT_RPATH and DT_RUNPATH search paths, the PT_INTERP path - the dynamic linker an executable
+ * names - and the version the native library states in a note, from a 64-bit little-endian
  * ELF file (x86-64 and arm64 Linux). Only the ELF header, the program headers, the interpreter path,
- * the dynamic segment and its string table are read, each bounded. Anything malformed is refused:
+ * the notes, the dynamic segment and its string table are read, each bounded. Anything malformed is refused:
  * the caller is deciding whether to trust what the file pulled into the process. A port of the .NET
  * port's ElfDependencies.
  */
@@ -31,6 +32,12 @@ final class ElfDependencies {
     private static final int PT_LOAD = 1;
     private static final int PT_DYNAMIC = 2;
     private static final int PT_INTERP = 3;
+    private static final int PT_NOTE = 4;
+
+    // The owner and type of the note holding the native library's version.
+    private static final String VERSION_NOTE_NAME = "HKDFGuard\0";
+    private static final int VERSION_NOTE_TYPE = 1;
+    private static final int NOTE_HEADER_SIZE = 12;
 
     /** Bounds PT_INTERP, a path: PATH_MAX. */
     static final int MAX_INTERPRETER_BYTES = 4096;
@@ -100,6 +107,17 @@ final class ElfDependencies {
      */
     static String readInterpreter(String path) {
         return parseFile(path, read -> readInterpreter(path, read));
+    }
+
+    /**
+     * The version the native library at {@code path} states in its own note, or null for a file without
+     * one, as every release before 0.9.5 is.
+     *
+     * @throws SecurityException    the file is not a well-formed 64-bit little-endian ELF object, or states two versions
+     * @throws UncheckedIOException the file could not be read
+     */
+    static String readVersionNote(String path) {
+        return parseFile(path, read -> readVersionNote(path, read));
     }
 
     private static <T> T parseFile(String path, Parser<T> parser) {
@@ -274,6 +292,60 @@ final class ElfDependencies {
         }
 
         return null;
+    }
+
+    /**
+     * The version note among the PT_NOTE segments: owner "HKDFGuard", type 1, the version as text
+     * (hkdfguard-native-linux, src/version_note.rs).
+     *
+     * @param path the file's name, for messages
+     * @param read reads exactly count bytes at offset, or returns null if the file is shorter
+     * @return the version, or null if there is no such note
+     * @throws SecurityException the notes are malformed, or there are two version notes
+     */
+    static String readVersionNote(String path, RangeReader read) {
+        var headers = readProgramHeaders(path, read);
+        var programHeaders = headers.table();
+        String version = null;
+        for (var i = 0; i < headers.count(); i++) {
+            var entry = i * headers.entrySize();
+            if (programHeaders.getInt(entry) != PT_NOTE)
+                continue;
+
+            var offset = toOffset(path, programHeaders.getLong(entry + 8));
+            var size = toSize(path, programHeaders.getLong(entry + 32), "note segment");
+            // A note's name and contents are each padded to the segment's alignment, 4 or 8.
+            var alignment = programHeaders.getLong(entry + 48) == 8 ? 8 : 4;
+            var bytes = read(path, read, offset, size, "note segment");
+            var notes = littleEndian(bytes);
+            for (var at = 0L; at < size;) {
+                var note = (int) at;
+                if (size - note < NOTE_HEADER_SIZE)
+                    throw malformed(path, "a note is cut short");
+
+                // Sums of unsigned 32-bit sizes: they can't overflow a long.
+                var nameSize = Integer.toUnsignedLong(notes.getInt(note));
+                var contentsSize = Integer.toUnsignedLong(notes.getInt(note + 4));
+                var contentsAt = align(NOTE_HEADER_SIZE + nameSize, alignment);
+                var end = contentsAt + contentsSize;
+                if (end > size - note)
+                    throw malformed(path, "a note runs past its segment");
+
+                if (notes.getInt(note + 8) == VERSION_NOTE_TYPE
+                        && VERSION_NOTE_NAME.equals(new String(bytes, note + NOTE_HEADER_SIZE, (int) nameSize, StandardCharsets.ISO_8859_1))) {
+                    if (version != null)
+                        throw malformed(path, "it states its version twice");
+                    version = new String(bytes, note + (int) contentsAt, (int) contentsSize, StandardCharsets.ISO_8859_1);
+                }
+                at += align(end, alignment);
+            }
+        }
+
+        return version;
+    }
+
+    private static long align(long value, long alignment) {
+        return (value + alignment - 1) & -alignment;
     }
 
     // Validates the ELF header and reads the program header table.

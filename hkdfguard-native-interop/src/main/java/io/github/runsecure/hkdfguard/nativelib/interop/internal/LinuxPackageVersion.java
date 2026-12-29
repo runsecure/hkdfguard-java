@@ -17,18 +17,24 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * The Linux library's version floor.
  * <p>
- * Unlike the Windows and macOS libraries, libhkdfguard.so.1 carries no version of its own that this
- * package can read: the file is installed under its SONAME, and no signature covers it. What records
- * its version is the package manager, so the loader reads it from there: dpkg's status file, which is
- * root's, like the library; or, where dpkg has no record of it, rpm, asked which installed package
- * owns the file (/usr/bin/rpm, run only if it passes the same path checks, with an environment of its
- * own). A library neither has an installed record of (copied into place by hand, or installed by
- * another package manager) has no version that can be established, and is refused. The policy is the
- * same as the Go port's linuxversion.go.
+ * From 0.9.5 on, libhkdfguard.so.1 states its version in an ELF note, read from the file itself before
+ * it is loaded ({@link ElfDependencies#readVersionNote(String)}). So the version is the loaded file's
+ * own, however it was installed: by a package, from the container overlay image, or from the
+ * standalone tarball. It is the file's word about itself, not proof; the path checks are what stop
+ * anyone but root from replacing the file.
+ * <p>
+ * An older library has no note, and its version is the package manager's record: dpkg's status file,
+ * which is root's, like the library; or, where dpkg has no record of it, rpm, asked which installed
+ * package owns the file (/usr/bin/rpm, run only if it passes the same path checks, with an environment
+ * of its own). A library with neither a note nor an installed record has no version that can be
+ * established, and is refused. So is one without a note whose package is recorded at 0.9.5 or later:
+ * that release's file has one, so this file is not the package's. The policy is the same as the Go
+ * port's linuxversion.go.
  */
 final class LinuxPackageVersion {
     /** The Debian package that installs the library. */
@@ -68,18 +74,36 @@ final class LinuxPackageVersion {
     /** The oldest library release this package loads. */
     static final String MINIMUM_LIBRARY_VERSION = MINIMUM[0] + "." + MINIMUM[1] + "." + MINIMUM[2];
 
+    private static final int[] FIRST_WITH_NOTE = {0, 9, 5};
+
+    /** The first release whose library states its own version. */
+    static final String FIRST_VERSION_WITH_NOTE = FIRST_WITH_NOTE[0] + "." + FIRST_WITH_NOTE[1] + "." + FIRST_WITH_NOTE[2];
+
+    private static final Pattern STATED_VERSION = Pattern.compile("([0-9]+)\\.([0-9]+)\\.([0-9]+)(-[0-9A-Za-z.-]+)?");
+
     private LinuxPackageVersion() {
     }
 
     /**
-     * Refuses the installed library unless the package that installed it is recorded as
-     * {@link #MINIMUM_LIBRARY_VERSION} or later.
+     * Refuses the installed library unless it is {@link #MINIMUM_LIBRARY_VERSION} or later: by the
+     * version it states itself, or, for a release too old to, by its package's, from dpkg or rpm.
      *
      * @param path   the library's resolved, link-free path
      * @param chosen the path it was found at, which may lead to {@code path} through a link
      * @throws SecurityException its version can't be established, or is older
      */
     static void requireMinimum(String path, String chosen, CpuArchitecture processArchitecture) {
+        String stated;
+        try {
+            stated = ElfDependencies.readVersionNote(path);
+        } catch (UncheckedIOException e) {
+            throw new SecurityException("Could not read the version '" + path + "' states: " + e.getCause().getMessage(), e);
+        }
+        if (stated != null) {
+            requireStatedVersion(path, stated);
+            return;
+        }
+
         var architecture = packageArchitecture(processArchitecture);
         var version = installedVersion(readStatus(), PACKAGE_NAME, architecture);
         if (version == null)
@@ -97,14 +121,43 @@ final class LinuxPackageVersion {
     }
 
     /**
-     * Refuses the library at {@code path} unless {@code text} - its installed package's version, from
-     * dpkg or rpm, or null if neither has one - is {@link #MINIMUM_LIBRARY_VERSION} or later.
+     * Refuses the library at {@code path} unless {@code text}, the version its own note states, is
+     * {@link #MINIMUM_LIBRARY_VERSION} or later.
+     */
+    static void requireStatedVersion(String path, String text) {
+        var version = parseStated(text);
+        if (version == null)
+            throw new SecurityException("'" + path + "' states a version this package can't read, '" + printable(text)
+                    + "' (expected major.minor.patch), so it can't be shown to be version " + MINIMUM_LIBRARY_VERSION + " or later.");
+
+        if (isOlder(version, MINIMUM))
+            throw new SecurityException("'" + path + "' is HkdfGuard native library version " + text + ", older than the minimum this package accepts ("
+                    + MINIMUM_LIBRARY_VERSION + "); install a current release.");
+    }
+
+    // The start of text that could be anything, for a message.
+    private static String printable(String text) {
+        return text.substring(0, Math.min(text.length(), 64)).replaceAll("[^ -~]", "?");
+    }
+
+    // A pre-release (1.0.0~rc1) sorts before the release it names.
+    private static boolean isOlder(Version version, int[] other) {
+        var order = Arrays.compare(version.numbers(), other);
+        return order < 0 || (order == 0 && version.prerelease());
+    }
+
+    /**
+     * Refuses the library at {@code path}, which has no version note, unless {@code text} - its installed
+     * package's version, from dpkg or rpm, or null if neither has one - is
+     * {@link #MINIMUM_LIBRARY_VERSION} or later, and before {@link #FIRST_VERSION_WITH_NOTE}.
      */
     static void requireVersion(String path, String architecture, String text) {
         if (text == null)
-            throw new SecurityException("'" + path + "' exists, but neither dpkg nor rpm records it as installed by the " + PACKAGE_NAME + " package for "
+            throw new SecurityException("'" + path + "' doesn't state its version, as the library does from " + FIRST_VERSION_WITH_NOTE
+                    + " on, and neither dpkg nor rpm records it as installed by the " + PACKAGE_NAME + " package for "
                     + architecture + " (hkdfguard-libs on Fedora-family RPM distributions), so its version can't be established; this package accepts only version "
-                    + MINIMUM_LIBRARY_VERSION + " or later. Install the " + PACKAGE_NAME + " package.");
+                    + MINIMUM_LIBRARY_VERSION + " or later. Install a current " + PACKAGE_NAME
+                    + " package, or the library from a current release's overlay image or tarball.");
 
         var version = parse(text);
         if (version == null)
@@ -112,11 +165,14 @@ final class LinuxPackageVersion {
                     + "', is not one this package can read (expected major.minor.patch), so '" + path + "' can't be shown to be version "
                     + MINIMUM_LIBRARY_VERSION + " or later.");
 
-        // A pre-release (1.0.0~rc1) sorts before the release it names.
-        var order = Arrays.compare(version.numbers(), MINIMUM);
-        if (order < 0 || (order == 0 && version.prerelease()))
+        if (isOlder(version, MINIMUM))
             throw new SecurityException("'" + path + "' is HkdfGuard native library version " + text + " (the installed " + PACKAGE_NAME
                     + " package), older than the minimum this package accepts (" + MINIMUM_LIBRARY_VERSION + "); install a current release.");
+
+        if (!isOlder(version, FIRST_WITH_NOTE))
+            throw new SecurityException("The installed " + PACKAGE_NAME + " package is version " + text + ", but '" + path
+                    + "' doesn't state its version, as the library does from " + FIRST_VERSION_WITH_NOTE
+                    + " on: the file is not that package's, and may be older. Reinstall the package.");
     }
 
     /**
@@ -169,6 +225,28 @@ final class LinuxPackageVersion {
 
     /** A package version's major, minor and patch numbers, and whether it is a pre-release of them. */
     record Version(int[] numbers, boolean prerelease) {
+    }
+
+    /**
+     * Reads the version in the library's note, as Cargo writes it: major.minor.patch and optionally "-"
+     * and a pre-release. Unlike a package's version ({@link #parse}), it has no epoch or revision, and
+     * "-" starts a pre-release. Null for anything else.
+     */
+    static Version parseStated(String text) {
+        var match = STATED_VERSION.matcher(text);
+        if (!match.matches())
+            return null;
+        var numbers = new int[MINIMUM.length];
+        for (var i = 0; i < numbers.length; i++) {
+            try {
+                numbers[i] = Integer.parseInt(match.group(i + 1));
+            } catch (NumberFormatException e) {
+                return null; // digits alone, but too large
+            }
+            if (numbers[i] > 0xFFFF)
+                return null;
+        }
+        return new Version(numbers, match.group(4) != null);
     }
 
     /**
