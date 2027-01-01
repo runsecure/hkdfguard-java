@@ -120,7 +120,7 @@
     <!-- hkdfguard-cache-awssecretsmanager and
          hkdfguard-pipeline-awssecretsmanager. One BOM version pins
          every AWS SDK module together. -->
-    <awssdk.version>2.61.4</awssdk.version>
+    <awssdk.version>2.61.8</awssdk.version>
     <!-- hkdfguard-cache-azurekeyvault and
          hkdfguard-pipeline-azurekeyvault. The Azure SDK BOM
          pins every com.azure library together. -->
