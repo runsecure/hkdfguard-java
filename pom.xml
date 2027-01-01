@@ -139,8 +139,8 @@
          plexus-utils 3.6.0 or 4.0.2, which have GHSA-6fmv-xxpf-w3cw (directory traversal when
          extracting an archive); these are the fixed releases of each line, set on each plugin's
          own class path. Drop an override once its plugin brings a fixed version itself. -->
-    <plexus-utils3.version>3.6.1</plexus-utils3.version>
-    <plexus-utils4.version>4.0.3</plexus-utils4.version>
+    <plexus-utils3.version>4.3.0</plexus-utils3.version>
+    <plexus-utils4.version>4.3.0</plexus-utils4.version>
 
     <!-- The native interop module calls the native library through the FFM API, a restricted
          API: tests grant it native access explicitly rather than relying on the JDK's warning. -->
