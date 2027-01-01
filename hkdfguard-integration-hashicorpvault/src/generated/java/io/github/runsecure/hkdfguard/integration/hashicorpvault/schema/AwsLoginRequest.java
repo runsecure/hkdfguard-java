@@ -11,13 +11,13 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 public final class AwsLoginRequest implements VaultModel {
     private String iamHttpRequestMethod;
     private String iamRequestBody;
-    private String iamRequestHeaders;
+    private char[] iamRequestHeaders;
     private String iamRequestUrl;
     private String identity;
-    private String nonce;
+    private char[] nonce;
     private String pkcs7;
     private String role;
-    private String signature;
+    private char[] signature;
 
     /** An empty model: set what it should hold. */
     public AwsLoginRequest() {
@@ -66,20 +66,35 @@ public final class AwsLoginRequest implements VaultModel {
     /**
      * Key/value pairs of headers for use in the sts:GetCallerIdentity HTTP requests headers when auth_type is iam. Can be either a Base64-encoded, JSON-serialized string, or a JSON object of key/value pairs. This must at a minimum include the headers over which AWS has included a signature.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getIamRequestHeaders() {
+    public char[] getIamRequestHeaders() {
         return iamRequestHeaders;
     }
 
     /**
      * Key/value pairs of headers for use in the sts:GetCallerIdentity HTTP requests headers when auth_type is iam. Can be either a Base64-encoded, JSON-serialized string, or a JSON object of key/value pairs. This must at a minimum include the headers over which AWS has included a signature.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AwsLoginRequest setIamRequestHeaders(char[] value) {
+        this.iamRequestHeaders = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setIamRequestHeaders(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AwsLoginRequest setIamRequestHeaders(String value) {
-        this.iamRequestHeaders = value;
+        this.iamRequestHeaders = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -126,20 +141,35 @@ public final class AwsLoginRequest implements VaultModel {
     /**
      * The nonce to be used for subsequent login requests when auth_type is ec2. If this parameter is not specified at all and if reauthentication is allowed, then the backend will generate a random nonce, attaches it to the instance's identity access list entry and returns the nonce back as part of auth metadata. This value should be used with further login requests, to establish client authenticity. Clients can choose to set a custom nonce if preferred, in which case, it is recommended that clients provide a strong nonce. If a nonce is provided but with an empty value, it indicates intent to disable reauthentication. Note that, when 'disallow_reauthentication' option is enabled on either the role or the role tag, the 'nonce' holds no significance.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getNonce() {
+    public char[] getNonce() {
         return nonce;
     }
 
     /**
      * The nonce to be used for subsequent login requests when auth_type is ec2. If this parameter is not specified at all and if reauthentication is allowed, then the backend will generate a random nonce, attaches it to the instance's identity access list entry and returns the nonce back as part of auth metadata. This value should be used with further login requests, to establish client authenticity. Clients can choose to set a custom nonce if preferred, in which case, it is recommended that clients provide a strong nonce. If a nonce is provided but with an empty value, it indicates intent to disable reauthentication. Note that, when 'disallow_reauthentication' option is enabled on either the role or the role tag, the 'nonce' holds no significance.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AwsLoginRequest setNonce(char[] value) {
+        this.nonce = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setNonce(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AwsLoginRequest setNonce(String value) {
-        this.nonce = value;
+        this.nonce = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -186,20 +216,35 @@ public final class AwsLoginRequest implements VaultModel {
     /**
      * Base64 encoded SHA256 RSA signature of the instance identity document. This needs to be supplied along with 'identity' parameter.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getSignature() {
+    public char[] getSignature() {
         return signature;
     }
 
     /**
      * Base64 encoded SHA256 RSA signature of the instance identity document. This needs to be supplied along with 'identity' parameter.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AwsLoginRequest setSignature(char[] value) {
+        this.signature = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setSignature(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AwsLoginRequest setSignature(String value) {
-        this.signature = value;
+        this.signature = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -240,13 +285,13 @@ public final class AwsLoginRequest implements VaultModel {
         var model = new AwsLoginRequest();
         model.iamHttpRequestMethod = json.member("iam_http_request_method").readString();
         model.iamRequestBody = json.member("iam_request_body").readString();
-        model.iamRequestHeaders = json.member("iam_request_headers").readString();
+        model.iamRequestHeaders = json.member("iam_request_headers").readChars();
         model.iamRequestUrl = json.member("iam_request_url").readString();
         model.identity = json.member("identity").readString();
-        model.nonce = json.member("nonce").readString();
+        model.nonce = json.member("nonce").readChars();
         model.pkcs7 = json.member("pkcs7").readString();
         model.role = json.member("role").readString();
-        model.signature = json.member("signature").readString();
+        model.signature = json.member("signature").readChars();
         return model;
     }
 }

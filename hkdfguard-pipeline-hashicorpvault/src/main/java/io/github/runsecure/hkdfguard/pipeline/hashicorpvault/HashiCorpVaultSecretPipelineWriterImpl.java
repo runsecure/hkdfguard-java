@@ -1,9 +1,10 @@
 package io.github.runsecure.hkdfguard.pipeline.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenSource;
@@ -30,18 +31,22 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from one HashiCorp Vault KV
- * secrets engine, encrypts each with a {@link PipelineDataProtector} as soon as it is read, and
+ * secrets engine, encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and
  * writes them out as one file per secret - the folder layout FilePerSecretCacheImpl reads at
  * runtime. It is independent of hkdfguard-cache-hashicorpvault's runtime cache, and of any key ring.
  * Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
  * <pre>{@code
- * try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+ * try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3,
+ *             AeadAlgorithm.AES_256_GCM); // or AeadAlgorithm.CHACHA20_POLY1305
  *         var token = new StaticVaultTokenSource(vaultToken);
  *         var writer = new HashiCorpVaultSecretPipelineWriterImpl(address, token, protector,
  *                 List.of("myapp/db#username", "myapp/db#password", "myapp/api"), null)) {
  *     writer.pullSecretsAsync().join();
  *     writer.writeProtectedSecretFiles(Path.of("C:\\HkdfGuardSecrets\\myapp"));
- *     // Then hand protector.getKeyAsBase64() to the wrap tool, and register the key at version 3.
+ *     // Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+ *     // for signed delivery - with protector.writeDekAsync(stdin).join(), and deploy the host's
+ *     // key file entry with it: version 3, the key file's path, and protector.getAlgorithm().
+ *     // The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
  * }
  * }</pre>
  * <p>
@@ -53,6 +58,13 @@ import java.util.concurrent.TimeoutException;
  * {@link #MAX_SECRET_NAME_LENGTH} characters - is refused. Each secret is read once (GET on its path;
  * for KV version 2, its latest version), so the token's policy needs only {@code read}, never
  * {@code list}.
+ * <p>
+ * A response that holds its {@code data} object twice, or anything after its JSON, is refused with
+ * an InvalidSecretDataException, as hkdfguard-cache-hashicorpvault's cache refuses it.
+ * <p>
+ * A 200 without Vault's envelope - for KV version 2 an object at {@code data.metadata}, for version 1
+ * one at {@code data} - isn't Vault's answer (a proxy's JSON, say): it fails with an
+ * InvalidSecretDataException rather than reading as a missing secret.
  * <p>
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, is missing. A KV version 2 engine read as version 1
@@ -71,7 +83,8 @@ import java.util.concurrent.TimeoutException;
  * done. java.net.http takes a header's value only as a String, though, and a Java String can't be
  * zeroed: each request's token becomes one String, referenced only by that request, which stays in
  * memory until the garbage collector reuses it, as with the transit key wrapper. Requests go to /v1/
- * under Vault's address, which must be https except on loopback, and the writer's own HttpClient
+ * under Vault's address, which must be https - or, with the options' allowLoopbackHttp, http on a
+ * loopback IP address - and the writer's own HttpClient
  * follows no redirects. Each read runs on a virtual thread of its own, which cancelling the pull
  * interrupts. Close the writer to release its connections.
  */
@@ -92,11 +105,14 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
     private final String namespace;
     private final String readBase;
     private final List<String> dataPath;
+    // The object every success response holds, whatever the secret does.
+    private final List<String> envelopePath;
     private volatile boolean closed;
 
     /**
      * @param address     Vault's address, e.g. https://vault.example.com:8200 - the same value as
-     *                    VAULT_ADDR. Must be https, except on a loopback address. A path, if any, is
+     *                    VAULT_ADDR. Must be https, or - with the options' allowLoopbackHttp -
+     *                    http on a loopback IP address. A path, if any, is
      *                    kept as a prefix (Vault behind a reverse proxy).
      * @param tokenSource supplies the token every read is made with. Owned by the caller: the writer
      *                    never closes it.
@@ -109,22 +125,25 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name that isn't a
      *                                  path (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
-     *                                  name, in any case; or the options are invalid: a mount path,
+     *                                  name, in any case, or (KV version 1, without
+     *                                  allowReservedMountSegments) one with a segment sys, auth
+     *                                  or identity; or the options are invalid: a mount path,
      *                                  default key or namespace that isn't one, a timeout that isn't
      *                                  positive, a retry count or delay out of range, an HttpClient
      *                                  that follows redirects without allowRedirects, or TLS options
      *                                  given with an HttpClient or that can't be read; or address
-     *                                  isn't https (or http on loopback), or holds credentials, a
+     *                                  isn't https (or allowed http on loopback), or holds credentials, a
      *                                  query or a fragment
      */
-    public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineDataProtector protector,
+    public HashiCorpVaultSecretPipelineWriterImpl(URI address, VaultTokenSource tokenSource, PipelineValueEncryptor protector,
             List<String> secretNames, HashiCorpVaultPipelineOptions options) {
-        super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey());
+        super(protector, secretNames, HashiCorpVaultSecretPipelineWriterImpl::isValidSecretName, orDefaults(options).defaultKey(),
+                orDefaults(options).allowPartial());
         this.tokenSource = Objects.requireNonNull(tokenSource, "tokenSource");
         options = orDefaults(options);
-        var apiBase = VaultHttp.apiBase(address, "a token");
+        var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
-        VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
+        VaultHttp.checkSettings(options.mountPath(), options.allowReservedMountSegments(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         var supplied = options.httpClient();
         VaultHttp.checkRedirects(supplied, options.allowRedirects());
 
@@ -136,9 +155,20 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         if (options.kvVersion() == VaultKvVersion.V2) {
             this.readBase = apiBase + options.mountPath() + "/data/";
             this.dataPath = List.of("data", "data");
+            this.envelopePath = List.of("data", "metadata");
         } else {
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
+            this.envelopePath = dataPath;
+        }
+        // A KV version 1 name goes straight after the mount path; if that is really a namespace, a
+        // name with a segment sys, auth or identity can read the namespace's own API.
+        if (options.kvVersion() != VaultKvVersion.V2) {
+            for (var secretName : secretNames) {
+                var separator = secretName.indexOf(KEY_SEPARATOR);
+                VaultHttp.checkSecretPathAfterMount(separator < 0 ? secretName : secretName.substring(0, separator),
+                        options.allowReservedMountSegments());
+            }
         }
 
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
@@ -233,30 +263,39 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
     }
 
     private Map<String, String> readResponse(String path, int status, InputStream stream, List<SecretRequest> requests) throws IOException {
-        try (var body = ResponseBody.read(stream)) {
-            if (status >= 200 && status < 300)
+        if (status >= 200 && status < 300) {
+            try (var body = ResponseBody.read(stream)) {
                 return protectValues(body.buffer(), body.length(), requests);
-
-            // An error response holds no secret: read whole, as Vault's error list.
-            var errors = VaultHttp.readErrors(body.buffer(), body.length());
-
-            // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version
-            // 2 secret whose latest version is deleted, with its metadata and none. A 404 naming an
-            // error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is
-            // one warning that the path is invalid for a versioned engine: the engine is KV version
-            // 2, read as version 1, and every secret would otherwise be missing.
-            if (status == 404 && errors != null && errors.isEmpty()) {
-                var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(body.buffer(), 0, body.length()), "warnings"));
-                if (mismatch != null)
-                    throw new VaultRequestException("Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
-                            + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2."
-                            + " Vault warned: " + mismatch, status);
-                return Map.of();
             }
-
-            var detail = errors != null && !errors.isEmpty() ? ": " + String.join("; ", errors) : "";
-            throw new VaultRequestException("Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status) + detail, status);
         }
+
+        // An error response holds no secret, and its status decides whether the read is retried, so
+        // it is never refused for its size: up to ErrorResponseBody.MAX_BODY_LENGTH is read as
+        // Vault's error list, and a longer one - a proxy's page - is a failure without detail.
+        var bytes = stream.readNBytes(ErrorResponseBody.MAX_BODY_LENGTH);
+        var errors = stream.read() < 0 ? VaultHttp.readErrors(bytes, bytes.length) : null;
+
+        // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version
+        // 2 secret whose latest version is deleted, with its metadata and none. A 404 naming an
+        // error (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is
+        // one warning that the path is invalid for a versioned engine: the engine is KV version
+        // 2, read as version 1, and every secret would otherwise be missing.
+        // {}, {"message":"not found"} and the like aren't Vault's either (VaultHttp.readErrors).
+        if (status == 404 && (errors == null || errors.isEmpty())) {
+            var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
+            if (mismatch != null) {
+                var mismatched = "Vault refused to read '" + path + "': 404" + VaultHttp.reasonPhrase(status)
+                        + ": the engine is KV version 2, but this writer reads it as version 1; set the options' kvVersion to V2.";
+                throw new VaultRequestException(mismatched + " Vault warned: " + LogText.quote(mismatch, 512), mismatched, status);
+            }
+            if (errors != null)
+                return Map.of();
+        }
+
+        // Vault's errors are its own text: in the message, never in what HkdfGuard logs.
+        var refused = "Vault refused to read '" + path + "': " + status + VaultHttp.reasonPhrase(status);
+        var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
+        throw new VaultRequestException(refused + detail, refused + ".", status);
     }
 
     // The warning Vault gives for a KV version 1 read of a KV version 2 engine, or null.
@@ -275,13 +314,17 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         try {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
                 throw new InvalidSecretDataException("Vault's response isn't a JSON object.");
-            if (!moveToObject(reader, dataPath))
+            // The whole body is walked, as the cache walks it, so both refuse the same responses.
+            var range = findObject(reader, dataPath);
+            if (reader.read())
+                throw new InvalidSecretDataException("Vault's response holds more than one JSON value.");
+            if (!JsonReader.hasObject(json, length, envelopePath))
+                throw new InvalidSecretDataException("Vault's response has no '" + String.join(".", envelopePath) + "' object.");
+            if (range == null)
                 return values;
 
             // The data object, copied whole for protectKeys to read; zeroed once it has.
-            var start = reader.tokenStart();
-            reader.skip();
-            var data = Arrays.copyOfRange(json, start, reader.bytesConsumed());
+            var data = Arrays.copyOfRange(json, range[0], range[1]);
             try {
                 protectKeys(data, data.length, requests, values);
             } finally {
@@ -294,23 +337,35 @@ public final class HashiCorpVaultSecretPipelineWriterImpl extends SecretPipeline
         }
     }
 
-    // Leaves the reader at the start of the object path leads to; false if it leads to none.
-    private static boolean moveToObject(JsonReader reader, List<String> path) {
-        for (var name : path) {
-            var found = false;
-            while (!found && nextProperty(reader)) {
-                var isNext = reader.valueTextEquals(name);
-                reader.read();
-                if (isNext && reader.token() == Token.START_OBJECT)
-                    found = true;
-                else
-                    reader.skip();
+    // Reads the object reader is at the start of to its end, and returns where in the body the object
+    // path leads to starts and ends, or null if it leads to none. A name on the path that the object
+    // holds twice is refused, as SecretJsonBody refuses it for the cache: which of the two a reader
+    // takes would otherwise be the reader's choice.
+    private static int[] findObject(JsonReader reader, List<String> path) {
+        int[] range = null;
+        var seen = false;
+        while (nextProperty(reader)) {
+            var isNext = reader.valueTextEquals(path.get(0));
+            reader.read();
+            if (!isNext) {
+                reader.skip();
+                continue;
             }
+            if (seen)
+                throw new InvalidSecretDataException("Vault's response holds '" + path.get(0) + "' more than once.");
+            seen = true;
 
-            if (!found)
-                return false;
+            if (reader.token() != Token.START_OBJECT) {
+                reader.skip();
+            } else if (path.size() > 1) {
+                range = findObject(reader, path.subList(1, path.size()));
+            } else {
+                var start = reader.tokenStart();
+                reader.skip();
+                range = new int[] {start, reader.bytesConsumed()};
+            }
         }
-        return true;
+        return range;
     }
 
     private static boolean nextProperty(JsonReader reader) {

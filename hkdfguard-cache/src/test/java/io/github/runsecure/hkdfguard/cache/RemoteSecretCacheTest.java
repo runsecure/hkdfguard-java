@@ -137,11 +137,17 @@ class RemoteSecretCacheTest {
     }
 
     @Test
-    void aFetchThatSetsNothing_IsMissing_AndIsFetchedAgainNextTime() {
+    void aFetchThatSetsNothing_IsMissing_AndIsFetchedAgainOnceTheMissIsForgotten() {
         var cache = create();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        cache.nanoTime = now::get;
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         cache.set("later", "now here");
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, cache.fetches.size());
+
+        now.addAndGet(RemoteSecretCacheOptions.DEFAULT_MISS_RETENTION.toNanos());
         assertEquals("now here", decryptString(cache, "later"));
         assertEquals(2, cache.fetches.size());
     }
@@ -209,6 +215,7 @@ class RemoteSecretCacheTest {
             kept[0] = sink;
             throw new Unreachable("unreachable");
         };
+        cache.invalidate("item"); // forgets the miss, so the next lookup fetches
         assertThrows(Unreachable.class, () -> cache.decrypt("item", new byte[16]));
         assertThrows(IllegalStateException.class, () -> kept[0].setText("late"));
     }
@@ -291,6 +298,7 @@ class RemoteSecretCacheTest {
                 throw new Unreachable("boom");
             };
             assertThrows(Unreachable.class, () -> cache.decrypt("other", new byte[16]));
+            assertThrows(java.util.concurrent.CompletionException.class, () -> cache.decryptAsync("other", new byte[16]).join());
         });
 
         // The secret's own spelling, not its escaped entry name.
@@ -299,6 +307,22 @@ class RemoteSecretCacheTest {
                 && e.eventId() == HkdfGuardLog.SENSITIVE_OPERATION_LOGGED && e.message().contains("prod/Item")));
         assertTrue(entries.stream().anyMatch(e -> e.level() == Level.ERROR && e.exception() instanceof Unreachable));
         assertTrue(entries.stream().noneMatch(e -> e.message().contains("never-logged")));
+        // A failed fetch never says it completed, and is logged once: by the fetch, not again by the decrypt.
+        assertTrue(entries.stream().noneMatch(e -> e.eventId() == HkdfGuardLog.SENSITIVE_OPERATION_LOGGED && e.message().contains("other")));
+        assertEquals(2, entries.stream().filter(e -> e.level() == Level.ERROR).count());
+    }
+
+    @Test
+    void aCachedValueThatCantBeDecrypted_IsLogged() {
+        var logger = new RecordingLogger();
+        var cache = new FakeRemoteSecretCache(ring, SecretNameMatching.EXACT, logger);
+        cache.set("item", "value");
+
+        assertThrows(IllegalArgumentException.class, () -> cache.decrypt("item", new byte[1]));
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(HkdfGuardLog.OPERATION_FAILED, logger.entries().getFirst().eventId());
+        assertTrue(logger.entries().getFirst().message().contains("decrypt"));
     }
 
     @Test
@@ -347,5 +371,52 @@ class RemoteSecretCacheTest {
         } catch (InterruptedException | TimeoutException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // 2026-12-23 L-10: a lookup in another spelling joins the fetch already running for the secret,
+    // rather than starting a second one that could finish first and be overwritten by the older.
+    @Test
+    void ignoreAsciiCase_ALookupInAnotherSpelling_JoinsTheRunningFetch() throws Exception {
+        var cache = create(SecretNameMatching.IGNORE_ASCII_CASE);
+        cache.set("Db-Password", "value");
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        cache.onFetch = (name, sink) -> {
+            started.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            sink.setText("value");
+        };
+
+        var first = java.util.concurrent.CompletableFuture.supplyAsync(() -> decryptString(cache, "db-password"));
+        started.await();
+        var second = java.util.concurrent.CompletableFuture.supplyAsync(() -> decryptString(cache, "DB-PASSWORD"));
+        Thread.sleep(50);
+        release.countDown();
+
+        assertEquals("value", first.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("value", second.get(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals(1, cache.fetches.size(), String.valueOf(cache.fetches));
+    }
+
+    // 2026-12-23 L-11: a fetch that an invalidation overtook remembers no miss: what it didn't find
+    // may exist now, and invalidate promises the next lookup fetches.
+    @Test
+    void anInvalidationDuringAFetch_KeepsItsMissFromBeingRemembered() {
+        var cache = create();
+        cache.onFetch = (name, sink) -> {
+            // The secret is created while the fetch that didn't find it is still running.
+            cache.set("item", "value");
+            cache.invalidate("item");
+            cache.onFetch = null;
+        };
+
+        assertTrue(cache.findMaxDecryptedLength("item").isEmpty());
+
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(2, cache.fetches.size(), String.valueOf(cache.fetches));
     }
 }

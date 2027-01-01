@@ -98,6 +98,28 @@ class GoDurationAndJsonTest {
         assertThrows(VaultJsonException.class, () -> json.member("int").readInteger());
         assertThrows(VaultJsonException.class, () -> JsonValue.of("x").readDouble());
         assertThrows(VaultJsonException.class, () -> JsonValue.parse("true").readLong());
+    }
+
+    @Test
+    void aNumberLongerThanTheLimit_IsRefused_BeforeAnyTimeIsSpentParsingIt() {
+        var atLimit = "9".repeat(JsonValue.MAX_NUMBER_LENGTH);
+        var over = atLimit + "9";
+        // Long enough that turning it into a number would take minutes; refused at once.
+        var huge = "1".repeat(4_000_000);
+
+        assertEquals(new java.math.BigDecimal(atLimit), JsonValue.parse("{\"n\":" + atLimit + "}").member("n").asBigDecimal());
+        for (var number : java.util.List.of(over, huge, "-" + atLimit, "1." + atLimit, "1e" + atLimit)) {
+            var e = assertThrows(VaultJsonException.class, () -> JsonValue.parse("{\"data\":{\"n\":[" + number + "]}}"));
+            assertTrue(e.getMessage().contains("number over " + JsonValue.MAX_NUMBER_LENGTH), e.getMessage());
+        }
+
+        // A string is read leniently as a number, so it is held to the same limit when it is.
+        var text = JsonValue.parse("\"" + huge + "\"");
+        assertEquals(huge, text.readString());
+        assertThrows(VaultJsonException.class, text::readLong);
+        assertThrows(VaultJsonException.class, text::readInteger);
+        assertThrows(VaultJsonException.class, text::readDouble);
+        assertEquals(7L, JsonValue.parse("\" 7 \"").readLong());
         assertThrows(VaultJsonException.class, () -> JsonValue.parse("[]").readDouble());
     }
 
@@ -160,6 +182,34 @@ class GoDurationAndJsonTest {
     }
 
     @Test
+    void jsonOfMoreValuesThanAreRead_IsRefused() {
+        // The array is one value, and each element another.
+        var most = ("[" + "0,".repeat(JsonValue.MAX_VALUES - 2) + "0]").getBytes(StandardCharsets.US_ASCII);
+        var over = ("[" + "0,".repeat(JsonValue.MAX_VALUES - 1) + "0]").getBytes(StandardCharsets.US_ASCII);
+
+        assertEquals(JsonValue.MAX_VALUES - 1, JsonValue.parse(most, most.length).readList(JsonValue::readLong).size());
+        var e = assertThrows(VaultJsonException.class, () -> JsonValue.parse(over, over.length));
+        assertTrue(e.getMessage().contains("more than " + JsonValue.MAX_VALUES + " values"), e.getMessage());
+    }
+
+    @Test
+    void aResponsesValues_AreCountedTogether_WhicheverMemberHoldsThem() {
+        // Neither member is over the limit; the two together are.
+        var half = "[" + "0,".repeat(JsonValue.MAX_VALUES / 2) + "0]";
+        var one = ("{\"data\":{\"keys\":" + half + "}}").getBytes(StandardCharsets.US_ASCII);
+        var both = ("{\"data\":{\"keys\":" + half + "},\"auth\":{\"policies\":" + half + "}}").getBytes(StandardCharsets.US_ASCII);
+        var omitted = ("{\"data\":{\"skipped\":" + half + ",\"keys\":" + half + "}}").getBytes(StandardCharsets.US_ASCII);
+
+        assertEquals(JsonValue.MAX_VALUES / 2 + 1,
+                VaultResponseReader.read(one, one.length, TestRings.protector(), JsonValue::readJsonMap).data().get("keys").asList().size());
+        assertThrows(VaultJsonException.class, () -> VaultResponseReader.read(both, both.length, TestRings.protector(), JsonValue::readJsonMap));
+        assertThrows(VaultJsonException.class, () -> VaultResponseReader.read(omitted, omitted.length, TestRings.protector(), JsonValue::readJsonMap));
+        // A member that is skipped is never read into values, so counts for nothing.
+        assertEquals(1, VaultResponseReader.read(omitted, omitted.length, TestRings.protector(), JsonValue::readJsonMap,
+                java.util.Set.of("skipped")).data().size());
+    }
+
+    @Test
     void readObject_IsPlainJava() {
         var value = JsonValue.parse("{\"a\":[1,\"two\",true,null,{\"b\":2.5}]}").readObject();
 
@@ -177,16 +227,16 @@ class GoDurationAndJsonTest {
     }
 
     @Test
-    void toString_IsCompactJson_AndEqualityIsStructural() {
+    void toJson_IsCompactJson_AndEqualityIsStructural() {
         var text = "{\"s\":\"a\\\"b\\n\u00e9\",\"n\":-1.5e3,\"l\":[true,false,null],\"o\":{}}";
         var json = JsonValue.parse(" " + text + " ");
 
-        assertEquals(text.replace("\\u00e9", "\u00e9"), json.toString());
-        assertEquals(json, JsonValue.parse(json.toString()));
+        assertEquals(text.replace("\\u00e9", "\u00e9"), json.toJson());
+        assertEquals(json, JsonValue.parse(json.toJson()));
         assertEquals(json.hashCode(), JsonValue.parse(text).hashCode());
         assertNotEquals(json, JsonValue.parse("{}"));
-        assertEquals("\"x\"", JsonValue.of("x").toString());
-        assertEquals("null", JsonValue.NULL.toString());
+        assertEquals("\"x\"", JsonValue.of("x").toJson());
+        assertEquals("null", JsonValue.NULL.toJson());
     }
 
     @Test

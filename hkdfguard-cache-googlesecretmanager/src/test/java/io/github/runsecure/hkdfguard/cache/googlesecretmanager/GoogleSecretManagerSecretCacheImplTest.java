@@ -219,15 +219,20 @@ class GoogleSecretManagerSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         var cache = create();
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         google.set("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, google.accesses.size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, google.accesses.size());
+        assertEquals(2, google.accesses.size());
     }
 
     @Test
@@ -254,12 +259,28 @@ class GoogleSecretManagerSecretCacheImplTest {
     }
 
     @Test
-    void aPayloadWithoutAChecksum_IsAccepted() {
+    void aPayloadWithoutAChecksum_IsRefused_AndZeroed() {
         var cache = create();
         google.set("item", "value");
         google.tamper = r -> r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
 
+        var e = assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
+        assertTrue(e.getMessage().contains("CRC32C"));
+        assertFalse(e.getMessage().contains("value"));
+        assertTheOneResponseWasZeroed();
+
+        // Nothing was cached: once the checksum is back, the secret is fetched and served.
+        google.tamper = null;
         assertEquals("value", decryptString(cache, "item"));
+    }
+
+    @Test
+    void anEmptyPayloadWithoutAChecksum_IsRefused() {
+        var cache = create();
+        google.set("empty", new byte[0]);
+        google.tamper = r -> r.toBuilder().setPayload(r.getPayload().toBuilder().clearDataCrc32C()).build();
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("empty", new byte[16]));
     }
 
     @Test
@@ -442,6 +463,9 @@ class GoogleSecretManagerSecretCacheImplTest {
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "p/secrets/other", ring, null));
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "my project", ring, null));
         assertThrows(IllegalArgumentException.class, () -> new GoogleSecretManagerSecretCacheImpl(client, "projé", ring, null));
+        // The refused ID is quoted (LogText), so it can't forge a log line.
+        assertFalse(assertThrows(IllegalArgumentException.class,
+                () -> new GoogleSecretManagerSecretCacheImpl(client, "p\nforged", ring, null)).getMessage().contains("\n"));
 
         // A project number, and a legacy domain-scoped ID, are both fine.
         new GoogleSecretManagerSecretCacheImpl(client, "123456789012", ring, null);

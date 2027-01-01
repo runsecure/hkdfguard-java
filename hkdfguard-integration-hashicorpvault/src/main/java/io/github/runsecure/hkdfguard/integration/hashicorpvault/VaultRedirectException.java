@@ -19,7 +19,8 @@ public final class VaultRedirectException extends VaultRequestException {
     private final URI requestUri;
 
     VaultRedirectException(int statusCode, String reason, URI redirectLocation, String requestMethod, URI requestUri) {
-        super(statusCode + ": redirect error: " + reason, statusCode);
+        // The reason is the client's own, never Vault's text: logged as it is.
+        super(statusCode + ": redirect error: " + reason, statusCode + ": redirect error: " + reason, statusCode);
         this.reason = reason;
         this.redirectLocation = redirectLocation;
         this.requestMethod = requestMethod;
@@ -31,7 +32,7 @@ public final class VaultRedirectException extends VaultRequestException {
         return reason;
     }
 
-    /** Where the redirect pointed, if that could be read; null otherwise. */
+    /** Where the redirect pointed, if that could be read; null otherwise. Its query values are hidden as {@link #requestUri}'s are. */
     public URI redirectLocation() {
         return redirectLocation;
     }
@@ -41,7 +42,7 @@ public final class VaultRedirectException extends VaultRequestException {
         return requestMethod;
     }
 
-    /** The URI of the redirected request. */
+    /** The URI of the redirected request. Of its query, only the values of {@code list} and {@code version} are kept; every other reads REDACTED, since a query can hold a credential. */
     public URI requestUri() {
         return requestUri;
     }

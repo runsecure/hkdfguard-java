@@ -2,7 +2,7 @@ package io.github.runsecure.hkdfguard.cache;
 
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedCacheBase;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
@@ -14,12 +14,19 @@ import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 
 /**
@@ -42,12 +49,27 @@ import org.slf4j.Logger;
  * A name whose secret {@link #isValidName} rejects, or whose key isn't one, is reported missing
  * without a fetch, so a cache can sit in a {@link ProtectedCacheCollectionImpl} beside sources with
  * other naming rules. A name the fetch hands no value for, or an empty one, is reported missing -
- * decrypt returns 0 - and isn't remembered, so it is fetched again on the next request (a key a
- * cached secret doesn't hold costs a fetch every time). An exception from {@link #fetch} propagates
- * to the caller unchanged, and nothing that fetch handed over is cached. Concurrent lookups of the
- * same uncached secret - of any of its keys, synchronous or asynchronous - share one fetch. A
- * cached value is kept for the life of the instance: a later fetch of the same secret adds keys
- * that weren't cached yet, but never replaces one that was.
+ * decrypt returns 0 - and the miss is remembered for
+ * {@link RemoteSecretCacheOptions#missRetention()} (5 seconds unless configured), during which the
+ * name is reported missing without another fetch; a key a cached secret doesn't hold is remembered
+ * the same way. An exception from {@link #fetch} propagates to the caller unchanged, and nothing
+ * that fetch handed over is cached. Concurrent lookups of the same uncached secret - of any of its
+ * keys, synchronous or asynchronous - share one fetch.
+ * <p>
+ * <b>How long a value is cached.</b> Unless {@link RemoteSecretCacheOptions#maxAge()} is set, a
+ * fetched secret is served for the life of the instance, or until {@link #invalidate} forgets it.
+ * It is fetched again when a lookup finds it older than the maximum age, when a lookup asks for a
+ * key it wasn't fetched with, and when the ring no longer holds the key it was encrypted under (a
+ * superseded ephemeral key whose retention ran out). Every successful fetch replaces all that was
+ * cached for the secret - its whole value and every key - with what that fetch handed over, so
+ * the keys of one secret come from one read of it; a fetch that finds the secret gone removes
+ * them. When a secret that must be fetched again can't be, the lookup fails with the fetch's
+ * exception: the old value is not served in its place.
+ * <p>
+ * With {@link RemoteSecretCacheOptions#fetchTimeout()} set, a fetch that runs longer is cancelled
+ * and every lookup waiting on it fails with a {@link TimeoutException} wrapped in a
+ * {@link CompletionException}; decrypt and findMaxDecryptedLength then fetch through
+ * {@link #fetchAsync} too, waiting for it, so that the fetch can be abandoned.
  * <p>
  * decryptAsync and findMaxDecryptedLengthAsync fetch through {@link #fetchAsync}, which a store
  * with an asynchronous client overrides, so a miss doesn't block the caller's thread; decrypt and
@@ -63,7 +85,9 @@ import org.slf4j.Logger;
  * <p>
  * Telemetry: each fetch is a {@link SpanNames.Cache#POPULATE} span on
  * {@link HkdfGuardTelemetry#CACHE}, counted in {@link CacheMetrics#operations()} as "success",
- * "not_found" or "error"; with sensitive logging on, the secret's name (never a value) is logged.
+ * "not_found" or "error"; with sensitive logging on, the secret's name (never a value) is logged
+ * once the fetch has returned. Each decrypt is counted there too, and a cached value that couldn't be
+ * decrypted is logged as an error.
  */
 public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     /** Separates a secret's name from a key it holds: "app-config#api-key". */
@@ -78,9 +102,19 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     private static final AttributeKey<String> OPERATION_NAME = AttributeKey.stringKey(AttributeNames.OPERATION_NAME);
     private static final AttributeKey<String> RESULT = AttributeKey.stringKey(AttributeNames.RESULT);
 
+    // The most misses remembered at once; past it, expired ones are dropped, then all of them.
+    private static final int MAX_REMEMBERED_MISSES = 10_000;
+
     private final Store store;
     private final SecretNameMatching matching;
     private final Logger logger;
+    private final RemoteSecretCacheOptions options;
+    private final long maxAgeNanos;        // 0: no maximum age
+    private final long missRetentionNanos; // 0: misses aren't remembered
+    private final long fetchTimeoutNanos;  // 0: no timeout
+
+    /** The clock ages are measured on: System.nanoTime, which a test replaces to move time. */
+    volatile LongSupplier nanoTime = System::nanoTime;
 
     /**
      * @param keyRing  supplies the key every fetched secret is encrypted under. Owned by the
@@ -91,9 +125,58 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
      * @throws NullPointerException keyRing or matching is null
      */
     protected RemoteSecretCache(KeyRing keyRing, SecretNameMatching matching, Logger logger) {
+        this(keyRing, matching, logger, null);
+    }
+
+    /**
+     * @param keyRing  supplies the key every fetched secret is encrypted under. Owned by the
+     *                 caller: the cache never closes keys.
+     * @param matching how the secret store matches names
+     * @param logger   optional; receives a debug log per fetched name when sensitive logging is
+     *                 enabled, and an error log per failed fetch
+     * @param options  how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                 null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException keyRing or matching is null
+     */
+    protected RemoteSecretCache(KeyRing keyRing, SecretNameMatching matching, Logger logger, RemoteSecretCacheOptions options) {
         this.store = new Store(this, Objects.requireNonNull(keyRing, "keyRing"));
         this.matching = Objects.requireNonNull(matching, "matching");
         this.logger = logger;
+        this.options = options != null ? options : RemoteSecretCacheOptions.defaults();
+        this.maxAgeNanos = nanos(this.options.maxAge());
+        this.missRetentionNanos = nanos(this.options.missRetention());
+        this.fetchTimeoutNanos = nanos(this.options.fetchTimeout());
+    }
+
+    // duration in nanoseconds, 0 for null, saturating at Long.MAX_VALUE.
+    private static long nanos(Duration duration) {
+        if (duration == null)
+            return 0;
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** How long this cache keeps fetched secrets and misses, and how long it waits for a fetch. */
+    public final RemoteSecretCacheOptions options() {
+        return options;
+    }
+
+    /**
+     * Forgets everything cached for the secret {@code name} belongs to - its whole value and every
+     * key, whichever of them name is - and any miss remembered for it, so the next lookup fetches
+     * the secret again. Call it after rotating or revoking a secret in the store, to stop this
+     * cache serving the old value. A fetch of the secret already running when this is called still
+     * caches what it read.
+     *
+     * @return true if a value was cached for the secret
+     * @throws NullPointerException name is null
+     */
+    public final boolean invalidate(String name) {
+        var entryName = entryNameFor(name);
+        return entryName != null && store.invalidate(Store.secretEntryNameOf(entryName));
     }
 
     /**
@@ -269,11 +352,11 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     private boolean populate(String secretEntryName) {
         var secretName = secretNameOf(secretEntryName);
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-            logPopulate(op.span(), secretName);
+            tracePopulate(op.span(), secretName);
             var sink = new SecretValueSink(store, secretEntryName);
             try {
                 fetch(secretName, sink);
-                return cache(sink);
+                return cache(secretEntryName, sink);
             } catch (RuntimeException | Error e) {
                 fail(sink, op.span(), e);
                 throw e;
@@ -287,7 +370,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     private CompletableFuture<Boolean> populateAsync(String secretEntryName) {
         var secretName = secretNameOf(secretEntryName);
         var span = HkdfGuardTelemetry.CACHE.getTracer().spanBuilder(SpanNames.Cache.POPULATE).startSpan();
-        logPopulate(span, secretName);
+        tracePopulate(span, secretName);
         var sink = new SecretValueSink(store, secretEntryName);
 
         CompletableFuture<Void> fetched;
@@ -301,11 +384,11 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         fetched.whenComplete((ignored, error) -> {
             try {
                 if (error != null) {
-                    var cause = KeyWrapperFutures.unwrap(error);
+                    var cause = FutureUtility.unwrap(error);
                     fail(sink, span, cause);
                     populated.completeExceptionally(new CompletionException(cause));
                 } else {
-                    populated.complete(cache(sink));
+                    populated.complete(cache(secretEntryName, sink));
                 }
             } catch (RuntimeException | Error e) {
                 populated.completeExceptionally(new CompletionException(e));
@@ -313,28 +396,35 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
                 span.end();
             }
         });
-        return KeyWrapperFutures.cancelling(populated, fetched);
+        return FutureUtility.cancelling(populated, fetched);
     }
 
-    private void logPopulate(Span span, String secretName) {
+    private static void tracePopulate(Span span, String secretName) {
         var telemetry = HkdfGuardTelemetry.CACHE;
-        if (!telemetry.isSensitiveLoggingEnabled())
-            return;
-
-        telemetry.logSensitiveOperation(span, SpanNames.Cache.POPULATE, Attributes.of(NAME, secretName));
-        HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, secretName);
+        if (telemetry.isSensitiveLoggingEnabled())
+            telemetry.logSensitiveOperation(span, SpanNames.Cache.POPULATE, Attributes.of(NAME, secretName));
     }
 
-    // Closes the sink and caches what it holds; false if it holds nothing.
-    private boolean cache(SecretValueSink sink) {
+    // Once a fetch has returned, whether or not it found the secret: an entry that says "completed"
+    // must not precede the outcome.
+    private void logPopulated(String secretEntryName) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, secretNameOf(secretEntryName));
+    }
+
+    // Closes the sink and caches what it holds in place of whatever was cached for the secret;
+    // false if it holds nothing, which also removes what was cached - the secret is gone.
+    private boolean cache(String secretEntryName, SecretValueSink sink) {
         var values = sink.close();
         if (values.isEmpty()) {
+            store.forget(secretEntryName);
+            logPopulated(secretEntryName);
             recordOperation("not_found");
             return false;
         }
 
-        // A fetch that began just after another finished may find values already stored; keep those.
-        values.forEach(store::add);
+        store.replace(secretEntryName, values);
+        logPopulated(secretEntryName);
         recordOperation("success");
         return true;
     }
@@ -352,7 +442,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
 
     // A failure rethrown on the thread that waited for it.
     private static RuntimeException propagate(Throwable failure) {
-        var cause = KeyWrapperFutures.unwrap(failure);
+        var cause = FutureUtility.unwrap(failure);
         if (cause instanceof RuntimeException runtime)
             return runtime;
         if (cause instanceof Error error)
@@ -363,38 +453,178 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
     /** The entries, keyed by entry name, and the fetches filling them. */
     static final class Store extends ProtectedCacheBase {
         private final RemoteSecretCache owner;
+        private final KeyRing keyRing;
 
-        // One fetch per uncached secret at a time, whichever of its names was asked for and however;
-        // removed once it completes, whatever the outcome.
-        private final ConcurrentHashMap<String, CompletableFuture<Boolean>> fetches = new ConcurrentHashMap<>();
+        // One fetch per uncached secret at a time, whichever of its names was asked for, in whatever
+        // spelling, and however: keyed by canonical secret entry name, as the entries are. Removed
+        // once it completes, whatever the outcome.
+        private final ConcurrentHashMap<String, Fetch> fetches = new ConcurrentHashMap<>();
+
+        // Counts invalidations. A fetch notes it when it starts; one that finishes after an
+        // invalidation remembers no miss, since what it didn't find may have been removed by that
+        // invalidation rather than missing from the store. Changed, and checked against, only while
+        // holding replacing.
+        private long invalidations;
+
+        // A fetch's future, with the invalidation count when it started.
+        private static final class Fetch extends CompletableFuture<Boolean> {
+            final long invalidationsAtStart;
+
+            Fetch(long invalidationsAtStart) {
+                this.invalidationsAtStart = invalidationsAtStart;
+            }
+        }
+
+        private Fetch newFetch() {
+            synchronized (replacing) {
+                return new Fetch(invalidations);
+            }
+        }
+
+        // By canonical secret entry name: the entries the secret's last fetch stored, and when.
+        // Changed, with those entries, only while holding replacing.
+        private final ConcurrentHashMap<String, Fetched> fetched = new ConcurrentHashMap<>();
+        private final Object replacing = new Object();
+
+        // By canonical entry name: when a lookup last found the store had no value for it.
+        private final ConcurrentHashMap<String, Long> misses = new ConcurrentHashMap<>();
+
+        private record Fetched(Set<String> entryNames, long at) {
+        }
 
         Store(RemoteSecretCache owner, KeyRing keyRing) {
             super(keyRing);
             this.owner = owner;
+            this.keyRing = keyRing;
+        }
+
+        @Override
+        protected void onDecryptFailed(Throwable failure) {
+            HkdfGuardLog.operationFailed(owner.logger, SpanNames.Cache.DECRYPT, failure);
         }
 
         KeyTrackingValue encryptEntry(String entryName, byte[] plaintext) {
             return encrypt(entryName, plaintext);
         }
 
-        void add(String entryName, KeyTrackingValue value) {
-            putEntryIfAbsent(entryName, value);
+        // Stores values as everything cached for the secret, removing what an earlier fetch stored
+        // and this one didn't hand over.
+        void replace(String secretEntryName, Map<String, KeyTrackingValue> values) {
+            var names = new HashSet<String>();
+            values.keySet().forEach(entryName -> names.add(canonicalName(entryName)));
+
+            synchronized (replacing) {
+                var previous = fetched.put(canonicalName(secretEntryName), new Fetched(Set.copyOf(names), owner.nanoTime.getAsLong()));
+                values.forEach(this::putEntry);
+                if (previous != null) {
+                    for (var entryName : previous.entryNames())
+                        if (!names.contains(entryName))
+                            removeEntry(entryName);
+                }
+            }
+            names.forEach(misses::remove);
+        }
+
+        // Removes everything cached for the secret; true if anything was.
+        boolean forget(String secretEntryName) {
+            synchronized (replacing) {
+                var previous = fetched.remove(canonicalName(secretEntryName));
+                if (previous == null)
+                    return false;
+
+                previous.entryNames().forEach(this::removeEntry);
+                return true;
+            }
+        }
+
+        // forget, and the misses remembered for the secret and its keys too. A fetch running now
+        // remembers no miss when it finishes (see Fetch).
+        boolean invalidate(String secretEntryName) {
+            var secret = canonicalName(secretEntryName);
+            var keyPrefix = secret + KEY_SEPARATOR;
+            synchronized (replacing) {
+                invalidations++;
+                misses.keySet().removeIf(entryName -> entryName.equals(secret) || entryName.startsWith(keyPrefix));
+            }
+            return forget(secretEntryName);
+        }
+
+        // An entry is fetched again once the ring has dropped the key it was encrypted under - it
+        // can no longer be decrypted - or its secret is older than the maximum age.
+        @Override
+        protected boolean isStale(String name, KeyTrackingValue entry) {
+            if (keyRing.find(entry.keyVersion()).isEmpty())
+                return true;
+            if (owner.maxAgeNanos == 0)
+                return false;
+
+            var last = fetched.get(canonicalName(secretEntryNameOf(name)));
+            return last != null && owner.nanoTime.getAsLong() - last.at() >= owner.maxAgeNanos;
+        }
+
+        private boolean isRememberedMiss(String name) {
+            if (owner.missRetentionNanos == 0)
+                return false;
+
+            var entryName = canonicalName(name);
+            var at = misses.get(entryName);
+            if (at == null)
+                return false;
+            if (owner.nanoTime.getAsLong() - at < owner.missRetentionNanos)
+                return true;
+
+            misses.remove(entryName, at);
+            return false;
+        }
+
+        private void rememberMiss(String name) {
+            var retention = owner.missRetentionNanos;
+            if (retention == 0)
+                return;
+
+            var now = owner.nanoTime.getAsLong();
+            if (misses.size() >= MAX_REMEMBERED_MISSES) {
+                misses.values().removeIf(at -> now - at >= retention);
+                if (misses.size() >= MAX_REMEMBERED_MISSES)
+                    misses.clear();
+            }
+            misses.put(canonicalName(name), now);
         }
 
         // Fetches the secret name belongs to, or waits for the fetch already running;
         // ProtectedCacheBase then looks name up again.
         @Override
         protected boolean tryPopulate(String name) {
+            if (isRememberedMiss(name))
+                return false;
+
+            // Either way, the miss is remembered before the fetch finishes (rememberMissIfAbsent).
+            if (owner.fetchTimeoutNanos > 0) {
+                // Through fetchAsync, which - unlike a fetch on this thread - can be abandoned.
+                try {
+                    return startOrJoinAsync(name).join();
+                } catch (CompletionException e) {
+                    throw propagate(e);
+                }
+            }
+            return fetchOrJoin(name);
+        }
+
+        private boolean fetchOrJoin(String name) {
             var secretEntryName = secretEntryNameOf(name);
+            var fetchKey = canonicalName(secretEntryName);
             while (true) {
-                var fetch = new CompletableFuture<Boolean>();
-                var running = fetches.putIfAbsent(secretEntryName, fetch);
+                var fetch = newFetch();
+                var running = fetches.putIfAbsent(fetchKey, fetch);
                 if (running != null) {
                     try {
-                        return running.join();
+                        var populated = running.join();
+                        // name may be another key of the secret the running fetch was started for.
+                        rememberMissIfAbsent(name, running);
+                        return populated;
                     } catch (CancellationException e) {
                         // Cancelled by the lookup that started it: fetch again.
-                        fetches.remove(secretEntryName, running);
+                        fetches.remove(fetchKey, running);
                         continue;
                     } catch (CompletionException e) {
                         throw propagate(e);
@@ -403,11 +633,12 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
 
                 try {
                     var populated = owner.populate(secretEntryName);
-                    fetches.remove(secretEntryName, fetch);
+                    rememberMissIfAbsent(name, fetch);
+                    fetches.remove(fetchKey, fetch);
                     fetch.complete(populated);
                     return populated;
                 } catch (RuntimeException | Error e) {
-                    fetches.remove(secretEntryName, fetch);
+                    fetches.remove(fetchKey, fetch);
                     fetch.completeExceptionally(new CompletionException(e));
                     throw e;
                 }
@@ -419,15 +650,40 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
         // own, so cancelling it only stops that lookup waiting.
         @Override
         protected CompletableFuture<Boolean> tryPopulateAsync(String name) {
+            if (isRememberedMiss(name))
+                return CompletableFuture.completedFuture(false);
+
+            return startOrJoinAsync(name);
+        }
+
+        // Remembers a miss for name once its fetch has finished without an entry for it. Called
+        // before the fetch leaves fetches and before any lookup's future completes, so a lookup
+        // made the moment one completes - even on the completing thread - sees the miss instead
+        // of starting another fetch.
+        // Not after an invalidation since fetch started: the entry may be missing because that
+        // invalidation removed it.
+        private void rememberMissIfAbsent(String name, Fetch fetch) {
+            synchronized (replacing) {
+                if (invalidations == fetch.invalidationsAtStart && getEntry(name) == null)
+                    rememberMiss(name);
+            }
+        }
+
+        // Records the miss for name itself (see rememberMissIfAbsent) before completing the
+        // future it hands back.
+        private CompletableFuture<Boolean> startOrJoinAsync(String name) {
             var secretEntryName = secretEntryNameOf(name);
-            var fetch = new CompletableFuture<Boolean>();
-            var running = fetches.putIfAbsent(secretEntryName, fetch);
+            var fetchKey = canonicalName(secretEntryName);
+            var fetch = newFetch();
+            var running = fetches.putIfAbsent(fetchKey, fetch);
             if (running != null)
-                return join(name, secretEntryName, running);
+                return join(name, fetchKey, running);
 
             var population = owner.populateAsync(secretEntryName);
             population.whenComplete((populated, error) -> {
-                fetches.remove(secretEntryName, fetch);
+                if (error == null)
+                    rememberMissIfAbsent(name, fetch);
+                fetches.remove(fetchKey, fetch);
                 if (error != null)
                     fetch.completeExceptionally(error instanceof CompletionException ? error : new CompletionException(error));
                 else
@@ -435,24 +691,39 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             });
             fetch.whenComplete((populated, error) -> {
                 if (fetch.isCancelled()) {
-                    fetches.remove(secretEntryName, fetch);
+                    fetches.remove(fetchKey, fetch);
                     population.cancel(true);
                 }
             });
+
+            if (owner.fetchTimeoutNanos > 0) {
+                CompletableFuture.delayedExecutor(owner.fetchTimeoutNanos, TimeUnit.NANOSECONDS).execute(() -> {
+                    // Fails every lookup waiting on the fetch first, so that they see the timeout
+                    // and not the cancellation that follows it.
+                    var timedOut = new TimeoutException("Fetching a secret took longer than the cache's fetch timeout ("
+                            + owner.options.fetchTimeout() + "); the fetch was cancelled.");
+                    if (fetch.completeExceptionally(new CompletionException(timedOut))) {
+                        fetches.remove(fetchKey, fetch);
+                        population.cancel(true);
+                    }
+                });
+            }
             return fetch;
         }
 
-        private CompletableFuture<Boolean> join(String name, String secretEntryName, CompletableFuture<Boolean> running) {
+        private CompletableFuture<Boolean> join(String name, String fetchKey, Fetch running) {
             var joined = new CompletableFuture<Boolean>();
             running.whenComplete((populated, error) -> {
                 if (error == null) {
+                    // name may be another key of the secret the running fetch was started for.
+                    rememberMissIfAbsent(name, running);
                     joined.complete(populated);
                 } else if (running.isCancelled()) {
                     // Cancelled by the lookup that started it: fetch again, unless this one has
                     // stopped waiting too.
-                    fetches.remove(secretEntryName, running);
+                    fetches.remove(fetchKey, running);
                     if (!joined.isDone())
-                        relay(tryPopulateAsync(name), joined);
+                        relay(startOrJoinAsync(name), joined);
                 } else {
                     joined.completeExceptionally(error);
                 }
@@ -473,7 +744,7 @@ public abstract class RemoteSecretCache implements ProtectedReadOnlyCache {
             });
         }
 
-        private static String secretEntryNameOf(String name) {
+        static String secretEntryNameOf(String name) {
             var separator = name.indexOf(KEY_SEPARATOR);
             return separator < 0 ? name : name.substring(0, separator);
         }

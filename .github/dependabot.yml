@@ -10,6 +10,13 @@
 # Version updates target develop, which merges into main; a bump merged straight
 # into main drifts it from develop and conflicts the next release merge.
 # Security updates ignore target-branch and still open against main.
+#
+# A version update waits out a cooldown after its release, so a hijacked
+# upstream release has time to be found and pulled before it is proposed - not
+# merged within a day, before any advisory names it. Security updates skip the
+# cooldown. Cooldown is set per ecosystem, not per group: Maven's 7 days, the
+# top of the usual range, covers the build plugins, which run in the release
+# build; the workflow actions, which run with the release's secrets, wait 14.
 version: 2
 updates:
   - package-ecosystem: maven
@@ -17,6 +24,8 @@ updates:
     target-branch: develop
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     commit-message:
       prefix: deps
@@ -52,6 +61,8 @@ updates:
     target-branch: develop
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 14
     commit-message:
       prefix: ci
     groups:

@@ -3,45 +3,41 @@ package io.github.runsecure.hkdfguard.abstractions;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Mints {@link CryptoProvider}s for a key ring. Creation is asynchronous because building a
- * provider reveals its first key through the {@link KeyWrapper}, which for a network-backed key
- * wrapper is a remote call. Every provider then refreshes its revealed key every
- * {@code expirySeconds}; {@code maxRefreshFailures} is the refresh-failure policy: a value makes the
- * provider fail closed - close its key and refuse every operation - once that many consecutive
- * refreshes have failed, until one succeeds again, while null keeps serving on the last good key
- * no matter how many refreshes fail (fail open). The overloads without it fail closed after
- * {@link RefreshFailurePolicy#DEFAULT_MAX_REFRESH_FAILURES} failures.
+ * Mints the {@link CryptoProvider}s a key ring holds, one per key version. The key ring keeps no
+ * reference to native code: key files and native ephemeral keys reach the native library only
+ * through a factory that has one.
  * <p>
- * Invalid arguments are rejected with an exception thrown by the call itself, before any key
- * wrapper call; failures revealing the key complete the returned future exceptionally.
+ * Invalid arguments are rejected with an exception thrown by the call itself, before any native
+ * call; failures opening or creating the key complete the returned future exceptionally.
+ * Cancelling a returned future before its native call starts prevents the call; a call already
+ * running can't be stopped.
  */
 public interface CryptoProviderFactory {
     /**
-     * @param wrapper            reveals the DEK
-     * @param wrapped            the wrapped DEK payload (e.g. a key file's bytes); owned by the
-     *                           provider from here on, and zeroed when it's closed
-     * @param expirySeconds      session lifetime and background refresh interval, 1-300
-     * @param maxRefreshFailures consecutive failed refreshes tolerated before failing closed, at
-     *                           least 1; null to fail open
-     * @throws IllegalArgumentException expirySeconds or maxRefreshFailures is out of range
+     * A provider over the DEK in a key file, which only the native library reads.
+     *
+     * @param serviceName the service whose KEK the key file is wrapped under
+     * @param keyFilePath the key file's full path, as the key ring normalized it; never read here
+     * @param algorithm   the one algorithm the key file's DEK is used with
+     * @return completes with the provider once the key file's session is open; exceptionally with
+     *         {@link UnsupportedOperationException} from a factory that opens no key files
      */
-    CompletableFuture<CryptoProvider> createAsync(KeyWrapper wrapper, byte[] wrapped, int expirySeconds, Integer maxRefreshFailures);
-
-    /** {@link #createAsync(KeyWrapper, byte[], int, Integer)}, failing closed by default. */
-    default CompletableFuture<CryptoProvider> createAsync(KeyWrapper wrapper, byte[] wrapped, int expirySeconds) {
-        return createAsync(wrapper, wrapped, expirySeconds, RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES);
-    }
+    CompletableFuture<CryptoProvider> openKeyFileAsync(String serviceName, String keyFilePath, AeadAlgorithm algorithm);
 
     /**
-     * @param wrapper            generates and wraps a fresh DEK ({@link KeyWrapper#generateAndWrapAsync}), then reveals it
-     * @param expirySeconds      session lifetime and background refresh interval, 1-300
-     * @param maxRefreshFailures see {@link #createAsync(KeyWrapper, byte[], int, Integer)}
-     * @throws IllegalArgumentException expirySeconds or maxRefreshFailures is out of range
+     * A provider over a fresh DEK the native library generates, wraps under the service's KEK and
+     * keeps; the ring holds only the wrapped payload, in memory.
+     *
+     * @return completes with the provider; exceptionally with {@link UnsupportedOperationException}
+     *         from a factory with no native library, or one whose library can't hold wrapped keys
      */
-    CompletableFuture<CryptoProvider> createEphemeralAsync(KeyWrapper wrapper, int expirySeconds, Integer maxRefreshFailures);
+    CompletableFuture<CryptoProvider> createNativeEphemeralAsync(String serviceName, AeadAlgorithm algorithm);
 
-    /** {@link #createEphemeralAsync(KeyWrapper, int, Integer)}, failing closed by default. */
-    default CompletableFuture<CryptoProvider> createEphemeralAsync(KeyWrapper wrapper, int expirySeconds) {
-        return createEphemeralAsync(wrapper, expirySeconds, RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES);
-    }
+    /**
+     * A provider over a fresh random DEK held in this process's memory, with no KEK: protected only
+     * by the process's memory, and gone with the provider.
+     *
+     * @throws UnsupportedOperationException this platform has no managed implementation of the algorithm
+     */
+    CryptoProvider createEphemeral(AeadAlgorithm algorithm);
 }

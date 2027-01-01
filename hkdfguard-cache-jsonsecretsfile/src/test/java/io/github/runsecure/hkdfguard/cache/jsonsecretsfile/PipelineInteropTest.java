@@ -6,13 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.filepersecret.FilePerSecretCacheImpl;
-import io.github.runsecure.hkdfguard.cache.jsonsecretsfile.JsonSecretsFileReadOnlyCacheImplTest.FixedKeyWrapper;
 import io.github.runsecure.hkdfguard.cache.jsonsecretsfile.JsonSecretsFileReadOnlyCacheImplTest.InMemoryWriter;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
+import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -39,13 +38,14 @@ class PipelineInteropTest {
     private static final Map<String, String> SECRETS = secrets();
 
     private TrustedTempDirectory dir;
-    private AesGcmPipelineDataProtectorImpl protector;
+    private PipelineDataProtectorImpl protector;
     private InMemoryWriter writer;
     private KeyRingImpl ring;
 
     private static Map<String, String> secrets() {
         var secrets = new LinkedHashMap<String, String>();
-        secrets.put("db-login__password", "p\u00e4ssw\u00f6rd");
+        // A secret name, as the pipeline is given it: written as the file db-login__password.
+        secrets.put("db-login/password", "p\u00e4ssw\u00f6rd");
         secrets.put("api-key", "key+with/slashes");
         secrets.put("Zeta", "upper case, first in ordinal order");
         secrets.put("alpha.v2", "\u65e5\u672c\u8a9e \uD83D\uDD11");
@@ -56,18 +56,17 @@ class PipelineInteropTest {
     @BeforeEach
     void pull() throws Exception {
         dir = new TrustedTempDirectory();
-        protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
+        protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
         writer = new InMemoryWriter(protector, SECRETS);
         writer.pullSecretsAsync().get(10, TimeUnit.SECONDS);
 
-        // What the application holds once the pipeline's key has been wrapped and unwrapped: the
-        // key as writeDekAsync hands it to the wrap tool.
+        // What the native library holds once the pipeline's key has been wrapped into a key file:
+        // the key as writeDekAsync hands it to the wrap tool.
         var dek = new ByteArrayOutputStream();
         protector.writeDekAsync(dek).get(10, TimeUnit.SECONDS);
         var key = Base64.getDecoder().decode(dek.toByteArray());
         ring = new KeyRingImpl(new DefaultFormatProviderImpl());
-        ring.add(1, new DataEncryptionKeyImpl(AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(key),
-                "wrapped".getBytes(StandardCharsets.UTF_8), 60).get(10, TimeUnit.SECONDS)));
+        ring.add(1, new DataEncryptionKeyImpl(new DekCryptoProvider(key)));
     }
 
     @AfterEach
@@ -80,8 +79,9 @@ class PipelineInteropTest {
 
     private static void assertEachDecrypts(ProtectedReadOnlyCache cache) {
         for (var secret : SECRETS.entrySet()) {
-            var result = new char[cache.findMaxDecryptedLength(secret.getKey()).orElseThrow()];
-            assertEquals(secret.getValue(), new String(result, 0, cache.decrypt(secret.getKey(), result)), secret.getKey());
+            var fileName = SecretPipelineWriterBase.getFileName(secret.getKey());
+            var result = new char[cache.findMaxDecryptedLength(fileName).orElseThrow()];
+            assertEquals(secret.getValue(), new String(result, 0, cache.decrypt(fileName, result)), fileName);
         }
     }
 
@@ -117,9 +117,9 @@ class PipelineInteropTest {
         assertEquals(0, process.exitValue(), tar + ": " + output);
 
         try (var files = Files.list(folder)) {
-            assertEquals(SECRETS.keySet().stream().sorted().toList(), files.map(f -> f.getFileName().toString()).sorted().toList());
+            assertEquals(SECRETS.keySet().stream().map(SecretPipelineWriterBase::getFileName).sorted().toList(), files.map(f -> f.getFileName().toString()).sorted().toList());
         }
-        for (var name : SECRETS.keySet())
+        for (var name : SECRETS.keySet().stream().map(SecretPipelineWriterBase::getFileName).toList())
             assertEquals(writer.getProtectedSecrets().get(name), Files.readString(folder.resolve(name)));
         assertEachDecrypts(new FilePerSecretCacheImpl(folder, dir.trust(), ring, new DefaultFormatProviderImpl()));
     }

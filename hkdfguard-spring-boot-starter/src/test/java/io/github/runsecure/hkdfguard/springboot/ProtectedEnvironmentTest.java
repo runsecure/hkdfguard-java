@@ -1,6 +1,6 @@
 package io.github.runsecure.hkdfguard.springboot;
 
-import static io.github.runsecure.hkdfguard.springboot.TestKeyWrappers.ring;
+import static io.github.runsecure.hkdfguard.springboot.TestCryptoProviders.ring;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -12,7 +12,7 @@ import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.VersionedKey;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
@@ -300,11 +300,11 @@ class ProtectedEnvironmentTest {
 
     @Test
     void readsAValueWrittenByAPipelineDataProtectorForTheName() {
-        try (var pipeline = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1)) {
+        try (var pipeline = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1)) {
             values.put("database.password", pipeline.encrypt("from-the-pipeline", "database.password"));
             var dek = Base64.getDecoder().decode(pipeline.getKeyAsBase64().toString());
 
-            try (var pipelineRing = TestKeyWrappers.ringOver(dek, 1, new DefaultFormatProviderImpl())) {
+            try (var pipelineRing = TestCryptoProviders.ringOver(dek, 1, new DefaultFormatProviderImpl())) {
                 var result = new char[64];
                 var written = new ProtectedEnvironment(environment, pipelineRing).decrypt("database.password", result);
                 assertEquals("from-the-pipeline", new String(result, 0, written));
@@ -319,7 +319,7 @@ class ProtectedEnvironmentTest {
     void decryptBytes_ForSmallAndLargeValues_RoundTrips(int repeats) {
         // 1500 repeats is 15,000 UTF-8 bytes, mixing 1-, 2- and 3-byte characters.
         var plaintext = "é-秘密-".repeat(repeats);
-        try (var bigRing = TestKeyWrappers.ringOver(TestKeyWrappers.randomKey(), 1, new DefaultFormatProviderImpl(100_000))) {
+        try (var bigRing = TestCryptoProviders.ringOver(TestCryptoProviders.randomKey(), 1, new DefaultFormatProviderImpl(100_000))) {
             values.put("big.secret", bigRing.createProtector(ProtectedConfigurationPurpose.forKey("big.secret")).encrypt(plaintext));
             var root = new ProtectedEnvironment(environment, bigRing);
 

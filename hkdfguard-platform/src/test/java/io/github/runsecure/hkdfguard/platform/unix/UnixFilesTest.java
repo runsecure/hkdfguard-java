@@ -205,4 +205,57 @@ class UnixFilesTest {
         assertEquals(0, process.waitFor(), String.join(" ", command) + ": " + output);
     }
 
+
+    /** Security review L-9: the descriptor names the file its path was checked as, and is read exactly. */
+    @Test
+    @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
+    void open_ReadsTheFile_AndItsDescriptorIsTheFileItsPathNames(@org.junit.jupiter.api.io.TempDir Path folder) throws IOException {
+        var file = folder.resolve("value");
+        var contents = new byte[200_000]; // more than one native buffer's worth
+        new java.util.Random(7).nextBytes(contents);
+        Files.write(file, contents);
+        var checked = UnixFiles.statusOrNull(file.toString());
+
+        try (var open = UnixFiles.open(file.toString())) {
+            assertTrue(open.status().isSameFileAs(checked), open.status() + " vs " + checked);
+            assertNotEquals(0, checked.inode());
+
+            var read = new java.io.ByteArrayOutputStream();
+            var chunk = new byte[70_000];
+            int count;
+            while ((count = open.read(chunk, 0, chunk.length)) > 0)
+                read.write(chunk, 0, count);
+            assertEquals(-1, count);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(contents, read.toByteArray());
+        }
+
+        // Another file in its place is another inode.
+        var other = folder.resolve("other");
+        Files.write(other, contents);
+        Files.move(other, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertFalse(UnixFiles.statusOrNull(file.toString()).isSameFileAs(checked));
+    }
+
+    @Test
+    @EnabledOnOs(value = {OS.LINUX, OS.MAC}, disabledReason = "Linux and macOS only.")
+    void open_RefusesASymbolicLink_AndAMissingFile(@org.junit.jupiter.api.io.TempDir Path folder) throws IOException {
+        var target = Files.writeString(folder.resolve("target"), "x");
+        var link = Files.createSymbolicLink(folder.resolve("link"), target);
+
+        assertThrows(java.nio.file.AccessDeniedException.class, () -> UnixFiles.open(link.toString()));
+        assertThrows(java.nio.file.NoSuchFileException.class, () -> UnixFiles.open(folder.resolve("missing").toString()));
+    }
+
+    @Test
+    void isSameFileAs_NeedsTheDeviceInodeOwnerGroupModeAndType() {
+        var status = new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE, List.of(), 5, 9);
+
+        assertTrue(status.isSameFileAs(new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE, List.of(), 5, 9)));
+        assertFalse(status.isSameFileAs(new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE, List.of(), 5, 10)));
+        assertFalse(status.isSameFileAs(new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE, List.of(), 6, 9)));
+        assertFalse(status.isSameFileAs(new UnixFileStatus(1, 0, 0644, UnixFileType.REGULAR_FILE, List.of(), 5, 9)));
+        assertFalse(status.isSameFileAs(new UnixFileStatus(0, 0, 0600, UnixFileType.REGULAR_FILE, List.of(), 5, 9)));
+        // Not known: never the same.
+        assertFalse(new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE).isSameFileAs(new UnixFileStatus(0, 0, 0644, UnixFileType.REGULAR_FILE)));
+    }
 }

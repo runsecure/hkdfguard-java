@@ -7,6 +7,8 @@ import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
 import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
+import io.github.runsecure.hkdfguard.integration.hashicorpvault.StaticVaultToken;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultHttp;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultRequestException;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultTokenProvider;
@@ -43,6 +45,11 @@ import org.slf4j.Logger;
  * or "..", at most {@link #MAX_SECRET_NAME_LENGTH} characters, such as the configuration path
  * "ConnectionStrings:Admin" - is reported missing without a call.
  * <p>
+ * A 200 without Vault's envelope - for KV version 2 an object at {@code data.metadata}, for version 1
+ * one at {@code data} - isn't Vault's answer (a proxy's JSON, say): it fails with an
+ * InvalidSecretDataException rather than reading as a missing secret, so a collection never goes on
+ * to its next source.
+ * <p>
  * A secret that doesn't exist (404 with no errors, as Vault answers), whose latest version is
  * deleted or destroyed, or that has no such key, or whose value there is empty or isn't cached, is
  * reported missing. A KV version 2 engine read as version 1 is not: Vault's 404 then warns that the
@@ -74,7 +81,8 @@ import org.slf4j.Logger;
  * reuses it. So do the request's header buffers inside java.net.http (and, over TLS, its
  * encryption buffers), which this class can't reach.
  * <p>
- * Requests go to /v1/ under Vault's address, which must be https except on loopback. The cache's
+ * Requests go to /v1/ under Vault's address, which must be https - or, with the options'
+ * allowLoopbackHttp, http on a loopback IP address. The cache's
  * own HttpClient follows no redirects, which would carry the token elsewhere. A fetch through
  * decrypt or findMaxDecryptedLength runs on the calling thread, blocking it until Vault answers or
  * {@link HashiCorpVaultSecretCacheOptions#timeout()} passes (per attempt, covering the response's
@@ -115,15 +123,24 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
     private final String namespace;
     private final String readBase;
     private final List<String> dataPath;
+    // The object every success response holds, whatever the secret does.
+    private final List<String> envelopePath;
     private final String defaultKey;
+    // Whether a secret's name may have a segment sys, auth or identity: always for KV version 2, whose
+    // reads go to {mount}/data/{name}; for version 1, only with allowReservedMountSegments.
+    private final boolean allowReservedNameSegments;
     private volatile boolean closed;
 
     /**
      * @param address        Vault's address, e.g. https://vault.example.com:8200 - the same value
-     *                       as VAULT_ADDR. Must be https, except on a loopback address (a local
+     *                       as VAULT_ADDR. Must be https, or - with the options'
+     *                       allowLoopbackHttp - http on a loopback IP address (a local
      *                       Vault Agent or dev server). A path, if any, is kept as a prefix (Vault
      *                       behind a reverse proxy).
-     * @param tokenProvider  supplies the token every read is made with, protected by tokenProtector
+     * @param tokenProvider  supplies the token every read is made with, protected by tokenProtector.
+     *                       A {@link StaticVaultToken} is encrypted again each time keyRing rotates
+     *                       ({@link StaticVaultToken#keepCurrent}), so it outlives the key it was
+     *                       protected under; any other provider keeps its own token current
      * @param tokenProtector decrypts the token tokenProvider supplies: a protector on the key ring,
      *                       {@code keyRing.createProtector(TOKEN_PURPOSE)}
      * @param keyRing        supplies the key every fetched secret is encrypted under. Owned by the
@@ -132,7 +149,7 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
      *                       "secret", reading the key "value"
      * @param logger         optional; see {@link RemoteSecretCache}
      * @throws NullPointerException     address, tokenProvider, tokenProtector or keyRing is null
-     * @throws IllegalArgumentException address isn't https (or http on loopback), or holds
+     * @throws IllegalArgumentException address isn't https (or allowed http on loopback), or holds
      *                                  credentials, a query or a fragment; or the mount path,
      *                                  default key or namespace isn't one; or the timeout isn't
      *                                  positive, the retry count isn't 3-10 or the retry delay
@@ -142,16 +159,16 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
      */
     public HashiCorpVaultSecretCacheImpl(URI address, VaultTokenProvider tokenProvider, DataProtector tokenProtector, KeyRing keyRing,
             HashiCorpVaultSecretCacheOptions options, Logger logger) {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        super(keyRing, SecretNameMatching.EXACT, logger, options == null ? null : options.cache());
         this.tokenProvider = Objects.requireNonNull(tokenProvider, "tokenProvider");
         this.tokenProtector = Objects.requireNonNull(tokenProtector, "tokenProtector");
         if (options == null)
             options = HashiCorpVaultSecretCacheOptions.builder().build();
-        var apiBase = VaultHttp.apiBase(address, "a token");
+        var apiBase = VaultHttp.apiBase(address, "a token", options.allowLoopbackHttp());
 
-        VaultHttp.checkSettings(options.mountPath(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
+        VaultHttp.checkSettings(options.mountPath(), options.allowReservedMountSegments(), options.namespace(), options.timeout(), options.retryCount(), options.retryDelay());
         if (!isValidKey(options.defaultKey()))
-            throw new IllegalArgumentException("The default key '" + options.defaultKey() + "' isn't a key: 1-" + MAX_KEY_LENGTH
+            throw new IllegalArgumentException("The default key '" + LogText.quote(options.defaultKey()) + "' isn't a key: 1-" + MAX_KEY_LENGTH
                     + " printable ASCII characters other than space, '!' and '#'.");
         var supplied = options.httpClient();
         VaultHttp.checkRedirects(supplied, options.allowRedirects());
@@ -165,14 +182,21 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
         if (options.kvVersion() == VaultKvVersion.V2) {
             this.readBase = apiBase + options.mountPath() + "/data/";
             this.dataPath = List.of("data", "data");
+            this.envelopePath = List.of("data", "metadata");
         } else {
             this.readBase = apiBase + options.mountPath() + "/";
             this.dataPath = List.of("data");
+            this.envelopePath = dataPath;
         }
+        this.allowReservedNameSegments = options.kvVersion() == VaultKvVersion.V2 || options.allowReservedMountSegments();
 
         // Follows no redirects: one would carry X-Vault-Token wherever it points.
         this.ownsHttp = supplied == null;
         this.http = VaultHttp.httpClient(supplied, options.tls());
+
+        // Without this, every fetch fails once the key the token was protected under retires.
+        if (tokenProvider instanceof StaticVaultToken token)
+            token.keepCurrent(tokenProtector, keyRing);
     }
 
     /**
@@ -211,6 +235,11 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
     protected void fetch(String name, SecretValueSink value) {
         if (closed)
             throw new IllegalStateException("This HashiCorp Vault secret cache has been closed.");
+        // A KV version 1 name straight after a mount path that is really a namespace would read that
+        // namespace's sys, auth or identity API. A failure, not a missing secret: the engine may well
+        // hold the name, and a collection told it is missing would go on to answer with a later
+        // source's value. Before the token is asked for, so nothing is sent.
+        VaultHttp.checkSecretPathAfterMount(name, allowReservedNameSegments);
 
         // Asked for once per fetch; a provider's failure is its own to retry, so isn't retried here.
         var protectedToken = getToken();
@@ -253,29 +282,38 @@ public final class HashiCorpVaultSecretCacheImpl extends RemoteSecretCache imple
 
     private void readResponse(String path, int status, InputStream body, SecretValueSink value) throws IOException {
         if (status >= 200 && status < 300) {
-            SecretJsonBody.captureKeys(body, value, dataPath);
+            // A body without Vault's envelope ({}, {"data":null}, a proxy's own JSON) is no secret, not
+            // one without keys, so a collection doesn't fall through to its next source.
+            SecretJsonBody.captureKeys(body, value, dataPath, envelopePath);
             return;
         }
 
         // An error response holds no secret: read whole, for its errors and warnings.
+        // Up to ErrorResponseBody.MAX_BODY_LENGTH: a longer one, a proxy's page, isn't Vault's.
         var bytes = body.readNBytes(ErrorResponseBody.MAX_BODY_LENGTH);
-        var errors = ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "errors");
+        var errors = body.read() < 0 ? VaultHttp.readErrors(bytes, bytes.length) : null;
 
         // Nothing at the path: Vault answers 404 with an empty error list - or, for a KV version 2
         // secret whose latest version is deleted, with its metadata and none. A 404 naming an error
         // (no such mount) or that isn't Vault's JSON (a proxy's page) is a failure. So is one warning
         // that the path is invalid for a versioned engine: the engine is KV version 2, read as
         // version 1, and every secret would otherwise read as missing.
-        if (status == 404 && errors != null && errors.isEmpty()) {
+        // {}, {"message":"not found"} and the like aren't Vault's either (VaultHttp.readErrors).
+        if (status == 404 && (errors == null || errors.isEmpty())) {
             var mismatch = kvVersionMismatch(ErrorResponseBody.readStrings(new ByteArrayInputStream(bytes), "warnings"));
-            if (mismatch != null)
-                throw new VaultRequestException("Vault refused to read '" + path + "': HTTP 404: the engine is KV version 2, but this cache"
-                        + " reads it as version 1; set the options' kvVersion to V2. Vault warned: " + mismatch, status);
-            return;
+            if (mismatch != null) {
+                var mismatched = "Vault refused to read '" + path + "': HTTP 404: the engine is KV version 2, but this cache"
+                        + " reads it as version 1; set the options' kvVersion to V2.";
+                throw new VaultRequestException(mismatched + " Vault warned: " + LogText.quote(mismatch, 512), mismatched, status);
+            }
+            if (errors != null)
+                return;
         }
 
-        var detail = errors != null && !errors.isEmpty() ? ": " + String.join("; ", errors) : "";
-        throw new VaultRequestException("Vault refused to read '" + path + "': HTTP " + status + detail, status);
+        // Vault's errors are its own text: in the message, never in what HkdfGuard logs.
+        var refused = "Vault refused to read '" + path + "': HTTP " + status;
+        var detail = errors != null && !errors.isEmpty() ? ": " + LogText.quote(String.join("; ", errors), 512) : "";
+        throw new VaultRequestException(refused + detail, refused + ".", status);
     }
 
     // The warning Vault gives for a KV version 1 read of a KV version 2 engine, or null.

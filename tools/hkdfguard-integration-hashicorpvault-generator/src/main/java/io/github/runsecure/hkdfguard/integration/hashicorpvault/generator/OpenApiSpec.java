@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * What the generator needs from Vault's OpenAPI document, in document order.
@@ -15,6 +16,11 @@ import java.util.Map;
 record OpenApiSpec(String apiVersion, List<OpenApiSpec.Operation> operations, Map<String, Object> schemas) {
     private static final List<String> METHODS = List.of("get", "put", "post", "delete", "patch");
     private static final String SCHEMA_PREFIX = "#/components/schemas/";
+
+    // info.version and each path are written into generated source as they are - the version in
+    // a line comment, a path inside a javadoc {@code} - so neither may hold anything that could end
+    // the comment it lands in or start a unicode escape.
+    private static final Pattern SAFE_VERSION = Pattern.compile("[0-9A-Za-z.+_-]{1,64}");
 
     /**
      * One endpoint and method.
@@ -38,16 +44,33 @@ record OpenApiSpec(String apiVersion, List<OpenApiSpec.Operation> operations, Ma
         }
     }
 
+    // Printable ASCII without a space, '@', a backslash or "*" followed by "/".
+    private static boolean isSafePath(String path) {
+        for (var i = 0; i < path.length(); i++) {
+            var c = path.charAt(i);
+            if (c <= ' ' || c > '~' || c == '@' || c == '\\' || (c == '*' && i + 1 < path.length() && path.charAt(i + 1) == '/'))
+                return false;
+        }
+        return true;
+    }
+
     /**
      * Reads the document root.
      *
      * @throws IllegalArgumentException an operation lacks an id or tag, or uses something the
-     *                                  generator doesn't handle
+     *                                  generator doesn't handle; or info.version or a path holds
+     *                                  something that isn't safe to write into generated source
      */
     static OpenApiSpec read(Object root) {
         var version = Json.string(Json.member(root, "info"), "version");
+        if (version != null && !SAFE_VERSION.matcher(version).matches())
+            throw new IllegalArgumentException("The spec's info.version " + Java.literal(version) + " isn't 1-64 letters, digits, '.', '+', '_' "
+                    + "and '-'. It is written into a comment in every generated file, so anything else is refused.");
         var operations = new ArrayList<Operation>();
         for (var path : Json.members(Json.member(root, "paths")).entrySet()) {
+            if (!isSafePath(path.getKey()))
+                throw new IllegalArgumentException("The path " + Java.literal(path.getKey()) + " can't be written into javadoc as it is: "
+                        + "it holds a space, a control or non-ASCII character, '@', a backslash, or the comment end \"*/\".");
             var item = path.getValue();
             var shared = parameters(item);
             for (var member : Json.members(item).entrySet()) {

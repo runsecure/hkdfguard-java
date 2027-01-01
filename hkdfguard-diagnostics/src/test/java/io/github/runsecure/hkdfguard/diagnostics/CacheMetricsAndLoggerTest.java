@@ -1,7 +1,10 @@
 package io.github.runsecure.hkdfguard.diagnostics;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -12,8 +15,6 @@ import io.opentelemetry.sdk.metrics.SdkMeterProvider;
 import io.opentelemetry.sdk.metrics.data.LongPointData;
 import io.opentelemetry.sdk.testing.exporter.InMemoryMetricReader;
 import org.junit.jupiter.api.Test;
-import java.time.Instant;
-import java.util.Map;
 import org.slf4j.event.Level;
 
 class CacheMetricsAndLoggerTest {
@@ -70,6 +71,31 @@ class CacheMetricsAndLoggerTest {
         assertEquals("hkdfguard.cache.add completed for item.", entry.message());
     }
 
+    /** Security review P-13: a name can't start a log line of its own. */
+    @Test
+    void sensitiveOperationLogged_KeepsANameOnOneLine() {
+        var logger = new RecordingLogger();
+
+        HkdfGuardLog.sensitiveOperationLogged(logger, "hkdfguard.cache.add", "item.\r\nERROR forged\u2028\u001b[2K\u202e");
+
+        assertEquals("hkdfguard.cache.add completed for item.??ERROR forged??[2K?.", single(logger).message());
+    }
+
+    @Test
+    void sensitiveOperationLogged_KeepsALongSecretNameWhole_AndCutsAnEndlessOne() {
+        var logger = new RecordingLogger();
+        var longest = "a/b#".repeat(LogText.MAX_QUOTED_PATH_LENGTH / 4);
+
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", longest);
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", longest + "x");
+        HkdfGuardLog.sensitiveOperationLogged(logger, "op", null);
+
+        var entries = logger.entries();
+        assertEquals("op completed for " + longest + ".", entries.get(0).message());
+        assertEquals("op completed for " + longest + "... (1025 characters).", entries.get(1).message());
+        assertEquals("op completed for null.", entries.get(2).message());
+    }
+
     @Test
     void operationFailed_WritesAnErrorEntryCarryingTheException() {
         var logger = new RecordingLogger();
@@ -81,46 +107,8 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertEquals(2, entry.eventId());
         assertEquals("hkdfguard.cache.add failed.", entry.message());
-        assertSame(failure, entry.exception());
-    }
-
-    @Test
-    void keyRefreshFailed_WritesAnErrorEntryWithTheCountPolicyAndException() {
-        var logger = new RecordingLogger();
-        var failure = new IllegalStateException("KEK unavailable");
-
-        HkdfGuardLog.keyRefreshFailed(logger, 2, "fail closed after 3 consecutive failures", failure);
-
-        var entry = single(logger);
-        assertEquals(Level.ERROR, entry.level());
-        assertEquals(3, entry.eventId());
-        assertEquals("Background key refresh failed (2 consecutive). Policy: fail closed after 3 consecutive failures.", entry.message());
-        assertSame(failure, entry.exception());
-    }
-
-    @Test
-    void keyAccessSuspended_WritesAnErrorEntryMarkedCritical() {
-        var logger = new RecordingLogger();
-
-        HkdfGuardLog.keyAccessSuspended(logger, 3);
-
-        var entry = single(logger);
-        assertEquals(Level.ERROR, entry.level());
-        assertTrue(entry.markers().contains(HkdfGuardLog.CRITICAL));
-        assertEquals(4, entry.eventId());
-        assertTrue(entry.message().startsWith("Key access suspended after 3 consecutive failed refreshes"));
-    }
-
-    @Test
-    void keyAccessResumed_WritesAnInformationEntry() {
-        var logger = new RecordingLogger();
-
-        HkdfGuardLog.keyAccessResumed(logger, 4);
-
-        var entry = single(logger);
-        assertEquals(Level.INFO, entry.level());
-        assertEquals(5, entry.eventId());
-        assertEquals("Key access resumed: a background refresh succeeded after 4 consecutive failures.", entry.message());
+        assertEquals("java.lang.IllegalStateException", assertInstanceOf(RedactedException.class, entry.exception()).getMessage());
+        assertArrayEquals(failure.getStackTrace(), entry.exception().getStackTrace());
     }
 
     @Test
@@ -146,7 +134,20 @@ class CacheMetricsAndLoggerTest {
         assertEquals(Level.ERROR, entry.level());
         assertEquals(7, entry.eventId());
         assertEquals("Ephemeral key rotation failed; version 7 stays current until the next attempt.", entry.message());
-        assertSame(failure, entry.exception());
+        assertEquals("java.lang.IllegalStateException", assertInstanceOf(RedactedException.class, entry.exception()).getMessage());
+        assertArrayEquals(failure.getStackTrace(), entry.exception().getStackTrace());
+    }
+
+    @Test
+    void ephemeralKeyRotationStarted_WritesAnInformationEntryNamingTheVersionAndWhy() {
+        var logger = new RecordingLogger();
+
+        HkdfGuardLog.ephemeralKeyRotationStarted(logger, 7, "its encryption budget is spent");
+
+        var entry = single(logger);
+        assertEquals(Level.INFO, entry.level());
+        assertEquals(14, entry.eventId());
+        assertEquals("Early ephemeral key rotation started: version 7 can no longer encrypt (its encryption budget is spent).", entry.message());
     }
 
     @Test
@@ -162,38 +163,25 @@ class CacheMetricsAndLoggerTest {
         assertEquals(9, entries.get(1).eventId());
         assertEquals(10, entries.get(2).eventId());
         assertEquals(Level.WARN, entries.get(2).level());
-        assertTrue(entries.get(2).message().contains("2 encryptions of its 10"));
+        assertEquals("This key has performed 2 encryptions of its 10 limit; rotate it before the limit, when it stops encrypting.",
+                entries.get(2).message());
     }
 
     @Test
-    void keyFileAgeWarning_WritesAWarningNamingTheFileVersionAndDeadline() {
+    void anException_IsLoggedWhole_OnlyWithSensitiveLoggingOn() {
         var logger = new RecordingLogger();
+        var failure = new IllegalStateException("secret 'prod/db-password' was refused");
 
-        HkdfGuardLog.keyFileAgeWarning(logger, 3, "/etc/dek-v3.bin", Instant.parse("2027-01-02T03:04:05Z"));
+        HkdfGuardLog.operationFailed(logger, "hkdfguard.cache.add", failure);
+        HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(true);
+        try {
+            HkdfGuardLog.operationFailed(logger, "hkdfguard.cache.add", failure);
+        } finally {
+            HkdfGuardTelemetry.CRYPTO_PROVIDER_MANAGED.setSensitiveLoggingEnabled(false);
+        }
 
-        var entry = single(logger);
-        assertEquals(Level.WARN, entry.level());
-        assertEquals(12, entry.eventId());
-        assertEquals("Key file '/etc/dek-v3.bin' (version 3) stops encrypting at 2027-01-02T03:04:05.000Z, when it reaches its maximum age; "
-                + "deploy a new key file at a higher version before then.", entry.message());
-        assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 12, AttributeNames.KEY_VERSION, 3, AttributeNames.KEY_FILE_PATH, "/etc/dek-v3.bin"),
-                entry.keyValues());
-    }
-
-    @Test
-    void keyFileExpired_WritesAnErrorEntryMarkedCritical() {
-        var logger = new RecordingLogger();
-
-        HkdfGuardLog.keyFileExpired(logger, 3, "/etc/dek-v3.bin");
-
-        var entry = single(logger);
-        assertEquals(Level.ERROR, entry.level());
-        assertTrue(entry.markers().contains(HkdfGuardLog.CRITICAL));
-        assertEquals(13, entry.eventId());
-        assertEquals("Key file '/etc/dek-v3.bin' (version 3) has passed its maximum age and no longer encrypts; values under it still decrypt. "
-                + "Deploy a new key file at a higher version.", entry.message());
-        assertEquals(Map.of(HkdfGuardLog.EVENT_ID_KEY, 13, AttributeNames.KEY_VERSION, 3, AttributeNames.KEY_FILE_PATH, "/etc/dek-v3.bin"),
-                entry.keyValues());
+        assertFalse(logger.entries().get(0).exception().toString().contains("db-password"));
+        assertSame(failure, logger.entries().get(1).exception());
     }
 
     @Test
@@ -202,22 +190,59 @@ class CacheMetricsAndLoggerTest {
 
         HkdfGuardLog.sensitiveOperationLogged(logger, "hkdfguard.cache.add", "item");
         HkdfGuardLog.operationFailed(logger, "hkdfguard.cache.add", new IllegalStateException());
-        HkdfGuardLog.keyRefreshFailed(logger, 1, "fail open", new IllegalStateException());
-        HkdfGuardLog.keyAccessSuspended(logger, 1);
-        HkdfGuardLog.keyAccessResumed(logger, 1);
+        HkdfGuardLog.ephemeralKeyRotationStarted(logger, 1, "spent");
         HkdfGuardLog.ephemeralKeyRotated(logger, 1);
         HkdfGuardLog.ephemeralKeyRotationFailed(logger, 1, new IllegalStateException());
-        HkdfGuardLog.keyFileAgeWarning(logger, 1, "k.bin", Instant.EPOCH);
-        HkdfGuardLog.keyFileExpired(logger, 1, "k.bin");
+        HkdfGuardLog.backgroundTaskTerminated(logger, "ephemeral key rotation", "", new IllegalStateException());
 
         assertTrue(logger.entries().isEmpty());
     }
 
+    /** Security review I-2: turning sensitive logging on is a warning; off, information. */
+    @Test
+    void sensitiveLoggingChanged_WarnsWhenTurnedOn() {
+        var on = new RecordingLogger();
+        HkdfGuardLog.sensitiveLoggingChanged(on, "HkdfGuard", true);
+        var entry = single(on);
+        assertEquals(Level.WARN, entry.level());
+        assertEquals(HkdfGuardLog.SENSITIVE_LOGGING_CHANGED, entry.eventId());
+        assertTrue(entry.message().contains("turned on for HkdfGuard"), entry.message());
+
+        var off = new RecordingLogger();
+        HkdfGuardLog.sensitiveLoggingChanged(off, "HkdfGuard", false);
+        assertEquals(Level.INFO, single(off).level());
+    }
+
+    /**
+     * Security review I-5: a plaintext key is a warning at every load - naming its file, quoted,
+     * only while sensitive logging is on.
+     */
+    @Test
+    void unprotectedPrivateKeyLoaded_IsAWarning_QuotingThePathOnlyWithSensitiveLogging() {
+        var logger = new RecordingLogger();
+        HkdfGuardLog.unprotectedPrivateKeyLoaded(logger, "/etc/tls/key.pem");
+        var entry = single(logger);
+        assertEquals(Level.WARN, entry.level());
+        assertEquals(HkdfGuardLog.UNPROTECTED_PRIVATE_KEY_LOADED, entry.eventId());
+        assertFalse(entry.message().contains("key.pem"), entry.message());
+
+        var sensitive = new RecordingLogger();
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try {
+            HkdfGuardLog.unprotectedPrivateKeyLoaded(sensitive, "/etc/tls/key.pem\nforged");
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+        var named = single(sensitive);
+        assertEquals(HkdfGuardLog.UNPROTECTED_PRIVATE_KEY_LOADED, named.eventId());
+        assertTrue(named.message().contains("'/etc/tls/key.pem?forged'"), named.message());
+    }
+
     @Test
     void logMessages_WithANullLogger_DoNothing() {
-        assertDoesNotThrow(() -> HkdfGuardLog.keyAccessSuspended(null, 1));
+        assertDoesNotThrow(() -> HkdfGuardLog.ephemeralKeyRotationStarted(null, 1, "spent"));
         assertDoesNotThrow(() -> HkdfGuardLog.operationFailed(null, "op", new IllegalStateException()));
-        assertDoesNotThrow(() -> HkdfGuardLog.keyFileExpired(null, 1, "k.bin"));
+        assertDoesNotThrow(() -> HkdfGuardLog.backgroundTaskTerminated(null, "task", "", new IllegalStateException()));
     }
 
     private static RecordingLogger.Entry single(RecordingLogger logger) {

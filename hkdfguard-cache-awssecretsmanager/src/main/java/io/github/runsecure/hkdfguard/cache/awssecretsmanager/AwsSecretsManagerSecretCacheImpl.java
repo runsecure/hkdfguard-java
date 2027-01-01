@@ -3,10 +3,12 @@ package io.github.runsecure.hkdfguard.cache.awssecretsmanager;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
+import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -57,6 +59,10 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
  * each request, not to the client. decryptAsync and findMaxDecryptedLengthAsync fetch without
  * blocking, and cancelling one that started a fetch cancels the GetSecretValue call; decrypt and
  * findMaxDecryptedLength block the calling thread until AWS answers.
+ * <p>
+ * A client whose endpoint is http anywhere but on a loopback IP address (127.0.0.1, say) fails each
+ * fetch with an {@link IllegalStateException} before anything is sent. A client whose HTTP client was
+ * told to trust every certificate can't be recognised: the SDK doesn't show it. Never build one so.
  */
 public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
     /** The longest name Secrets Manager accepts for a secret. */
@@ -77,7 +83,20 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
      * @throws NullPointerException client or keyRing is null
      */
     public AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient client, KeyRing keyRing, Logger logger) {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        this(client, keyRing, logger, null);
+    }
+
+    /**
+     * As {@link #AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient, KeyRing, Logger)}, with
+     * the cache's options.
+     *
+     * @param options how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException client or keyRing is null
+     */
+    public AwsSecretsManagerSecretCacheImpl(SecretsManagerAsyncClient client, KeyRing keyRing, Logger logger,
+            RemoteSecretCacheOptions options) {
+        super(keyRing, SecretNameMatching.EXACT, logger, options);
         this.client = Objects.requireNonNull(client, "client");
     }
 
@@ -111,7 +130,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
         try {
             fetchAsync(name, value).join();
         } catch (CompletionException | CancellationException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)
@@ -137,7 +156,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
+        return FutureUtility.cancelling(call.handle((response, error) -> {
             if (error == null) {
                 ensureCaptured(capture, response);
                 ensureNamed(name, response);
@@ -150,7 +169,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
             if (refused != null)
                 throw refused;
 
-            var cause = KeyWrapperFutures.unwrap(error);
+            var cause = FutureUtility.unwrap(error);
             if (cause instanceof ResourceNotFoundException)
                 return null;
             if (cause instanceof RuntimeException runtime)
@@ -166,7 +185,7 @@ public final class AwsSecretsManagerSecretCacheImpl extends RemoteSecretCache {
     // capture handed over.
     private static void ensureNamed(String name, GetSecretValueResponse response) {
         if (!name.equals(response.name()))
-            throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with '" + response.name() + "'.");
+            throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with '" + LogText.quote(response.name()) + "'.");
     }
 
     // A successful response whose body never passed through the capture would hold the secret, and

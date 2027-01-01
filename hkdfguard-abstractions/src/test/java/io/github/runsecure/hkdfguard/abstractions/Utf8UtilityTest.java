@@ -2,6 +2,7 @@ package io.github.runsecure.hkdfguard.abstractions;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
@@ -16,23 +17,20 @@ class Utf8UtilityTest {
         var expected = text.getBytes(StandardCharsets.UTF_8);
 
         assertArrayEquals(expected, Utf8Utility.encode(text));
-        assertArrayEquals(expected, Utf8Utility.encodeStrict(text));
         assertEquals(expected.length, Utf8Utility.encodedLength(text));
     }
 
-    @Test
-    void encode_AnUnpairedSurrogate_BecomesUFFFD_AsInDotNet() {
-        // Java's own encoder would write '?' (0x3F); .NET writes EF BF BD, and every port must agree.
-        assertArrayEquals(new byte[] {'a', (byte) 0xEF, (byte) 0xBF, (byte) 0xBD, 'b'}, Utf8Utility.encode("a\uD800b"));
-        assertArrayEquals(new byte[] {(byte) 0xEF, (byte) 0xBF, (byte) 0xBD}, Utf8Utility.encode("\uDC00"));
-        assertEquals(3, Utf8Utility.encodedLength("\uD800"));
-    }
+    // Java's own encoder would write '?', and other ports' U+FFFD: a value that isn't the one given.
+    @ParameterizedTest
+    @ValueSource(strings = {"Key\\uD800Tail", "Key\\uDC00Tail", "Key\\uD800", "\\uDC00", "Key\\uDC00\\uD800"})
+    void encode_AnUnpairedSurrogate_IsRefused_WithoutQuotingTheText(String escaped) {
+        // Written escaped, since a test report can't carry the character itself.
+        var text = escaped.replace("\\uD800", "\uD800").replace("\\uDC00", "\uDC00");
 
-    @Test
-    void encodeStrict_AnUnpairedSurrogate_Throws() {
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodeStrict("Key\uD800Tail"));
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodeStrict("Key\uDC00Tail"));
-        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.requireWellFormed("Key\uD800"));
+        var e = assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encode(text));
+        assertFalse(e.getMessage().contains("Key"), e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.encodedLength(text));
+        assertThrows(IllegalArgumentException.class, () -> Utf8Utility.requireWellFormed(text));
     }
 
     @Test
@@ -77,5 +75,43 @@ class Utf8UtilityTest {
         var written = Utf8Utility.decode(new byte[] {'a', (byte) 0xFF, 'b'}, 3, result);
 
         assertEquals("a�b", new String(result, 0, written));
+    }
+
+    // Text that switches to another the second time its first character is read: when the write
+    // pass starts, after the length pass.
+    private static CharSequence switching(String first, String second) {
+        return new CharSequence() {
+            private int firstCharReads;
+            private String text = first;
+
+            @Override
+            public int length() {
+                return text.length();
+            }
+
+            @Override
+            public char charAt(int index) {
+                if (index == 0 && ++firstCharReads == 2)
+                    text = second;
+                return text.charAt(index);
+            }
+
+            @Override
+            public CharSequence subSequence(int start, int end) {
+                return text.subSequence(start, end);
+            }
+
+            @Override
+            public String toString() {
+                return text;
+            }
+        };
+    }
+
+    // 2026-12-23 I-16: text that changes between the two passes is refused, not overrun or padded.
+    @Test
+    void textThatChangesWhileEncoded_IsRefused() {
+        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("ab", "\u00e9\u00e9")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> Utf8Utility.encode(switching("\u00e9\u00e9", "ab")));
     }
 }

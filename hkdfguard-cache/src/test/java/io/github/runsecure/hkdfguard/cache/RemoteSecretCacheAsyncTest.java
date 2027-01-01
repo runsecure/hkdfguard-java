@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import java.util.Arrays;
 import java.util.List;
@@ -56,7 +56,7 @@ class RemoteSecretCacheAsyncTest {
         cache.onFetchAsync = (name, sink) -> {
             gate.started().complete(null);
             var fetched = gate.release().thenRun(() -> sink.setText(value));
-            return KeyWrapperFutures.cancelling(fetched, gate.release());
+            return FutureUtility.cancelling(fetched, gate.release());
         };
         return gate;
     }
@@ -132,14 +132,43 @@ class RemoteSecretCacheAsyncTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsFetchedAgain() {
+    void aMissingSecret_ReturnsZero_AndIsFetchedAgainOnceTheMissIsForgotten() {
         var cache = create();
+        var now = new java.util.concurrent.atomic.AtomicLong();
+        cache.nanoTime = now::get;
 
         assertEquals(0, Futures.await(cache.decryptAsync("later", new byte[16])));
         assertEquals(OptionalInt.empty(), Futures.await(cache.findMaxDecryptedLengthAsync("later")));
         cache.set("later", "now here");
+        assertEquals(0, Futures.await(cache.decryptAsync("later", new byte[16])));
+        assertEquals(1, cache.asyncFetches.size());
+
+        now.addAndGet(RemoteSecretCacheOptions.DEFAULT_MISS_RETENTION.toNanos());
         assertEquals("now here", decryptAsync(cache, "later").text());
-        assertEquals(3, cache.asyncFetches.size());
+        assertEquals(2, cache.asyncFetches.size());
+    }
+
+    @Test
+    void aMiss_IsRemembered_BeforeTheLookupThatFoundItCompletes() {
+        // A lookup made the moment the first one completes - here, on the thread that completes it -
+        // must see the miss, not start a second fetch.
+        var cache = create();
+        var gate = new CompletableFuture<Void>();
+        cache.onFetchAsync = (name, sink) -> gate;
+        var second = new CompletableFuture<Integer>();
+
+        var first = cache.decryptAsync("later", new byte[16]);
+        first.thenRun(() -> cache.decryptAsync("later", new byte[16]).whenComplete((length, error) -> {
+            if (error != null)
+                second.completeExceptionally(error);
+            else
+                second.complete(length);
+        }));
+        gate.complete(null);
+
+        assertEquals(0, Futures.await(first));
+        assertEquals(0, Futures.await(second));
+        assertEquals(1, cache.asyncFetches.size());
     }
 
     @ParameterizedTest

@@ -71,13 +71,14 @@ public final class SecretJsonBody {
      *
      * @throws IllegalArgumentException   textProperty, or a name in objectPath, is null or empty
      * @throws InvalidSecretDataException as for
-     *                                    {@link #capture(InputStream, SecretValueSink, String, String)}
+     *                                    {@link #capture(InputStream, SecretValueSink, String, String)},
+     *                                    or an object holds the next name in objectPath more than once
      */
     public static byte[] capture(InputStream body, SecretValueSink value, List<String> objectPath, String textProperty, String base64Property) {
         if (textProperty == null || textProperty.isEmpty())
             throw new IllegalArgumentException("The text property is null or empty.");
 
-        return read(body, value, objectPath, new Target(textProperty, base64Property, value));
+        return read(body, value, objectPath, new Target(textProperty, base64Property, value), null);
     }
 
     /**
@@ -91,23 +92,37 @@ public final class SecretJsonBody {
      * @throws IllegalArgumentException   a name in objectPath is null or empty
      * @throws InvalidSecretDataException body isn't a JSON object, or is {@link #MAX_BODY_LENGTH}
      *                                    bytes or more; or the object holds a member name more than
-     *                                    once
+     *                                    once, or an object on the way to it holds the next name in
+     *                                    objectPath more than once
      * @throws UncheckedIOException       reading body failed
      */
     public static void captureKeys(InputStream body, SecretValueSink value, List<String> objectPath) {
-        read(body, value, objectPath, new Target(null, null, value));
+        read(body, value, objectPath, new Target(null, null, value), null);
+    }
+
+    /**
+     * {@link #captureKeys(InputStream, SecretValueSink, List)}, refusing a body that holds no object
+     * at {@code requiredObject}'s property names - the envelope every success response from the real
+     * store has, such as ["data", "metadata"] for Vault's KV version 2 - rather than reading it as a
+     * secret with no keys.
+     *
+     * @throws IllegalArgumentException   a name in either path is null or empty
+     * @throws InvalidSecretDataException as for the overload without requiredObject; or body holds no
+     *                                    object at requiredObject
+     * @throws UncheckedIOException       reading body failed
+     */
+    public static void captureKeys(InputStream body, SecretValueSink value, List<String> objectPath, List<String> requiredObject) {
+        checkPath(Objects.requireNonNull(requiredObject, "requiredObject"));
+        read(body, value, objectPath, new Target(null, null, value), requiredObject);
     }
 
     // Reads body and walks it for target; returns the body redacted, for a target with a text
-    // property.
-    private static byte[] read(InputStream body, SecretValueSink value, List<String> objectPath, Target target) {
+    // property. requiredObject is the path of an object the body must hold, or null.
+    private static byte[] read(InputStream body, SecretValueSink value, List<String> objectPath, Target target,
+            List<String> requiredObject) {
         Objects.requireNonNull(body, "body");
         Objects.requireNonNull(value, "value");
-        Objects.requireNonNull(objectPath, "objectPath");
-        for (var name : objectPath) {
-            if (name == null || name.isEmpty())
-                throw new IllegalArgumentException("A property name in the path is null or empty.");
-        }
+        checkPath(Objects.requireNonNull(objectPath, "objectPath"));
 
         var buffer = new byte[INITIAL_BUFFER_LENGTH];
         var length = 0;
@@ -118,11 +133,18 @@ public final class SecretJsonBody {
                 buffer = growIfFull(buffer, length);
             }
 
-            return parse(buffer, length, objectPath, target);
+            return parse(buffer, length, objectPath, target, requiredObject);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             ArrayUtility.zeroMemory(buffer);
+        }
+    }
+
+    private static void checkPath(List<String> path) {
+        for (var name : path) {
+            if (name == null || name.isEmpty())
+                throw new IllegalArgumentException("A property name in the path is null or empty.");
         }
     }
 
@@ -138,7 +160,7 @@ public final class SecretJsonBody {
         return larger;
     }
 
-    private static byte[] parse(byte[] buffer, int length, List<String> objectPath, Target target) {
+    private static byte[] parse(byte[] buffer, int length, List<String> objectPath, Target target, List<String> requiredObject) {
         var reader = new JsonReader(buffer, length);
         try {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
@@ -150,6 +172,8 @@ public final class SecretJsonBody {
             // nothing already handed over is cached.
             if (reader.read())
                 throw new InvalidSecretDataException("The response body holds more than one JSON value.");
+            if (requiredObject != null && !JsonReader.hasObject(buffer, length, requiredObject))
+                throw new InvalidSecretDataException("The response body has no '" + String.join(".", requiredObject) + "' object.");
         } catch (JsonReader.Malformed e) {
             // Not chained, and never quoting the byte rejected, which may be in the secret.
             throw new InvalidSecretDataException("The response body isn't valid JSON (at byte " + e.position + " of line " + e.line + ").");
@@ -183,10 +207,16 @@ public final class SecretJsonBody {
             return;
         }
 
+        // A name on the path that the object holds twice is refused: which of the two a reader takes
+        // would otherwise be the reader's choice, and the pipeline writers must choose as this does.
+        var seen = false;
         while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
             if (!objectPath.isEmpty()) {
                 var isParent = reader.valueTextEquals(objectPath.get(0));
                 reader.read();
+                if (isParent && seen)
+                    throw new InvalidSecretDataException("The response body holds '" + objectPath.get(0) + "' more than once.");
+                seen |= isParent;
                 if (isParent && reader.token() == Token.START_OBJECT)
                     readObject(reader, objectPath.subList(1, objectPath.size()), target);
                 else

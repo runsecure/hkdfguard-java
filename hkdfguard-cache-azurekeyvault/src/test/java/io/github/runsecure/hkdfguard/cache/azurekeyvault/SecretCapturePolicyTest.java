@@ -15,8 +15,11 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import com.azure.core.util.Context;
 import com.azure.security.keyvault.secrets.models.KeyVaultSecret;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.cache.SecretJsonBody;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
@@ -120,6 +123,91 @@ class SecretCapturePolicyTest {
         assertEquals(404, status.get());
         assertTrue(body.get().contains("SecretNotFound"));
         assertFalse(captured.get());
+    }
+
+    @Test
+    void theAsyncPipeline_RefusesABodyAtTheSizeLimit_AsTheSyncPipelineDoes() {
+        var pipeline = pipeline();
+        vault.rawBody = "{\"value\":\"" + "x".repeat(SecretJsonBody.MAX_BODY_LENGTH) + "\"}";
+        var async = new SinkProbeCache(ring, (name, sink) -> pipeline
+                .send(getSecret(name), SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink))).block());
+        var sync = new SinkProbeCache(ring, (name, sink) -> pipeline
+                .sendSync(getSecret(name), SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink))));
+
+        var e = assertThrows(InvalidSecretDataException.class, () -> async.decrypt("item", new byte[16]));
+        assertTrue(e.getMessage().contains(Integer.toString(SecretJsonBody.MAX_BODY_LENGTH)));
+        assertThrows(InvalidSecretDataException.class, () -> sync.decrypt("item", new byte[16]));
+    }
+
+    @Test
+    void theAsyncPipeline_ReadsABodyJustUnderTheSizeLimit() {
+        var pipeline = pipeline();
+        var value = "x".repeat(SecretJsonBody.MAX_BODY_LENGTH - 64);
+        vault.rawBody = "{\"value\":\"" + value + "\"}";
+        var cache = new SinkProbeCache(ring, (name, sink) -> pipeline
+                .send(getSecret(name), SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink))).block());
+
+        // An upper bound, so at least the value's length: the whole value was captured.
+        assertTrue(cache.findMaxDecryptedLength("item").getAsInt() >= value.length());
+    }
+
+    @Test
+    void bothPipelines_WithholdAnErrorBodyThatIsNotKeyVaults() {
+        var pipeline = pipeline();
+        vault.notFoundBody = "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH);
+        var bodies = new ArrayList<String>();
+        var cache = new SinkProbeCache(ring, (name, sink) -> {
+            var context = SecretCapturePolicy.context(new SecretCapturePolicy.Capture(sink));
+            try (var response = pipeline.send(getSecret(name), context).block()) {
+                bodies.add(response.getBodyAsBinaryData().toString());
+            }
+            try (var response = pipeline.sendSync(getSecret(name), context)) {
+                bodies.add(response.getBodyAsBinaryData().toString());
+            }
+        });
+
+        assertEquals(0, cache.decrypt("item", new byte[16]));
+
+        assertEquals(2, bodies.size());
+        for (var body : bodies)
+            assertTrue(body.contains("ResponseWithheld") && !body.contains("xxx"), body);
+    }
+
+    @Test
+    void bothPipelines_TellKeyVaultsOwnNotFoundFromAnyOther404() {
+        var pipeline = pipeline();
+        var verdicts = new ArrayList<Boolean>();
+        var cache = new SinkProbeCache(ring, (name, sink) -> {
+            var capture = new SecretCapturePolicy.Capture(sink);
+            var context = SecretCapturePolicy.context(capture);
+
+            pipeline.send(getSecret(name), context).block().close();
+            verdicts.add(capture.secretNotFound());
+            vault.notFoundBody = "<html>404</html>";
+            pipeline.send(getSecret(name), context).block().close();
+            verdicts.add(capture.secretNotFound());
+
+            vault.notFoundBody = null;
+            pipeline.sendSync(getSecret(name), context).close();
+            verdicts.add(capture.secretNotFound());
+            vault.notFoundBody = "<html>404</html>";
+            pipeline.sendSync(getSecret(name), context).close();
+            verdicts.add(capture.secretNotFound());
+
+            // Neither does a later answer that isn't a 404 keep the last one's verdict.
+            vault.notFoundBody = null;
+            pipeline.sendSync(getSecret(name), context).close();
+            verdicts.add(capture.secretNotFound());
+            vault.failWith = 403;
+            pipeline.sendSync(getSecret(name), context).close();
+            verdicts.add(capture.secretNotFound());
+            pipeline.send(getSecret(name), context).block().close();
+            verdicts.add(capture.secretNotFound());
+        });
+
+        assertEquals(0, cache.decrypt("missing", new byte[16]));
+
+        assertEquals(List.of(true, false, true, false, true, false, false), verdicts);
     }
 
     @Test

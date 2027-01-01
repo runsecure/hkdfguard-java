@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
-/** A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, hyphens and '/'. */
+/** A store of secret values by name, as UTF-8 bytes; names are ASCII letters, digits, '-', '_' and '/'. */
 final class FakeStore {
     final Map<String, byte[]> secrets = new ConcurrentHashMap<>();
 
@@ -17,7 +17,7 @@ final class FakeStore {
     static boolean isValidName(String name) {
         for (var i = 0; i < name.length(); i++) {
             var c = name.charAt(i);
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '/'))
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/'))
                 return false;
         }
         return true;

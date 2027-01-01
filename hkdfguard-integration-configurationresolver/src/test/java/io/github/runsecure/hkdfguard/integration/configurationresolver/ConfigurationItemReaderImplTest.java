@@ -34,6 +34,33 @@ class ConfigurationItemReaderImplTest {
         assertEquals(expected, reader.readKeys(new ByteArrayInputStream(bytes)));
     }
 
+    /** I-9: a stream is read in growing pieces, so one longer than the first buffer still reads whole. */
+    @Test
+    void readKeysStream_LongerThanTheFirstBuffer_ReadsWhole() {
+        var text = "x".repeat(100_000) + "${far}";
+
+        assertEquals(List.of("far"), reader.readKeys(new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8))));
+    }
+
+    /** I-9: a stream longer than the limit is refused, not read into memory whole. */
+    @Test
+    void readKeysStream_LongerThanTheLimit_IsRefused() {
+        var endless = new java.io.InputStream() {
+            @Override
+            public int read() {
+                return 'x';
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) {
+                java.util.Arrays.fill(buffer, offset, offset + length, (byte) 'x');
+                return length;
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> reader.readKeys(endless));
+    }
+
     @Test
     void readKeysStreamWithExplicitEncodingDecodesWithIt() {
         var stream = new ByteArrayInputStream("${ café }".getBytes(StandardCharsets.ISO_8859_1));

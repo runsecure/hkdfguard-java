@@ -1,68 +1,63 @@
 package io.github.runsecure.hkdfguard.abstractions;
 
-import java.util.concurrent.CompletableFuture;
-
 /**
- * Owns one revealed DEK - how it is revealed, refreshed and eventually zeroed - and performs the
- * AEAD encrypt/decrypt with it.
+ * Holds one data encryption key, used with one {@link AeadAlgorithm} for its whole life, and
+ * performs the AEAD with it. Every member speaks the value form ({@link AeadValue}):
+ * {@code base64(nonce(12) ‖ ciphertext ‖ tag(16))} as ASCII bytes, exactly the text after
+ * {@code enc::v<n>::}. None takes raw ciphertext.
  * <p>
  * <b>Implementations must zero {@code plaintext} in every encrypt</b>, before returning and on every
  * failure path - including when the key is unavailable (suspended or closed) and the call throws
  * before any encryption happens. {@link DataEncryptionKey} promises its callers exactly this and
- * relies on the provider to keep it. Decrypt never modifies its ciphertext.
+ * relies on the provider to keep it. Decrypt never modifies its value.
  */
 public interface CryptoProvider extends AutoCloseable {
+    /** The one algorithm this provider's key is used with; fixed when it is created. */
+    AeadAlgorithm getAlgorithm();
+
     /**
-     * Encrypts plaintext under this provider's key.
+     * Encrypts plaintext, bound to {@code aad}, and writes its value at the start of {@code value}.
      *
      * @param plaintext the bytes to protect; zeroed before this returns or throws
-     * @param result    receives the encrypted data; at least {@link #getEncryptedAllocationLength} long
-     * @return the number of bytes written to result
+     * @param aad       Additional Authenticated Data; decrypt must supply the same bytes. Empty (or
+     *                  null) for none
+     * @param value     receives the value: at least {@link #getValueBufferLength} bytes
+     * @return the value's length, {@link AeadValue#getLength} of the plaintext's length
+     * @throws IllegalArgumentException value is too small, or plaintext too long
+     * @throws IllegalStateException    this provider has been closed; plaintext is still zeroed
+     * @throws EncryptionLimitReachedException the key can't encrypt any more; decryption still works
      */
-    int encrypt(byte[] plaintext, byte[] result);
+    int encrypt(byte[] plaintext, byte[] aad, byte[] value);
 
     /**
-     * Encrypts plaintext under this provider's key, bound to {@code aad}.
+     * Authenticates and decrypts a value bound to {@code aad}.
      *
-     * @param plaintext the bytes to protect; zeroed before this returns or throws
-     * @param aad       the Additional Authenticated Data; decrypt must supply the same bytes
-     * @param result    receives the encrypted data; at least {@link #getEncryptedAllocationLength} long
-     * @return the number of bytes written to result
+     * @param value  the value, the whole array; never modified
+     * @param aad    the Additional Authenticated Data it was encrypted with; empty (or null) for none
+     * @param result receives the plaintext: at least {@link #getMaxPlaintextLength} of the value's
+     *               length. Zeroed on failure
+     * @return the plaintext's length
+     * @throws IllegalArgumentException value is malformed, or result is too small
+     * @throws IllegalStateException    this provider has been closed
+     * @throws AuthenticationTagMismatchException the value was altered, its AAD differs, or it was
+     *                                  encrypted under another algorithm or DEK
      */
-    int encrypt(byte[] plaintext, byte[] aad, byte[] result);
+    int decrypt(byte[] value, byte[] aad, byte[] result);
 
     /**
-     * Decrypts and authenticates ciphertext.
-     *
-     * @param ciphertext the complete encrypted value
-     * @param result     receives the plaintext
-     * @return the number of bytes written to result
+     * The buffer encrypt needs for {@code plaintextLength} bytes of plaintext: the value's length,
+     * plus any working room the provider needs (one byte, for the native library's NUL).
      */
-    int decrypt(byte[] ciphertext, byte[] result);
+    int getValueBufferLength(int plaintextLength);
+
+    /** An upper bound on the plaintext in a value of {@code valueLength} bytes. */
+    int getMaxPlaintextLength(int valueLength);
 
     /**
-     * Decrypts and authenticates ciphertext encrypted with {@code aad}.
-     *
-     * @param ciphertext the complete encrypted value
-     * @param aad        the Additional Authenticated Data it was encrypted with
-     * @param result     receives the plaintext
-     * @return the number of bytes written to result
+     * Closes this provider: later calls throw {@link IllegalStateException}. Never blocks, and is
+     * safe to call more than once. What it releases is the provider's own: a managed key is zeroed,
+     * a native ephemeral key released; a key file's key is left to the native library, which owns it.
      */
-    int decrypt(byte[] ciphertext, byte[] aad, byte[] result);
-
-    /** The buffer length encrypt needs for a plaintext of {@code length} bytes. */
-    int getEncryptedAllocationLength(int length);
-
-    /** The buffer length decrypt needs for a ciphertext of {@code length} bytes; never negative. */
-    int getDecryptedAllocationLength(int length);
-
-    /**
-     * Closes this provider without blocking the caller: completes once any background work has
-     * stopped and every revealed key has been zeroed. Safe to call more than once.
-     */
-    CompletableFuture<Void> closeAsync();
-
-    /** Closes this provider, blocking until background work has stopped. Safe to call more than once. */
     @Override
     void close();
 }

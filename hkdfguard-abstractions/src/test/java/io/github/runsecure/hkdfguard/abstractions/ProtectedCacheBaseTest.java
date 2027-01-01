@@ -322,7 +322,8 @@ class ProtectedCacheBaseTest {
         assertArrayEquals(utf8("h\u00e9llo"), Arrays.copyOf(bytes, await(cache.decryptAsync("ITEM", bytes))));
         var chars = new char[16];
         assertEquals("h\u00e9llo", new String(chars, 0, await(cache.decryptAsync("item", chars))));
-        assertEquals(OptionalInt.of(6), await(cache.findMaxDecryptedLengthAsync("item")));
+        // The bound from the value's length alone: the 6 UTF-8 bytes, plus up to two for padding.
+        assertEquals(OptionalInt.of(AeadValue.getMaxPlaintextLength(AeadValue.getLength(6))), await(cache.findMaxDecryptedLengthAsync("item")));
         assertTrue(cache.populateRequests.isEmpty());
     }
 
@@ -544,7 +545,8 @@ class ProtectedCacheBaseTest {
         }
     }
 
-    // A reversible stand-in for real AEAD: XORs every byte with a fixed mask, same length out as in.
+    // A reversible stand-in for real AEAD in the value form: the plaintext XORed with a fixed mask,
+    // between a zero nonce and a zero tag, base64-encoded - so a value is as long as a real one.
     private static final class MaskingKey implements DataEncryptionKey {
         private static final byte MASK = (byte) 0xA5;
 
@@ -553,33 +555,37 @@ class ProtectedCacheBaseTest {
         final List<byte[]> decryptAads = new ArrayList<>();
 
         @Override
-        public byte[] encrypt(byte[] plaintext) {
-            return encrypt(plaintext, new byte[0]);
+        public AeadAlgorithm getAlgorithm() {
+            return AeadAlgorithm.AES_256_GCM;
         }
 
         @Override
-        public byte[] encrypt(byte[] plaintext, byte[] aad) {
-            encryptAads.add(aad.clone());
-            var output = new byte[plaintext.length];
+        public int getValueBufferLength(int plaintextLength) {
+            return AeadValue.getLength(plaintextLength);
+        }
+
+        @Override
+        public int encrypt(byte[] plaintext, byte[] aad, byte[] value) {
+            encryptAads.add(aad == null ? new byte[0] : aad.clone());
+            var sealed = new byte[plaintext.length + AeadValue.OVERHEAD];
             for (var i = 0; i < plaintext.length; i++)
-                output[i] = (byte) (plaintext[i] ^ MASK);
-            return output;
+                sealed[AeadValue.NONCE_LENGTH + i] = (byte) (plaintext[i] ^ MASK);
+            ArrayUtility.zeroMemory(plaintext);
+            return AeadValue.encode(sealed, sealed.length, value);
         }
 
         @Override
-        public int decrypt(byte[] ciphertext, byte[] result) {
-            return decrypt(ciphertext, new byte[0], result);
-        }
-
-        @Override
-        public int decrypt(byte[] ciphertext, byte[] aad, byte[] result) {
-            decryptAads.add(aad.clone());
+        public int decrypt(byte[] value, byte[] aad, byte[] result) {
+            decryptAads.add(aad == null ? new byte[0] : aad.clone());
             if (throwOnDecrypt)
                 throw new IllegalStateException("decrypt failed");
 
-            for (var i = 0; i < ciphertext.length; i++)
-                result[i] = (byte) (ciphertext[i] ^ MASK);
-            return ciphertext.length;
+            var sealed = new byte[value.length];
+            var sealedLength = AeadValue.tryDecode(value, sealed);
+            var length = sealedLength - AeadValue.OVERHEAD;
+            for (var i = 0; i < length; i++)
+                result[i] = (byte) (sealed[AeadValue.NONCE_LENGTH + i] ^ MASK);
+            return length;
         }
     }
 }

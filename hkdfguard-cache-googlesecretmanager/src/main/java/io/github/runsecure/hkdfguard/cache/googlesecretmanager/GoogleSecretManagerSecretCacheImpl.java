@@ -16,10 +16,12 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.cache.RemoteSecretCache;
+import io.github.runsecure.hkdfguard.cache.RemoteSecretCacheOptions;
 import io.github.runsecure.hkdfguard.cache.SecretNameMatching;
 import io.github.runsecure.hkdfguard.cache.SecretValueSink;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.grpc.ManagedChannelBuilder;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -50,8 +52,9 @@ import org.slf4j.Logger;
  * A secret that doesn't exist, or has no versions (NOT_FOUND), or whose value is empty is reported
  * missing. Any other failure (permission denied, a disabled or destroyed latest version, Google
  * unreachable, no credentials) propagates as the client's {@link ApiException}. A payload whose
- * CRC32C doesn't match the checksum Google returns, or a response naming a different secret, is
- * refused with a {@link CryptographicException}.
+ * CRC32C doesn't match the checksum Google returns, or that comes without one, or a response naming
+ * a different secret, is refused with a {@link CryptographicException}; a response message over
+ * 1 MiB is refused before it is read.
  * <p>
  * The secret never becomes a String. Its payload arrives as protobuf bytes: the cache encrypts them
  * straight from the {@link ByteString} they were parsed into and then zeroes it, refused or not
@@ -91,10 +94,30 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      *                                  isn't an InstantiatingGrpcChannelProvider (HTTP/JSON, or a
      *                                  channel the caller built)
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger)
             throws IOException {
-        super(keyRing, SecretNameMatching.EXACT, logger);
+        this(settings, projectId, keyRing, logger, null);
+    }
+
+    /**
+     * As {@link #GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings, String, KeyRing, Logger)},
+     * with the cache's options.
+     *
+     * @param options how long fetched secrets and misses are kept, and how long a fetch may take;
+     *                null for {@link RemoteSecretCacheOptions#defaults()}
+     * @throws NullPointerException     settings, projectId or keyRing is null
+     * @throws IllegalArgumentException projectId isn't a project ID or number, or the settings'
+     *                                  transport isn't an InstantiatingGrpcChannelProvider
+     * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
+     */
+    public GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings settings, String projectId, KeyRing keyRing, Logger logger,
+            RemoteSecretCacheOptions options) throws IOException {
+        super(keyRing, SecretNameMatching.EXACT, logger, options);
         Objects.requireNonNull(settings, "settings");
         this.projectId = checkProjectId(projectId);
         this.client = SecretManagerServiceClient.create(withScrubber(settings));
@@ -123,6 +146,8 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
      * @throws NullPointerException     projectId or keyRing is null
      * @throws IllegalArgumentException projectId isn't a project ID or number
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
     public static GoogleSecretManagerSecretCacheImpl create(String projectId, KeyRing keyRing, Logger logger) throws IOException {
         return new GoogleSecretManagerSecretCacheImpl(SecretManagerServiceSettings.newBuilder().build(), projectId, keyRing, logger);
@@ -206,7 +231,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
 
             @Override
             public void onFailure(Throwable error) {
-                if (isNotFound(KeyWrapperFutures.unwrap(error)))
+                if (isNotFound(FutureUtility.unwrap(error)))
                     fetched.complete(null);
                 else
                     fetched.completeExceptionally(error);
@@ -224,6 +249,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
     // configurator, which gax applies after the interceptor provider's interceptors - leaving those,
     // and any configurator already set, as they were.
     private static SecretManagerServiceSettings withScrubber(SecretManagerServiceSettings settings) throws IOException {
+        GoogleSdkLogging.refuseIfEnabled();
         if (!(settings.getTransportChannelProvider() instanceof InstantiatingGrpcChannelProvider provider))
             throw new IllegalArgumentException("The settings' transport must be gRPC, through an InstantiatingGrpcChannelProvider, so the "
                     + "cache can zero the buffer each response is parsed from; got "
@@ -251,7 +277,7 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
         for (var i = 0; i < projectId.length(); i++) {
             var c = projectId.charAt(i);
             if (!isAsciiLetterOrDigit(c) && c != '-' && c != '.' && c != ':')
-                throw new IllegalArgumentException("'" + projectId + "' isn't a Google Cloud project ID or number.");
+                throw new IllegalArgumentException("'" + LogText.quote(projectId) + "' isn't a Google Cloud project ID or number.");
         }
         return projectId;
     }
@@ -284,13 +310,19 @@ public final class GoogleSecretManagerSecretCacheImpl extends RemoteSecretCache 
     }
 
     // The response must be a version of the secret asked for (its project comes back as a number,
-    // so only the secret ID can be compared), and match its checksum when it has one.
+    // so only the secret ID can be compared), and its payload must match its checksum - which
+    // Secret Manager always sends, so a payload without one isn't trusted to be whole. A response
+    // with no payload at all has nothing to check, and hands nothing over.
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
-            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
+            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + LogText.quote(reported) + "'.");
 
-        if (response.getPayload().hasDataCrc32C() && response.getPayload().getDataCrc32C() != crc32c(payload))
+        if (!response.hasPayload())
+            return;
+        if (!response.getPayload().hasDataCrc32C())
+            throw new CryptographicException("The payload of secret '" + name + "' came without its CRC32C, so can't be checked.");
+        if (response.getPayload().getDataCrc32C() != crc32c(payload))
             throw new CryptographicException("The payload of secret '" + name + "' doesn't match its CRC32C: it was corrupted in transit.");
     }
 

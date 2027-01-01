@@ -8,6 +8,7 @@ module io.github.runsecure.hkdfguard.cache.azurekeyvault {
     requires transitive io.github.runsecure.hkdfguard.cache;
     requires transitive com.azure.security.keyvault.secrets;
     requires reactor.core;
+    requires io.github.runsecure.hkdfguard.remote;
 
     exports io.github.runsecure.hkdfguard.cache.azurekeyvault;
 }

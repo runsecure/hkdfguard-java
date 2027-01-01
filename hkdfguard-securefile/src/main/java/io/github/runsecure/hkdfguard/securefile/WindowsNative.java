@@ -22,7 +22,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.NoSuchFileException;
 
 /**
- * The Win32 calls {@link TrustedKeyFile} makes on Windows besides the security-descriptor and SID
+ * The Win32 calls {@link TrustedFile} makes on Windows besides the security-descriptor and SID
  * ones it shares with the native library loader (WindowsSecurity), bound through the FFM API: the
  * full and long form of a path (GetFullPathNameW, GetLongPathNameW), the drive type, opening and
  * reading the file with read sharing only (CreateFileW, ReadFile), and the opened handle's final

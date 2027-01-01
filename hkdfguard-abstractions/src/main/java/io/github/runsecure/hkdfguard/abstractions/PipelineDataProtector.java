@@ -19,22 +19,9 @@ import java.util.concurrent.CompletableFuture;
  * the value - and a value copied under any other key fails authentication. Identifiers are
  * case-insensitive for ASCII letters only.
  */
-public interface PipelineDataProtector extends AutoCloseable {
+public interface PipelineDataProtector extends PipelineValueEncryptor, AutoCloseable {
     /** The version stamped on every value - the version this key will be registered under. */
     int getKeyVersion();
-
-    /**
-     * Encrypts plaintext bound to {@code secretIdentifier}, and formats the result via the
-     * configured {@link EncryptedFormatProvider}.
-     *
-     * @param plaintext        the secret to protect; read-only, so it is not zeroed (its UTF-8 copy
-     *                         inside this call is)
-     * @param secretIdentifier the configuration key the value will be stored under; decrypt must
-     *                         name the same secret
-     * @return the formatted, encrypted string
-     * @throws IllegalArgumentException secretIdentifier is empty or not valid UTF-16
-     */
-    String encrypt(CharSequence plaintext, CharSequence secretIdentifier);
 
     /**
      * Parses and decrypts a formatted value directly into result, verifying it was encrypted for

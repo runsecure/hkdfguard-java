@@ -1,12 +1,16 @@
 package io.github.runsecure.hkdfguard.abstractions;
 
 import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
+import io.github.runsecure.hkdfguard.diagnostics.CacheMetrics;
 import io.github.runsecure.hkdfguard.diagnostics.ComponentTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.OptionalInt;
@@ -30,6 +34,14 @@ import java.util.function.ToIntFunction;
  * uses exactly that version, so values stored before a rotation still decrypt while new values use
  * the new key. The cache never owns or closes keys; the ring does.
  * <p>
+ * <b>An entry under a retired key.</b> Once the ring retires a version (a superseded ephemeral key
+ * whose retention has run out), an entry encrypted under it can never be decrypted again, and
+ * decrypt fails with {@link NoSuchElementException}. A cache that can get the value again - one that
+ * fetches or derives it in {@link #tryPopulate} - treats such an entry as stale (see
+ * {@link #isStale} and {@link #isKeyVersionRegistered}), so the lookup populates it again. A cache
+ * that can't - one holding only what the application added - re-encrypts its entries when the ring
+ * rotates, before the old key can retire (see {@link #reEncryptUnderCurrentKey}).
+ * <p>
  * <b>Every entry is bound to its name.</b> Each value is encrypted with Additional Authenticated
  * Data derived from the name it is stored under (see {@link #aadFor}), and decrypted with the AAD
  * of the name it is looked up by. A ciphertext that ends up under any other name fails
@@ -39,12 +51,19 @@ import java.util.function.ToIntFunction;
  * one entry, but "café" and "CAFÉ" are two. The AAD follows exactly the same rule, so every
  * spelling that reaches an entry also authenticates against it - the same case rule
  * {@link ProtectedConfigurationPurpose} uses.
+ * <p>
+ * <b>Telemetry.</b> Each decrypt is a {@link SpanNames.Cache#DECRYPT} span, counted once in
+ * {@link CacheMetrics#operations()} as "success", "not_found" or "error" (see
+ * {@link #countsDecrypts}). A stored entry that couldn't be decrypted is also reported to
+ * {@link #onDecryptFailed}, for a cache with a logger to log.
  */
 public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     /** The prefix of every cache entry's AAD, keeping it distinct from any other purpose. */
     public static final String AAD_PREFIX = "HkdfGuard.Cache:";
 
     private static final AttributeKey<String> NAME = AttributeKey.stringKey(AttributeNames.NAME);
+    private static final AttributeKey<String> OPERATION_NAME = AttributeKey.stringKey(AttributeNames.OPERATION_NAME);
+    private static final AttributeKey<String> RESULT = AttributeKey.stringKey(AttributeNames.RESULT);
 
     private final KeyRing keyRing;
 
@@ -64,7 +83,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
      */
     public static byte[] aadFor(String name) {
         Objects.requireNonNull(name, "name");
-        var nameBytes = Utf8Utility.encodeStrict(name);
+        var nameBytes = Utf8Utility.encode(name);
         var prefix = AAD_PREFIX.getBytes(StandardCharsets.US_ASCII);
 
         var aad = new byte[prefix.length + nameBytes.length];
@@ -126,6 +145,40 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
         }
     }
 
+    /**
+     * Whether the entry stored under name should be populated again before it is used: decrypt and
+     * findMaxDecryptedLength then call {@link #tryPopulate} (or {@link #tryPopulateAsync}) as they
+     * do for a name that isn't stored, and use whatever is stored afterwards. If that call returns
+     * false the name is reported missing, so an override that returns true must also replace or
+     * remove the entry when it populates. The default implementation returns false: an entry is
+     * used for as long as it is stored.
+     */
+    protected boolean isStale(String name, KeyTrackingValue entry) {
+        return false;
+    }
+
+    /**
+     * Called when a stored entry couldn't be decrypted - an authentication failure, a key version the
+     * ring no longer holds, a result too small - before decrypt throws {@code failure}. A failure to
+     * populate a missing name isn't reported here: whatever populates reports its own. The default
+     * implementation does nothing; a cache with a logger overrides it to log the failure.
+     */
+    protected void onDecryptFailed(Throwable failure) {
+    }
+
+    /**
+     * Whether decrypts are counted in {@link CacheMetrics#operations()}: true, unless overridden by a
+     * cache that is another's private store, whose lookups aren't the application's.
+     */
+    protected boolean countsDecrypts() {
+        return true;
+    }
+
+    private void recordDecrypt(String result) {
+        if (countsDecrypts())
+            CacheMetrics.operations().add(1, Attributes.of(OPERATION_NAME, SpanNames.Cache.DECRYPT, RESULT, result));
+    }
+
     /** Stores an entry from {@link #encrypt}/{@link #encryptChars} for this same name, replacing any. */
     protected final void putEntry(String name, KeyTrackingValue entry) {
         data.put(canonicalName(name), Objects.requireNonNull(entry, "entry"));
@@ -149,6 +202,73 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     /** Removes the entry stored under name; true if there was one. */
     protected final boolean removeEntry(String name) {
         return data.remove(canonicalName(name)) != null;
+    }
+
+    /**
+     * Removes the entry stored under name only if it is still {@code entry}, so a replacement stored
+     * meanwhile is kept; true if it was removed.
+     */
+    protected final boolean removeEntry(String name, KeyTrackingValue entry) {
+        return data.remove(canonicalName(name), entry);
+    }
+
+    /**
+     * Whether the ring still holds {@code version}. Once the ring retires a version (a superseded
+     * ephemeral key whose retention has run out), an entry encrypted under it can never be decrypted
+     * again: decrypt then fails with {@link NoSuchElementException}. A cache that can get the value
+     * again treats such an entry as stale (see {@link #isStale}).
+     */
+    protected final boolean isKeyVersionRegistered(int version) {
+        return keyRing.find(version).isPresent();
+    }
+
+    /**
+     * Re-encrypts, under the ring's current key, every entry whose version is older than the current
+     * one but still registered, so it outlives that version's retirement. Call it when the ring
+     * rotates (see {@link KeyRing#addRotationCallback}). Each entry is replaced only if it is still
+     * the one read, so a value stored meanwhile is kept. An entry that fails is left as it was and its
+     * exception returned; the rest are still re-encrypted. Each plaintext is held only for the
+     * duration of its re-encryption, and zeroed afterwards.
+     *
+     * @return the failures, by entry; empty when every entry was re-encrypted
+     */
+    protected final List<RuntimeException> reEncryptUnderCurrentKey() {
+        int current;
+        try {
+            current = keyRing.getCurrentVersion();
+        } catch (IllegalStateException e) {
+            return List.of();
+        }
+
+        List<RuntimeException> failures = null;
+        for (var stored : data.entrySet()) {
+            var entry = stored.getValue();
+            if (entry.keyVersion() == current || !isKeyVersionRegistered(entry.keyVersion()))
+                continue;
+
+            try {
+                // Keyed by canonical name, whose AAD is the same as every spelling's (see aadFor).
+                data.replace(stored.getKey(), entry, reEncrypt(stored.getKey(), entry));
+            } catch (RuntimeException e) {
+                if (failures == null)
+                    failures = new ArrayList<>();
+                failures.add(e);
+            }
+        }
+        return failures == null ? List.of() : List.copyOf(failures);
+    }
+
+    private KeyTrackingValue reEncrypt(String name, KeyTrackingValue entry) {
+        var plaintext = new byte[AeadValue.getMaxPlaintextLength(entry.value().length)];
+        byte[] exact = null;
+        try {
+            var written = decryptEntry(name, entry, plaintext);
+            exact = written == plaintext.length ? plaintext : Arrays.copyOf(plaintext, written);
+            return encrypt(name, exact);
+        } finally {
+            ArrayUtility.zeroMemory(plaintext);
+            ArrayUtility.zeroMemory(exact);
+        }
     }
 
     /**
@@ -201,11 +321,11 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     @Override
     public CompletableFuture<OptionalInt> findMaxDecryptedLengthAsync(String name) {
         var lookup = findEntryAsync(name);
-        return KeyWrapperFutures.cancelling(lookup.thenApply(ProtectedCacheBase::maxDecryptedLength), lookup);
+        return FutureUtility.cancelling(lookup.thenApply(ProtectedCacheBase::maxDecryptedLength), lookup);
     }
 
     private static OptionalInt maxDecryptedLength(KeyTrackingValue entry) {
-        return entry == null ? OptionalInt.empty() : OptionalInt.of(entry.value().length);
+        return entry == null ? OptionalInt.empty() : OptionalInt.of(AeadValue.getMaxPlaintextLength(entry.value().length));
     }
 
     private int decryptTraced(String name, ToIntFunction<KeyTrackingValue> decrypt) {
@@ -214,13 +334,32 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
                 HkdfGuardTelemetry.ROOT.logSensitiveOperation(op.span(), SpanNames.Cache.DECRYPT, Attributes.of(NAME, name));
 
             try {
-                var entry = findEntry(name);
-                return entry == null ? 0 : decrypt.applyAsInt(entry);
+                var written = decryptFound(findEntry(name), decrypt);
+                recordDecrypt(resultOf(written));
+                return written;
             } catch (RuntimeException e) {
                 op.recordException(e);
+                recordDecrypt("error");
                 throw e;
             }
         }
+    }
+
+    // The value entry holds, or 0 for null: nothing was found.
+    private int decryptFound(KeyTrackingValue entry, ToIntFunction<KeyTrackingValue> decrypt) {
+        if (entry == null)
+            return 0;
+        try {
+            return decrypt.applyAsInt(entry);
+        } catch (RuntimeException e) {
+            onDecryptFailed(e);
+            throw e;
+        }
+    }
+
+    // An empty value is never stored, so nothing written is nothing found.
+    private static String resultOf(int written) {
+        return written == 0 ? "not_found" : "success";
     }
 
     // decryptTraced across a lookup that may complete later, on another thread: the span isn't made
@@ -231,10 +370,11 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
             HkdfGuardTelemetry.ROOT.logSensitiveOperation(span, SpanNames.Cache.DECRYPT, Attributes.of(NAME, String.valueOf(name)));
 
         var lookup = findEntryAsync(name);
-        var decrypted = KeyWrapperFutures.cancelling(lookup.thenApply(entry -> entry == null ? 0 : decrypt.applyAsInt(entry)), lookup);
+        var decrypted = FutureUtility.cancelling(lookup.thenApply(entry -> decryptFound(entry, decrypt)), lookup);
         decrypted.whenComplete((written, error) -> {
             if (error != null)
-                ComponentTelemetry.recordException(span, KeyWrapperFutures.unwrap(error));
+                ComponentTelemetry.recordException(span, FutureUtility.unwrap(error));
+            recordDecrypt(error != null ? "error" : resultOf(written));
             span.end();
         });
         return decrypted;
@@ -246,14 +386,14 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
     }
 
     private int decryptEntry(String name, KeyTrackingValue entry, char[] result) {
-        // AEAD ciphertext is always at least as long as the plaintext it encloses, so the entry's
-        // length is a safe upper bound for the decrypted UTF-8 byte count.
-        return Utf8Utility.decodeWritten(entry.value().length, bytes -> decryptEntry(name, entry, bytes), result);
+        // The entry holds a value, base64 of nonce, ciphertext and tag, so its plaintext is at most
+        // AeadValue.getMaxPlaintextLength of its length: a safe bound for the decrypted UTF-8 bytes.
+        return Utf8Utility.decodeWritten(AeadValue.getMaxPlaintextLength(entry.value().length), bytes -> decryptEntry(name, entry, bytes), result);
     }
 
     private KeyTrackingValue findEntry(String name) {
         var entry = getEntry(name);
-        if (entry != null)
+        if (entry != null && !isStale(name, entry))
             return entry;
 
         return tryPopulate(name) ? getEntry(name) : null;
@@ -264,7 +404,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
         CompletableFuture<Boolean> population;
         try {
             var entry = getEntry(name);
-            if (entry != null)
+            if (entry != null && !isStale(name, entry))
                 return CompletableFuture.completedFuture(entry);
 
             population = Objects.requireNonNull(tryPopulateAsync(name), "tryPopulateAsync returned null");
@@ -272,7 +412,7 @@ public abstract class ProtectedCacheBase implements ProtectedReadOnlyCache {
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(population.thenApply(populated -> populated ? getEntry(name) : null), population);
+        return FutureUtility.cancelling(population.thenApply(populated -> populated ? getEntry(name) : null), population);
     }
 
     /**

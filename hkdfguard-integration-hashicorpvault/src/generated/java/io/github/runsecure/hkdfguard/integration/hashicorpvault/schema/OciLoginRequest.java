@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#ociLoginAsync}. */
 public final class OciLoginRequest implements VaultModel {
-    private String requestHeaders;
+    private char[] requestHeaders;
 
     /** An empty model: set what it should hold. */
     public OciLoginRequest() {
@@ -18,20 +18,35 @@ public final class OciLoginRequest implements VaultModel {
     /**
      * The signed headers of the client
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getRequestHeaders() {
+    public char[] getRequestHeaders() {
         return requestHeaders;
     }
 
     /**
      * The signed headers of the client
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public OciLoginRequest setRequestHeaders(char[] value) {
+        this.requestHeaders = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setRequestHeaders(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public OciLoginRequest setRequestHeaders(String value) {
-        this.requestHeaders = value;
+        this.requestHeaders = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -54,7 +69,7 @@ public final class OciLoginRequest implements VaultModel {
     public static OciLoginRequest fromJson(JsonValue json) {
         json.requireObject("OciLoginRequest");
         var model = new OciLoginRequest();
-        model.requestHeaders = json.member("request_headers").readString();
+        model.requestHeaders = json.member("request_headers").readChars();
         return model;
     }
 }

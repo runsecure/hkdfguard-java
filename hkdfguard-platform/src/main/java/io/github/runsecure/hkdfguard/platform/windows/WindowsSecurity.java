@@ -54,6 +54,11 @@ public final class WindowsSecurity {
 
     private static final int ERROR_ACCESS_DENIED = 5;
 
+    // GetCurrentThreadEffectiveToken(), a pseudo-handle that needs no closing; TokenUser.
+    private static final long CURRENT_THREAD_EFFECTIVE_TOKEN = -6;
+    private static final int TOKEN_USER = 1;
+    private static final int TOKEN_USER_BUFFER_SIZE = 256;
+
     private static final Linker.Option CAPTURE_LAST_ERROR = Linker.Option.captureCallState("GetLastError");
     private static final MemoryLayout CAPTURE_LAYOUT = Linker.Option.captureStateLayout();
     private static final VarHandle LAST_ERROR = CAPTURE_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("GetLastError"));
@@ -88,6 +93,8 @@ public final class WindowsSecurity {
         static final MethodHandle GET_ACE = bind(LIBRARY, "GetAce", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
         static final MethodHandle CONVERT_SID_TO_STRING = bind(LIBRARY, "ConvertSidToStringSidW", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle CONVERT_STRING_TO_SID = bind(LIBRARY, "ConvertStringSidToSidW", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
+        static final MethodHandle GET_TOKEN_INFORMATION = bind(LIBRARY, "GetTokenInformation",
+                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS), CAPTURE_LAST_ERROR);
         static final MethodHandle LOOKUP_ACCOUNT_SID = bind(LIBRARY, "LookupAccountSidW",
                 FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS, ADDRESS));
     }
@@ -159,7 +166,11 @@ public final class WindowsSecurity {
     }
 
     /**
-     * The owner and DACL of a file or folder, by path, read without following a link.
+     * The owner and DACL of a file or folder, by path. GetNamedSecurityInfoW opens the path as
+     * CreateFile does, so a symbolic link or junction at its last component is followed and its
+     * target's are read: a caller that must not follow one checks for a reparse point
+     * ({@link #fileAttributes}) itself, as every current caller does, and refuses the path if
+     * there is one.
      *
      * @throws AccessDeniedException this account may not read them
      * @throws IOException           they could not be read
@@ -308,6 +319,28 @@ public final class WindowsSecurity {
             } finally {
                 localFree(sidPointer);
             }
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * The SID string of the user this thread acts as.
+     *
+     * @throws IOException it could not be read
+     */
+    public static String currentUserSid() throws IOException {
+        try (var arena = Arena.ofConfined()) {
+            var capture = arena.allocate(CAPTURE_LAYOUT);
+            // TOKEN_USER: a pointer to the SID @0, its attributes, then the SID itself (at most 68 bytes).
+            var buffer = arena.allocate(TOKEN_USER_BUFFER_SIZE, 8);
+            var ok = (int) Advapi32.GET_TOKEN_INFORMATION.invokeExact(capture, MemorySegment.ofAddress(CURRENT_THREAD_EFFECTIVE_TOKEN), TOKEN_USER,
+                    buffer, TOKEN_USER_BUFFER_SIZE, arena.allocate(JAVA_INT));
+            if (ok == 0)
+                throw new IOException("Could not read this process's user (error " + (int) LAST_ERROR.get(capture, 0L) + ").");
+            return sidToString(buffer.get(ADDRESS, 0));
+        } catch (IOException e) {
+            throw e;
         } catch (Throwable t) {
             throw rethrow(t);
         }

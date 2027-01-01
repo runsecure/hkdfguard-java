@@ -2,8 +2,8 @@ package io.github.runsecure.hkdfguard.pipeline.awssecretsmanager;
 
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
@@ -23,18 +23,22 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from AWS Secrets Manager,
- * encrypts each with a {@link PipelineDataProtector} as soon as it is read, and writes them out as
+ * encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and writes them out as
  * one file per secret - the folder layout FilePerSecretCacheImpl reads at runtime. It is independent
  * of hkdfguard-cache-awssecretsmanager's runtime cache, and of any key ring. Naming, encrypting,
  * keeping and writing are {@link SecretPipelineWriterBase}'s.
  * <pre>{@code
- * try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+ * try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3,
+ *             AeadAlgorithm.AES_256_GCM); // or AeadAlgorithm.CHACHA20_POLY1305
  *         var client = SecretsManagerAsyncClient.create();
  *         var writer = new AwsSecretsManagerSecretPipelineWriterImpl(client, protector,
  *                 List.of("prod/app#username", "prod/app#password", "prod/api-key"))) {
  *     writer.pullSecretsAsync().join();
  *     writer.writeProtectedSecretFiles(Path.of("C:\\HkdfGuardSecrets\\myapp"));
- *     // Then hand protector.getKeyAsBase64() to the wrap tool, and register the key at version 3.
+ *     // Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+ *     // for signed delivery - with protector.writeDekAsync(stdin).join(), and deploy the host's
+ *     // key file entry with it: version 3, the key file's path, and protector.getAlgorithm().
+ *     // The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
  * }
  * }</pre>
  * <p>
@@ -61,6 +65,10 @@ import software.amazon.awssdk.services.secretsmanager.model.ResourceNotFoundExce
  * IRSA or EKS Pod Identity on EKS - region, HTTP client, timeouts, retries), and closes it. The
  * writer never closes it, and changes nothing on it: the capture is attached to each request, not to
  * the client. Cancelling the pull cancels the GetSecretValue call in progress.
+ * <p>
+ * A client whose endpoint is http anywhere but on a loopback IP address (127.0.0.1, say) fails the
+ * pull with an {@link IllegalStateException} before anything is sent. A client whose HTTP client was
+ * told to trust every certificate can't be recognised: the SDK doesn't show it. Never build one so.
  */
 public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipelineWriterBase {
     /** The longest name Secrets Manager accepts for a secret. */
@@ -69,19 +77,30 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
     private final SecretsManagerAsyncClient client;
 
     /**
+     * As {@link #AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient, PipelineValueEncryptor, List, boolean)}, refusing to
+     * write what a pull found when it reported secrets missing.
+     */
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineValueEncryptor protector, List<String> secretNames) {
+        this(client, protector, secretNames, false);
+    }
+
+    /**
      * @param client      the Secrets Manager client every call is made through. Not closed by the
      *                    writer; its owner closes it.
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
      * @param secretNames the secrets to pull, each a secret name with the key to read after '#' if
      *                    any. Copied: a later change to the list isn't seen.
+     * @param allowPartial whether what a pull found may be written when it reported secrets missing;
+     *                    a host given an incomplete set runs with some of its secrets missing
      * @throws NullPointerException     client, protector or secretNames is null
      * @throws IllegalArgumentException secretNames is empty, or holds a null, a name Secrets Manager
      *                                  can't hold (with a key), one whose file name isn't one
      *                                  FilePerSecretCacheImpl can read, or two with the same file
      *                                  name, in any case
      */
-    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineDataProtector protector, List<String> secretNames) {
-        super(protector, secretNames, AwsSecretsManagerSecretPipelineWriterImpl::isValidSecretName);
+    public AwsSecretsManagerSecretPipelineWriterImpl(SecretsManagerAsyncClient client, PipelineValueEncryptor protector, List<String> secretNames,
+            boolean allowPartial) {
+        super(protector, secretNames, AwsSecretsManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");
     }
 
@@ -119,7 +138,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
         try {
             readSecretAsync(name, requests, values).join();
         } catch (CompletionException | CancellationException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)
@@ -149,7 +168,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
             return CompletableFuture.failedFuture(e);
         }
 
-        return KeyWrapperFutures.cancelling(call.handle((response, error) -> {
+        return FutureUtility.cancelling(call.handle((response, error) -> {
             if (error == null) {
                 ensureCaptured(capture, response);
                 values.putAll(read);
@@ -162,7 +181,7 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
             if (refused != null)
                 throw refused;
 
-            var cause = KeyWrapperFutures.unwrap(error);
+            var cause = FutureUtility.unwrap(error);
             if (cause instanceof ResourceNotFoundException)
                 return null; // missing: nothing handed over
             if (cause instanceof RuntimeException runtime)
@@ -209,6 +228,10 @@ public final class AwsSecretsManagerSecretPipelineWriterImpl extends SecretPipel
                 found = true;
                 protectSecretString(reader, requests, values);
             }
+
+            // Nothing may follow the root object: the reader refuses it as malformed.
+            if (reader.read())
+                throw new InvalidSecretDataException("The response body holds more after its JSON object.");
 
             if (named != 1 || !namedAsked)
                 throw new CryptographicException("Secrets Manager answered a request for secret '" + name + "' with a response naming another.");

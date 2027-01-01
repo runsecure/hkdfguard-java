@@ -4,13 +4,17 @@
 #
 # Builds and tests on Linux, Windows and macOS: the native loaders' Win32 and
 # macOS bindings only run on their own platform. Every leg builds with the dist
-# profile (sources and javadoc jars), so a javadoc error fails here rather than
-# in a release. The Linux leg uploads the main jars as "build-output"; the
-# release workflow rebuilds and checks its jars are byte-identical to these
-# before publishing anything. Holds no signing key or Central token.
+# and release profiles (sources and javadoc jars, SBOMs), so an error in any of
+# them fails here rather than in a release. The Linux leg uploads everything a
+# release publishes - jars, sources, javadoc, SBOMs and POMs - as
+# "build-output"; the release workflow rebuilds and checks that every file of
+# its bundle is byte-identical to these before signing anything. Holds no
+# signing key or Central token.
 #
 # Native integration tests run only when HKDFGUARD_TEST_SERVICE names a
 # provisioned KEK, which a hosted runner never has, so they report as skipped.
+# docs/how-to/publish-a-release.md therefore has the native tests run on all
+# three platforms, and recorded, before a release is tagged.
 name: Build
 
 on:
@@ -75,24 +79,22 @@ jobs:
         run: ./mvnw -B -ntp versions:set -DnewVersion="$VERSION" -DprocessAllModules -DgenerateBackupFiles=false
 
       # install, not just verify: the Java 21 step below runs a subset of the
-      # modules, which resolves their siblings (key wrapping and
-      # hkdfguard-test-support included, test dependencies) from the local
-      # repository. hkdfguard-test-support is installed but never published.
+      # modules, which resolves their siblings from the local repository.
+      # hkdfguard-test-support is installed but never published. The release
+      # profile adds the SBOMs; what it does in deploy is not run here.
       - name: Build and test
-        run: ./mvnw -B -ntp -Pdist install
+        run: ./mvnw -B -ntp -Pdist,release install
 
-      # Every module but hkdfguard-platform, hkdfguard-keywrapping-v1,
-      # hkdfguard-securefile, hkdfguard-keywrapping-awskms,
-      # hkdfguard-keywrapping-azurekeyvault, hkdfguard-keywrapping-googlekms,
-      # hkdfguard-keywrapping-hashicorpvault, hkdfguard-cache-filepersecret,
-      # hkdfguard-cache-jsonsecretsfile (FFM, Java 25) and the five hkdfguard-pipeline modules (which use
-      # hkdfguard-cache-filepersecret's file-name rule, so Java 25 too) targets Java 21 (see the POM's maven.compiler.release). Rerun their
-      # tests - compiled above,
-      # unchanged - on a real Java 21 runtime, so "supports 21" is tested, not
-      # assumed. The native tests - NativeEndToEndTest and NativeKeyFileRingTest
-      # here, NativeEndToEndCacheTest in the cache - load the Java 25
-      # key-wrapping module and hkdfguard-test-support's NativeTestEnvironment
-      # (Java 25 too), so they can only run on 25 (they already have, above).
+      # Every module but hkdfguard-platform, hkdfguard-native-interop,
+      # hkdfguard-native, hkdfguard-securefile, hkdfguard-cache-filepersecret,
+      # hkdfguard-cache-jsonsecretsfile, hkdfguard-options-certificate (FFM,
+      # Java 25) and the five hkdfguard-pipeline modules (which use
+      # hkdfguard-cache-filepersecret's file-name rule, so Java 25 too) targets
+      # Java 21 (see the POM's maven.compiler.release). Rerun their tests -
+      # compiled above, unchanged - on a real Java 21 runtime, so "supports 21"
+      # is tested, not assumed. None of these modules' tests uses the native
+      # library or hkdfguard-test-support (Java 25): the native tests live in
+      # hkdfguard-native, which ran above.
       - name: Test the core modules on Java 21
         env:
           JDK21: ${{ steps.jdk21.outputs.path }}
@@ -102,8 +104,24 @@ jobs:
           [[ -f "$java21.exe" ]] && java21="$java21.exe"
           "$java21" -version
           ./mvnw -B -ntp \
-            -pl hkdfguard-diagnostics,hkdfguard-abstractions,hkdfguard-remote-common,hkdfguard-integration-hashicorpvault,hkdfguard-cryptoprovider-aesgcm256,hkdfguard-dataencryptionkey,hkdfguard-cache,hkdfguard-cache-awssecretsmanager,hkdfguard-cache-azurekeyvault,hkdfguard-cache-googlesecretmanager,hkdfguard-cache-hashicorpvault,hkdfguard-options-certificate,hkdfguard-systemdcredentials \
-            surefire:test -Djvm="$java21" '-Dtest=!NativeEndToEndTest,!NativeKeyFileRingTest,!NativeEndToEndCacheTest' -Dsurefire.failIfNoSpecifiedTests=false
+            -pl hkdfguard-diagnostics,hkdfguard-abstractions,hkdfguard-remote-common,hkdfguard-integration-hashicorpvault,hkdfguard-cryptoprovider-managed,hkdfguard-dataencryptionkey,hkdfguard-cryptoprovider-pipelineagent,hkdfguard-cache,hkdfguard-cache-awssecretsmanager,hkdfguard-cache-azurekeyvault,hkdfguard-cache-googlesecretmanager,hkdfguard-cache-hashicorpvault \
+            surefire:test -Djvm="$java21"
+
+      # Every file install wrote, in the layout of a Maven repository, which is
+      # also the layout of the bundle release.yml builds: what it compares its
+      # own rebuild against, file for file. Not the two modules that are never
+      # published, nor Maven's own bookkeeping.
+      - name: Collect what a release publishes
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/build-output"
+          cd ~/.m2/repository
+          find io/github/runsecure -type f \
+            ! -path '*/hkdfguard-test-support/*' \
+            ! -path '*/hkdfguard-integration-hashicorpvault-generator/*' \
+            ! -name _remote.repositories ! -name 'maven-metadata-*.xml' \
+            -exec cp --parents {} "$RUNNER_TEMP/build-output/" \;
 
       # Keeps this project's own just-installed jars out of the Maven cache
       # setup-java saves at the end of the job: the cache is for third-party
@@ -120,18 +138,61 @@ jobs:
           path: "*/target/surefire-reports/"
           retention-days: 7
 
-      # The main jars only: what release.yml compares its own rebuild against.
-      # hkdfguard-test-support is test code that is never published, so it is
-      # not part of what a release ships or compares.
       - name: Upload the build output
         if: matrix.os == 'ubuntu-24.04'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-output
-          path: |
-            */target/*.jar
-            !*/target/*-sources.jar
-            !*/target/*-javadoc.jar
-            !hkdfguard-test-support/target/*.jar
+          path: ${{ runner.temp }}/build-output/
           if-no-files-found: error
           retention-days: 3
+
+  # hkdfguard-pipeline and a test build of hkdfguard are built from source and
+  # driven end to end by PipelineAgent, which needs neither a provisioned KEK
+  # nor an installed library.
+  pipeline-agent:
+    name: Pipeline agent, with the native tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A commit, not a branch, so that a change there can't fail (or alter) a
+      # build here, a release's included. Nothing moves it by itself:
+      # Dependabot doesn't. Move it when hkdfguard-pipeline changes, and to the
+      # release's commit once a release has the tool.
+      - name: Check out hkdfguard-native-linux
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: runsecure/hkdfguard-native-linux
+          ref: 53667edaa6f2be69254e6da71a3cddf22e902a15 # 0.9.5, before its release
+          path: native-linux
+          persist-credentials: false
+
+      - name: Set up Java 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Install the Rust toolchain hkdfguard-native-linux pins
+        working-directory: native-linux
+        run: rustup toolchain install
+
+      # The agent accepts only a folder that nobody but this user or root can
+      # change, all the way up. One beneath / is that whatever the runner's
+      # home folder allows.
+      - name: Make a private folder for the tests
+        run: sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0700 /hkdfguard-tests
+
+      - name: Test the agent against the native tools
+        env:
+          HKDFGUARD_TEST_TMPDIR: /hkdfguard-tests
+        run: |
+          echo "RLIMIT_MEMLOCK: $(ulimit -l) KiB (the agent needs 4096)"
+          scripts/check-pipeline-agent.sh native-linux

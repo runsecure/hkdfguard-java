@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#azureLoginAsync}. */
 public final class AzureLoginRequest implements VaultModel {
-    private String jwt;
+    private char[] jwt;
     private String resourceGroupName;
     private String resourceId;
     private String role;
@@ -24,20 +24,35 @@ public final class AzureLoginRequest implements VaultModel {
     /**
      * A signed JWT
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getJwt() {
+    public char[] getJwt() {
         return jwt;
     }
 
     /**
      * A signed JWT
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AzureLoginRequest setJwt(char[] value) {
+        this.jwt = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setJwt(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AzureLoginRequest setJwt(String value) {
-        this.jwt = value;
+        this.jwt = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -192,7 +207,7 @@ public final class AzureLoginRequest implements VaultModel {
     public static AzureLoginRequest fromJson(JsonValue json) {
         json.requireObject("AzureLoginRequest");
         var model = new AzureLoginRequest();
-        model.jwt = json.member("jwt").readString();
+        model.jwt = json.member("jwt").readChars();
         model.resourceGroupName = json.member("resource_group_name").readString();
         model.resourceId = json.member("resource_id").readString();
         model.role = json.member("role").readString();

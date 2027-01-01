@@ -11,10 +11,12 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.AppRoleLoginRequest;
 import io.github.runsecure.hkdfguard.integration.hashicorpvault.schema.KvV2ReadResponse;
 import java.io.ByteArrayInputStream;
 import java.nio.CharBuffer;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -46,6 +48,23 @@ class VaultClientTest {
         var v1 = VaultClient.v1Path(path);
         assertTrue(v1.startsWith("/v1/"));
         assertTrue(v1.endsWith(path));
+    }
+
+    /**
+     * Security review I-12: a character a URL can't hold fails at once, quoting the path only - not
+     * later, quoting the whole URL with its query.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"a{b", "a|b", "a\"b", "a<b", "a`b", "a[b", "a\u00A0b", "a\u2028b"})
+    void aPathCharacterAUrlCantHold_IsRefusedAtOnce(String path) {
+        try (var t = TestClient.create()) {
+            var options = VaultRequestOptions.builder().queryParameter("secret_id", "hush").build();
+
+            var e = assertThrows(IllegalArgumentException.class, () -> t.client().readAsync(path, options));
+
+            assertFalse(e.getMessage().contains("hush"), e.getMessage());
+            assertTrue(t.vault().requests().isEmpty());
+        }
     }
 
     @Test
@@ -261,6 +280,20 @@ class VaultClientTest {
             assertThrows(IllegalArgumentException.class, () -> t.client().setCustomHeaders(Map.of(name, List.of("v"))));
             assertThrows(IllegalArgumentException.class,
                     () -> t.client().readAsync("a", VaultRequestOptions.builder().customHeaders(Map.of(name, List.of("v"))).build()));
+            assertTrue(t.vault().requests().isEmpty());
+        }
+    }
+
+    // A value java.net.http won't send - a token read from a file with its newline - is refused
+    // naming the header, never repeating the value.
+    @ParameterizedTest
+    @ValueSource(strings = {"s.secret-token\n", "s.secret-token\r\nInjected: x", "s.secret\u0000token"})
+    void aCustomHeaderValueThatCantBeSent_IsRefused_WithoutEchoingIt(String value) {
+        try (var t = TestClient.create()) {
+            var e = assertThrows(IllegalArgumentException.class, () -> t.client().setCustomHeaders(Map.of("X-Api-Key", List.of(value))));
+            assertTrue(e.getMessage().contains("'X-Api-Key'"), e.getMessage());
+            assertFalse(e.getMessage().contains("secret"), e.getMessage());
+            assertNull(e.getCause());
             assertTrue(t.vault().requests().isEmpty());
         }
     }
@@ -508,18 +541,19 @@ class VaultClientTest {
     }
 
     @ParameterizedTest
+    // Without sensitive logging, a body that isn't Vault's error list shows only as its length.
     @CsvSource(delimiter = '|', value = {
         "500|{\"errors\":[\"error1\", \"error2\"]}|error1;error2||500 Internal Server Error: error1, error2",
         "410|{\"error\":\"single error\"}|single error||410: single error",
-        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: {\"data\":{\"key1\":\"value1\"}}",
-        "404|{\"errors\":[]}|||404 Not Found: {\"errors\":[]}",
-        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: {\"errors\":[1, \"x\"]}",
-        "418|this is just a string|||418: this is just a string",
+        "404|{\"data\":{\"key1\":\"value1\"}}|||404 Not Found: a body of 26 bytes, shown (redacted) only with sensitive logging on",
+        "404|{\"errors\":[]}|||404 Not Found: a body of 13 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"errors\":[1, \"x\"]}|||400 Bad Request: a body of 19 bytes, shown (redacted) only with sensitive logging on",
+        "418|this is just a string|||418: a body of 21 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"error\":5}|||400 Bad Request: a body of 11 bytes, shown (redacted) only with sensitive logging on",
+        "400|{\"errors\":\"one\"}|||400 Bad Request: a body of 16 bytes, shown (redacted) only with sensitive logging on",
         "403|''|||403 Forbidden",
-        "400|{\"error\":5}|||400 Bad Request: {\"error\":5}",
-        "400|{\"errors\":\"one\"}|||400 Bad Request: {\"errors\":\"one\"}",
-        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: {\"other\":[1],\"error\":\"\"}",
-        "400|[\"x\"]|||400 Bad Request: [\"x\"]"})
+        "400|{\"other\":[1],\"error\":\"\"}|||400 Bad Request: a body of 24 bytes, shown (redacted) only with sensitive logging on",
+        "400|[\"x\"]|||400 Bad Request: a body of 5 bytes, shown (redacted) only with sensitive logging on"})
     void vaultsRefusals_FailWithItsErrors_OrItsBody(int status, String body, String errors, String unused, String message) {
         try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
             t.vault().then(status, body);
@@ -529,7 +563,7 @@ class VaultClientTest {
             assertEquals(status, e.statusCode());
             assertEquals(message, e.getMessage());
             assertEquals(errors == null ? List.of() : List.of(errors.split(";")), e.errors());
-            if (errors == null && !body.isEmpty())
+            if (errors == null && !body.isEmpty() && !body.startsWith("{\"data\""))
                 assertEquals(body, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
             else
                 assertNull(e.rawResponseBytes());
@@ -538,7 +572,100 @@ class VaultClientTest {
             assertNull(e.requestUri().getQuery());
             assertTrue(VaultClient.isErrorStatus(new CompletionException(e), status));
             assertFalse(VaultClient.isErrorStatus(e, status + 1));
+
+            // What HkdfGuard logs in the message's place, even with sensitive logging on: the
+            // status and the request, none of what Vault sent.
+            assertTrue(e.redactedMessage().startsWith(status + VaultHttp.reasonPhrase(status) + " for GET "), e.redactedMessage());
+            assertTrue(e.redactedMessage().contains("/v1/a"), e.redactedMessage());
+            if (!body.isEmpty())
+                assertFalse(e.redactedMessage().contains(body), e.redactedMessage());
+            for (var error : e.errors())
+                assertFalse(e.redactedMessage().contains(error), e.redactedMessage());
         }
+    }
+
+    // With sensitive logging on, a JSON body shows with every value redacted, and another body (a
+    // proxy's page) quoted. A Vault response carrying data, auth or wrap_info isn't kept.
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+        "404|{\"data\":{\"key1\":\"value1\"}}|404 Not Found: {\"data\":{\"key1\":REDACTED}}|false",
+        "404|{\"errors\":[]}|404 Not Found: {\"errors\":[]}|true",
+        "400|{\"errors\":[1, \"x\"]}|400 Bad Request: {\"errors\":[REDACTED,REDACTED]}|true",
+        "400|{\"other\":[1,{\"a\":true,\"b\":null}],\"error\":\"\"}|400 Bad Request: {\"other\":[REDACTED,{\"a\":REDACTED,\"b\":null}],\"error\":REDACTED}|true",
+        "400|[\"x\", 2]|400 Bad Request: [REDACTED,REDACTED]|true",
+        "400|{\"data\":null,\"warnings\":[\"w\"]}|400 Bad Request: {\"data\":null,\"warnings\":[REDACTED]}|true",
+        "400|{\"auth\":{}}|400 Bad Request: {\"auth\":{}}|false",
+        "400|{\"wrap_info\":{\"token\":\"t\"}}|400 Bad Request: {\"wrap_info\":{\"token\":REDACTED}}|false",
+        "400|{\"x\":{\"data\":\"d\"}}|400 Bad Request: {\"x\":{\"data\":REDACTED}}|true",
+        "400|{\"a\\\"\\n\":1}|400 Bad Request: {\"a??\":REDACTED}|true",
+        "418|this is just a string|418: this is just a string|true"})
+    void vaultsRefusals_WithSensitiveLogging_ShowTheBodyRedacted(int status, String body, String message, boolean kept) {
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(status, body);
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertEquals(message, e.getMessage());
+            if (kept)
+                assertEquals(body, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
+            else
+                assertNull(e.rawResponseBytes());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    // A refused transit batch answers with the envelope, whose batch_results hold the plaintexts of
+    // the items that succeeded: they reach neither the message nor the exception, either way.
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRefusedBatch_KeepsItsPlaintextsOutOfTheException(boolean sensitive) {
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(400, "{\"data\":{\"batch_results\":[{\"plaintext\":\"c2VjcmV0\"},{\"error\":\"bad\"}]}}");
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertFalse(e.getMessage().contains("c2VjcmV0"), e.getMessage());
+            assertFalse(e.toString().contains("c2VjcmV0"), e.toString());
+            assertNull(e.rawResponseBytes());
+            assertEquals(List.of(), e.errors());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    // A long JSON body is cut in the message, which then gives the body's length.
+    @Test
+    void aLongJsonBody_IsCutInTheMessage() {
+        var body = "{\"warnings\":[" + "\"w\",".repeat(1_000) + "\"w\"]}";
+        HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryMax(0).build()))) {
+            t.vault().then(400, body);
+
+            var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+
+            assertTrue(e.getMessage().length() < VaultResponseException.MAX_REDACTED_LENGTH + 100, e.getMessage());
+            assertTrue(e.getMessage().endsWith("(" + body.length() + " bytes)"), e.getMessage());
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(nullValues = "NULL", value = {
+        "https://v:8200/v1/a, https://v:8200/v1/a",
+        "https://v:8200/v1/a?list=true&version=3, https://v:8200/v1/a?list=true&version=3",
+        "https://v:8200/v1/a?code=abc&state=x%26y&list=true, https://v:8200/v1/a?code=REDACTED&state=REDACTED&list=true",
+        "https://v:8200/v1/a?token, https://v:8200/v1/a?token",
+        "https://v:8200/v1/a?token=, https://v:8200/v1/a?token=REDACTED",
+        "https://v:8200/v1/a?a=1&&b=2#frag, https://v:8200/v1/a?a=REDACTED&&b=REDACTED#frag",
+        "/v1/a?code=abc, /v1/a?code=REDACTED",
+    })
+    void forException_KeepsAQuerysNames_AndOnlyTheValuesThatSayNothing(String uri, String shown) {
+        assertEquals(shown, VaultClient.forException(URI.create(uri)).toString());
+        assertNull(VaultClient.forException(null));
     }
 
     @Test
@@ -599,13 +726,19 @@ class VaultClientTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"secret/../sys/seal", "../sys", "a/./b", "..", "secret/a?list=true", "secret/a#x", "secret/%2e%2e/sys", "secret\\a",
-            "secret/a b", "secret/a\tb", "secret/a\u007f"})
+            "secret/a b", "secret/a\tb", "secret/a\u007f", "secret/a\u202eb", "secret/a\u200bb", "secret/a\u2066b"})
     void aGenericPathThatCouldReachElsewhere_IsRefused(String path) {
         try (var t = TestClient.create()) {
             assertThrows(IllegalArgumentException.class, () -> t.client().readAsync(path));
             assertThrows(IllegalArgumentException.class, () -> t.client().writeAsync(path, Map.of()));
             assertThrows(IllegalArgumentException.class, () -> t.client().listAsync(path));
             assertThrows(IllegalArgumentException.class, () -> t.client().deleteAsync(path));
+            // The raw methods throw too, before reading a stream.
+            assertThrows(IllegalArgumentException.class, () -> t.client().readRawAsync(path));
+            assertThrows(IllegalArgumentException.class, () -> t.client().writeFromBytesAsync(path, new byte[] {'{', '}'}));
+            var stream = new ByteArrayInputStream(new byte[] {'{', '}'});
+            assertThrows(IllegalArgumentException.class, () -> t.client().writeFromStreamAsync(path, stream));
+            assertEquals(2, stream.available());
             assertTrue(t.vault().requests().isEmpty());
         }
     }
@@ -659,6 +792,23 @@ class VaultClientTest {
                     .responseCallbacks((r, s, h) -> {
                         throw new ArithmeticException();
                     }).build()));
+        }
+    }
+
+    /** Security review L-4: a client on a supplied HttpClient refuses requests once closed, and leaves that HttpClient open. */
+    @Test
+    void close_OnASuppliedHttpClient_RefusesLaterRequests_AndLeavesTheHttpClientOpen() {
+        try (var supplied = java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
+                var t = TestClient.create(o -> o.httpClient(supplied))) {
+            await(t.client().readAsync("a"));
+            var copy = t.client().copy();
+
+            t.client().close();
+
+            assertFailsWith(IllegalStateException.class, t.client().readAsync("b"));
+            assertFailsWith(IllegalStateException.class, copy.readAsync("b"));
+            assertFalse(supplied.isTerminated());
+            assertEquals(1, t.vault().requests().size());
         }
     }
 

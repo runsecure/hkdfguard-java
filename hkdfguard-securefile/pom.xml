@@ -7,16 +7,15 @@
   <parent>
     <groupId>io.github.runsecure</groupId>
     <artifactId>hkdfguard-parent</artifactId>
-    <version>0.9.1</version>
+    <version>0.9.2</version>
   </parent>
 
   <artifactId>hkdfguard-securefile</artifactId>
   <name>HkdfGuard SecureFile</name>
   <description>
-    Reads a key file only from where no untrusted account could have written or replaced it - the
-    native library's hkdfguard_open_file rules, checked in Java - for key wrappers with no native
-    library to read through, such as a network KMS's; and, to the same rules, any other file whose
-    contents must come from a trusted location, such as a secret's.
+    Reads a file Java must read itself - a secret's, a certificate - only from where no untrusted
+    account could have written or replaced it, to the native library's key file trust rules,
+    checked in Java. Key files are read only by the native library.
   </description>
 
   <!--
@@ -30,7 +29,7 @@
   -->
 
   <properties>
-    <!-- Java 25, like hkdfguard-keywrapping-v1: the key-file checks call the operating system
+    <!-- Java 25, like hkdfguard-native-interop: the key-file checks call the operating system
          through the Foreign Function & Memory API, final only from Java 22. -->
     <maven.compiler.release>25</maven.compiler.release>
     <hkdfguard.test.argLine>--enable-native-access=io.github.runsecure.hkdfguard.securefile,io.github.runsecure.hkdfguard.platform,ALL-UNNAMED</hkdfguard.test.argLine>
@@ -49,6 +48,9 @@
     <dependency>
       <groupId>io.github.runsecure</groupId>
       <artifactId>hkdfguard-test-support</artifactId>
+      <!-- Versioned here, not in the parent's dependencyManagement: the parent POM is published,
+           and this module never is. -->
+      <version>${project.version}</version>
       <scope>test</scope>
     </dependency>
   </dependencies>

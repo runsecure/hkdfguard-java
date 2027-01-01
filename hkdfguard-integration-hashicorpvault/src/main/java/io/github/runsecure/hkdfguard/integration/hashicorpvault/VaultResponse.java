@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.List;
 
 /**
@@ -27,4 +28,18 @@ public record VaultResponse<T>(
         List<String> warnings,
         VaultResponseAuth auth,
         VaultResponseWrapInfo wrapInfo) {
+    /**
+     * The response without its contents, so it can be logged: data is what a secret engine
+     * returned - a KV secret's values, a transit plaintext, generated credentials - and warnings is
+     * text Vault sent, which can quote the request, so only whether there are any, and how many, is
+     * said. auth and wrapInfo say only whether they are there: their tokens, accessors and entity id
+     * are for revoking and looking up, not for a log.
+     */
+    @Override
+    public String toString() {
+        return "VaultResponse[requestId=" + LogText.quote(requestId) + ", leaseId=" + LogText.quote(leaseId, LogText.MAX_QUOTED_PATH_LENGTH) + ", leaseDuration=" + leaseDuration
+                + ", renewable=" + renewable + ", data=" + (data == null ? "null" : "(not shown)")
+                + ", warnings=" + (warnings == null ? "null" : warnings.size() + " (not shown)")
+                + ", auth=" + (auth == null ? "null" : "(not shown)") + ", wrapInfo=" + (wrapInfo == null ? "null" : "(not shown)") + "]";
+    }
 }

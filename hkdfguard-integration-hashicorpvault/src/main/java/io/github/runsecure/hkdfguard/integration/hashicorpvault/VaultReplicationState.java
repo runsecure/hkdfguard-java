@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -50,7 +51,7 @@ public record VaultReplicationState(String cluster, long localIndex, long replic
         try {
             stateHmac = HexFormat.of().parseHex(decoded.substring(lastColon + 1));
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("Invalid replication state header HMAC '" + decoded.substring(lastColon + 1) + "'.", e);
+            throw new IllegalArgumentException("Invalid replication state header HMAC '" + LogText.quote(decoded.substring(lastColon + 1)) + "'.", e);
         }
 
         if (hmacKey != null && hmacKey.length > 0 && !MessageDigest.isEqual(hmacSha256(hmacKey, state), stateHmac))

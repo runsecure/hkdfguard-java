@@ -1,12 +1,13 @@
 package io.github.runsecure.hkdfguard.cache.filepersecret;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -26,9 +27,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.OptionalInt;
@@ -53,11 +56,16 @@ import org.slf4j.LoggerFactory;
  * <p>
  * <b>Every value is bound to its name.</b> A file's value must be encrypted with the purpose
  * {@link ProtectedConfigurationPurpose#forKey ProtectedConfigurationPurpose.forKey(name)} - as
- * {@code AesGcmPipelineDataProtectorImpl.encrypt(value, name)}, or
+ * {@code PipelineDataProtectorImpl.encrypt(value, name)}, or
  * {@code ring.createProtector(ProtectedConfigurationPurpose.forKey(name))}, writes it - and a file
- * copied under any other name fails authentication with a {@link CryptographicException} when it
- * is loaded, rather than decrypting as that name's value. A file that fails is not cached, so it is
- * read again on the next lookup.
+ * copied under another name fails authentication with a {@link CryptographicException} when it
+ * is loaded, rather than decrypting as that name's value. The binding ignores ASCII case, as
+ * {@link ProtectedConfigurationPurpose} does on every port: names that differ only in the case of
+ * ASCII letters ("db-password", "DB-Password") share one binding, so a file copied from one such
+ * name to the other does authenticate. Treat them as one secret: a folder holding two files whose
+ * names differ only that way - possible on Linux - is refused for that name with an
+ * {@link InvalidSecretDataException}, since either would read as the other. A file that fails is not cached, so it is read again on the next
+ * lookup.
  * <p>
  * A name is a file name: 1-{@link #MAX_NAME_LENGTH} ASCII letters, digits, '-', '_' and '.', neither
  * starting nor ending with '.', and not one of Windows' reserved device names (see
@@ -65,14 +73,13 @@ import org.slf4j.LoggerFactory;
  * name, a missing file, a missing folder and an empty file are all reported missing - decrypt
  * returns 0 - so the cache can sit in a {@link ProtectedCacheCollectionImpl} beside sources with
  * other naming rules. A missing secret isn't remembered: its file is looked for again on the next
- * lookup. Names are matched exactly, unlike the interface's other caches, and files are found as
- * the filesystem finds them: exactly on Linux, ignoring case on Windows and, by default, macOS. A
- * file longer than {@link #MAX_FILE_LENGTH} bytes is refused with an
+ * lookup. Names match ignoring ASCII case on every platform, as the binding does: "DB-PASSWORD"
+ * finds the file db-password, on Linux too, and every spelling shares one cached value. A file longer than {@link #MAX_FILE_LENGTH} bytes is refused with an
  * {@link InvalidSecretDataException}, reading no more than one byte past that; any other failure to
  * read it propagates, an {@link IOException} wrapped in an {@link UncheckedIOException}, and
  * nothing is cached.
  * <p>
- * A file is read on the thread that looks it up, as {@code TrustedKeyFile} reads a key file: it is
+ * A file is read on the thread that looks it up, through {@code TrustedFile}: it is
  * small and local. So decryptAsync and findMaxDecryptedLengthAsync are the interface's, which call
  * the synchronous members and return a completed future.
  * <p>
@@ -101,8 +108,8 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     private final EncryptedFormatProvider formatProvider;
     private final Logger logger;
 
-    // Each loaded secret's value as its file held it: encrypted, bound to its name. Exact names,
-    // since each spelling is bound - and authenticated - separately.
+    // Each loaded secret's value as its file held it: encrypted, bound to its name. By name in
+    // lower case, as the binding ignores ASCII case: one entry for a file, however its name is spelled.
     private final ConcurrentHashMap<String, KeyTrackingValue> values = new ConcurrentHashMap<>();
 
     /**
@@ -142,7 +149,7 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
 
         this.folderPath = folderPath.toAbsolutePath().normalize();
         if (!Files.isDirectory(this.folderPath))
-            throw new NoSuchFileException(this.folderPath.toString(), null, "The secrets folder '" + this.folderPath + "' doesn't exist.");
+            throw new NoSuchFileException(this.folderPath.toString(), null, "The secrets folder '" + LogText.quote(this.folderPath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' doesn't exist.");
 
         this.trust = trust;
         this.keyRing = keyRing;
@@ -259,29 +266,31 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
     // name or there is no value. Concurrent misses may each load the file; the first stored is kept.
     private KeyTrackingValue getValue(String name) {
         Objects.requireNonNull(name, "name");
-        var cached = values.get(name);
-        if (cached != null)
-            return cached;
+        // Checked first: only an ASCII name is valid, so lower-casing one is ignoring ASCII case alone.
         if (!isValidName(name))
             return null;
+        var key = name.toLowerCase(Locale.ROOT);
+        var cached = values.get(key);
+        if (cached != null)
+            return cached;
 
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                 HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.POPULATE, Attributes.of(NAME, name));
-                HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, name);
-            }
 
             try {
                 var encrypted = read(name);
                 if (encrypted == null) {
+                    logLoaded(name);
                     recordOperation("not_found");
                     return null;
                 }
 
                 var value = formatProvider.parse(encrypted);
                 authenticate(name, value);
+                logLoaded(name);
                 recordOperation("success");
-                var stored = values.putIfAbsent(name, value);
+                var stored = values.putIfAbsent(key, value);
                 return stored != null ? stored : value;
             } catch (RuntimeException e) {
                 op.recordException(e);
@@ -303,16 +312,46 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
         }
     }
 
+    // The one entry of the folder whose name is name ignoring ASCII case; null if there is none, or no
+    // folder. Two, which a filesystem that matches names exactly can hold, are refused. Only names are
+    // listed here; whether the file is trusted is for the read to decide.
+    private Path fileFor(String name) {
+        Path found = null;
+        try (var entries = Files.newDirectoryStream(folderPath)) {
+            for (var entry : entries) {
+                // name is ASCII, but equalsIgnoreCase alone would match the Kelvin sign to 'k'.
+                var other = entry.getFileName().toString();
+                if (!other.equalsIgnoreCase(name) || !other.chars().allMatch(c -> c < 0x80))
+                    continue;
+                if (found != null)
+                    throw new InvalidSecretDataException("The secrets folder holds more than one file with this name in different cases. A value is"
+                            + " bound to its name ignoring case, so either would read as the other; remove all but one.");
+                found = entry;
+            }
+        } catch (NoSuchFileException e) {
+            return null;
+        } catch (DirectoryIteratorException e) {
+            throw new UncheckedIOException(e.getCause());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return found;
+    }
+
     // The secret's formatted value from its trusted file, trimmed; null if the file or folder
     // doesn't exist, or the file is empty. The value is ciphertext, so a String is safe.
     private String read(String name) {
+        var file = fileFor(name);
+        if (file == null)
+            return null;
+
         byte[] contents;
         try {
-            contents = TrustedFile.readAsync(folderPath.resolve(name), trust, MAX_FILE_LENGTH).join();
+            contents = TrustedFile.readAsync(file, trust, MAX_FILE_LENGTH).join();
         } catch (RuntimeException e) {
             // The file is read on this thread, so the future is already complete: join only
             // unwraps its failure.
-            switch (KeyWrapperFutures.unwrap(e)) {
+            switch (FutureUtility.unwrap(e)) {
                 case NoSuchFileException _ -> {
                     return null;
                 }
@@ -326,6 +365,13 @@ public final class FilePerSecretCacheImpl implements ProtectedReadOnlyCache {
 
         var encrypted = new String(contents, StandardCharsets.UTF_8).strip();
         return encrypted.isEmpty() ? null : encrypted;
+    }
+
+    // Once the load has succeeded, file found or not: an entry that says "completed" must not precede
+    // the outcome.
+    private void logLoaded(String name) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, name);
     }
 
     private static void recordOperation(String result) {

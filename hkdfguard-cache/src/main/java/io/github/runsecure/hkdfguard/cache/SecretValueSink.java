@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.cache;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -56,7 +57,7 @@ public final class SecretValueSink {
     public synchronized void setKeyBytes(String key, byte[] plaintext) {
         try {
             if (!RemoteSecretCache.isValidKey(key))
-                throw new IllegalArgumentException("'" + key + "' isn't a key: 1-" + RemoteSecretCache.MAX_KEY_LENGTH
+                throw new IllegalArgumentException("'" + LogText.quote(key) + "' isn't a key: 1-" + RemoteSecretCache.MAX_KEY_LENGTH
                         + " printable ASCII characters other than space, '!' and '#'.");
 
             set(secretEntryName + RemoteSecretCache.KEY_SEPARATOR + RemoteSecretCache.entryName(key), plaintext);
@@ -84,6 +85,20 @@ public final class SecretValueSink {
         } finally {
             ArrayUtility.zeroMemory(plaintext);
         }
+    }
+
+    /**
+     * Drops every value and key set so far, so the fetch can start again. For a fetch whose client
+     * retries below it - an HTTP pipeline's retry policy - and hands values over from each attempt:
+     * clearing the sink as each attempt starts keeps only the last attempt's values, so a value
+     * from an attempt that was refused can't be cached under a later attempt's outcome.
+     *
+     * @throws IllegalStateException the fetch has returned
+     */
+    public synchronized void discard() {
+        if (closed)
+            throw new IllegalStateException("The fetch this value belongs to has already returned.");
+        values.clear();
     }
 
     /** Refuses every later call, and returns every value set, by the entry name it was encrypted under. */

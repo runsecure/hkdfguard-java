@@ -14,6 +14,7 @@ public final class SpanNames {
         public static final String ADD_OR_UPDATE = "hkdfguard.cache.add_or_update";
         public static final String DECRYPT = "hkdfguard.cache.decrypt";
         public static final String POPULATE = "hkdfguard.cache.populate";
+        public static final String RE_ENCRYPT = "hkdfguard.cache.re_encrypt";
 
         private Cache() {
         }
@@ -37,12 +38,11 @@ public final class SpanNames {
         }
     }
 
-    public static final class CryptoProviderAesGcm256 {
-        public static final String ENCRYPT = "hkdfguard.crypto_provider_aes_gcm256.encrypt";
-        public static final String DECRYPT = "hkdfguard.crypto_provider_aes_gcm256.decrypt";
-        public static final String BACKGROUND_REFRESH = "hkdfguard.crypto_provider_aes_gcm256.background_refresh";
+    public static final class CryptoProviderManaged {
+        public static final String ENCRYPT = "hkdfguard.crypto_provider_managed.encrypt";
+        public static final String DECRYPT = "hkdfguard.crypto_provider_managed.decrypt";
 
-        private CryptoProviderAesGcm256() {
+        private CryptoProviderManaged() {
         }
     }
 

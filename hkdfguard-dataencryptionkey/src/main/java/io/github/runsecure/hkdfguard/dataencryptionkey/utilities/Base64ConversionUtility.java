@@ -30,7 +30,11 @@ public final class Base64ConversionUtility {
                 for (var j = i + 1; j < length; j++)
                     if (base64.charAt(j) != '=')
                         return false;
-                return true;
+                // Canonical: the character before the padding carries 2 or 4 bits of the last byte,
+                // and its other bits are zero - as every encoder writes them. A decoder that
+                // ignores them would read several texts as the same bytes.
+                var unused = i == length - 1 ? 0b11 : 0b1111;
+                return (valueOf(base64.charAt(i - 1)) & unused) == 0;
             }
             if (!isAlphabet(c))
                 return false;
@@ -116,6 +120,17 @@ public final class Base64ConversionUtility {
         } finally {
             java.util.Arrays.fill(encoded, (byte) 0);
         }
+    }
+
+    // The six bits an alphabet character stands for.
+    private static int valueOf(char c) {
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        return c == '+' ? 62 : 63;
     }
 
     private static boolean isAlphabet(char c) {

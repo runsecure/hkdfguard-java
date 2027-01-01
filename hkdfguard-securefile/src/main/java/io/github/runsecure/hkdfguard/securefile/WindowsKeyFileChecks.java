@@ -120,15 +120,20 @@ final class WindowsKeyFileChecks {
         if (violation == null)
             return;
 
-        throw untrusted(fullPath, switch (violation) {
+        throw untrusted(fullPath, describe(violation, item, "SYSTEM, Administrators, TrustedInstaller or a trusted deployer", accountName));
+    }
+
+    /** Why {@code violation} lets someone untrusted change {@code item}; {@code owners} names who may own it. */
+    static String describe(Violation violation, String item, String owners, Function<String, String> accountName) {
+        return switch (violation) {
             case Violation.UntrustedOwner(var sid) -> "'" + item + "' is owned by " + WindowsAccessRules.describePrincipal(sid, accountName)
-                    + ", not SYSTEM, Administrators, TrustedInstaller or a trusted deployer";
+                    + ", not " + owners;
             case Violation.NoDacl() -> "'" + item + "' has no DACL, which grants every user full control";
             case Violation.UntrustedGrant(var sid, var mask) -> "'" + item + "' grants " + WindowsAccessRules.describeRights(mask) + " to "
                     + WindowsAccessRules.describePrincipal(sid, accountName);
             case Violation.UnevaluableAce(var type) -> String.format("'%s' has an access control entry of type 0x%02X, which this check can't evaluate",
                     item, type);
-        });
+        };
     }
 
     private static AccessDeniedException untrusted(String path, String why) {

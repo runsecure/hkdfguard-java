@@ -58,6 +58,22 @@ public final class JsonValue {
         this.elements = elements;
     }
 
+    /**
+     * The most values - every string, number, true, false, null, array and object counts as one -
+     * that one JSON document is read into. Far more than a Vault response holds: a list of a hundred
+     * thousand keys is a hundred thousand and a few.
+     */
+    public static final int MAX_VALUES = 1_000_000;
+
+    /**
+     * The longest number read, in characters, whether written as a JSON number or (read leniently)
+     * in a string. Turning text into a number takes time that grows with the square of its length,
+     * so a response holding one number millions of digits long could keep a thread busy long after
+     * the request's deadline, which only covers reading the response. No number Vault sends comes
+     * near this.
+     */
+    public static final int MAX_NUMBER_LENGTH = 1000;
+
     /** A string. */
     public static JsonValue of(String value) {
         return new JsonValue(Kind.STRING, Objects.requireNonNull(value, "value"), false, null, null);
@@ -79,7 +95,7 @@ public final class JsonValue {
             var reader = new JsonReader(json, length);
             if (!reader.read())
                 throw new VaultJsonException("Expected JSON, found nothing.");
-            var value = read(reader);
+            var value = read(reader, new Budget());
             if (reader.read())
                 throw new VaultJsonException("Expected one JSON value; more follows it.");
             return value;
@@ -92,10 +108,11 @@ public final class JsonValue {
      * As {@link #read(JsonReader)}, but an object's members named in omitted - at its top level
      * only - are skipped without being read, so a string among them never becomes a String.
      */
-    static JsonValue read(JsonReader reader, java.util.Set<String> omitted) {
+    static JsonValue read(JsonReader reader, java.util.Set<String> omitted, Budget budget) {
         if (omitted.isEmpty() || reader.token() != Token.START_OBJECT)
-            return read(reader);
+            return read(reader, budget);
 
+        budget.take();
         var members = new LinkedHashMap<String, JsonValue>();
         while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
             var name = reader.getString();
@@ -103,19 +120,41 @@ public final class JsonValue {
             if (omitted.contains(name))
                 reader.skip();
             else
-                members.put(name, read(reader));
+                members.put(name, read(reader, budget));
         }
         return new JsonValue(Kind.OBJECT, null, false, Collections.unmodifiableMap(members), null);
     }
 
-    /** The value reader has just read the first token of, leaving the reader at its last token. */
-    static JsonValue read(JsonReader reader) {
+    /**
+     * How many more values one document may be read into: {@link #MAX_VALUES} to begin with. A
+     * document's size bounds its bytes, not what they become - "[0,0,0,...]" is two bytes a value,
+     * each read into objects fifty times that - so the count is bounded too. One Budget is shared by
+     * every read of the same document.
+     */
+    static final class Budget {
+        private int remaining = MAX_VALUES;
+
+        void take() {
+            if (remaining-- <= 0)
+                throw new VaultJsonException("The JSON holds more than " + MAX_VALUES + " values, which is more than is read.");
+        }
+    }
+
+    /**
+     * The value reader has just read the first token of, leaving the reader at its last token.
+     *
+     * @throws VaultJsonException the document holds more values than budget has left
+     */
+    static JsonValue read(JsonReader reader, Budget budget) {
+        budget.take();
         return switch (reader.token()) {
             case NULL -> NULL;
             case TRUE -> TRUE;
             case FALSE -> FALSE;
             case STRING -> new JsonValue(Kind.STRING, reader.getString(), false, null, null);
             case NUMBER -> {
+                if (reader.valueLength() > MAX_NUMBER_LENGTH)
+                    throw new VaultJsonException("The JSON holds a number over " + MAX_NUMBER_LENGTH + " characters long, which is more than is read.");
                 var raw = new byte[reader.valueLength()];
                 reader.copyRaw(raw);
                 yield new JsonValue(Kind.NUMBER, new String(raw, StandardCharsets.US_ASCII), false, null, null);
@@ -125,14 +164,14 @@ public final class JsonValue {
                 while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
                     var name = reader.getString();
                     reader.read();
-                    members.put(name, read(reader));
+                    members.put(name, read(reader, budget));
                 }
                 yield new JsonValue(Kind.OBJECT, null, false, Collections.unmodifiableMap(members), null);
             }
             case START_ARRAY -> {
                 var elements = new ArrayList<JsonValue>();
                 while (reader.read() && reader.token() != Token.END_ARRAY)
-                    elements.add(read(reader));
+                    elements.add(read(reader, budget));
                 yield new JsonValue(Kind.ARRAY, null, false, null, Collections.unmodifiableList(elements));
             }
             default -> throw new VaultJsonException("Expected a JSON value, not " + reader.token() + ".");
@@ -219,8 +258,17 @@ public final class JsonValue {
             case NULL -> null;
             case STRING, NUMBER -> text;
             case BOOLEAN -> bool ? "true" : "false";
-            default -> toString();
+            default -> toJson();
         };
+    }
+
+    /**
+     * {@link #readString} as characters, for a model's member that holds a credential: the array is
+     * the model's own to zero. (The JSON text it was read from was a String already.)
+     */
+    public char[] readChars() {
+        var string = readString();
+        return string == null ? null : string.toCharArray();
     }
 
     /** A number, or a string holding one, that fits an int; null for null. */
@@ -248,6 +296,7 @@ public final class JsonValue {
             case NULL -> null;
             case NUMBER -> Double.parseDouble(text);
             case STRING -> {
+                checkNumberLength(text);
                 try {
                     yield Double.parseDouble(text.strip());
                 } catch (NumberFormatException e) {
@@ -357,12 +406,28 @@ public final class JsonValue {
         };
     }
 
-    /** This value as compact JSON text. */
-    @Override
-    public String toString() {
+    /**
+     * This value as compact JSON text - which, for a value read from a secret engine's response, is
+     * the secret itself, as a String. Asked for by name, so it is never what a log statement or a
+     * string concatenation gets by accident: {@link #toString()} is.
+     */
+    public String toJson() {
         var buffer = new SecureBuffer();
         writeTo(new JsonWriter(buffer));
         return new String(buffer.array(), 0, buffer.length(), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * What kind of value this is, and for an object or array how many members or elements it holds
+     * - never the value, which may be a secret. {@link #toJson()} gives its JSON text.
+     */
+    @Override
+    public String toString() {
+        return switch (kind) {
+            case OBJECT -> "JsonValue[object, " + members.size() + (members.size() == 1 ? " member]" : " members]");
+            case ARRAY -> "JsonValue[array, " + elements.size() + (elements.size() == 1 ? " element]" : " elements]");
+            default -> "JsonValue[" + kind.name().toLowerCase(java.util.Locale.ROOT) + "]";
+        };
     }
 
     @Override
@@ -419,9 +484,16 @@ public final class JsonValue {
         };
     }
 
+    // A string read as a number is held to the limit a JSON number is.
+    private static void checkNumberLength(String number) {
+        if (number.length() > MAX_NUMBER_LENGTH)
+            throw new VaultJsonException("Expected a number; the value is over " + MAX_NUMBER_LENGTH + " characters long, which is more than is read.");
+    }
+
     // An integer, written as a JSON number or (leniently) in a string: "12", "-3", "4.0" and "1e3"
     // are integers; "4.5" isn't.
     private static long parseLong(String number) {
+        checkNumberLength(number);
         try {
             return Long.parseLong(number);
         } catch (NumberFormatException e) {

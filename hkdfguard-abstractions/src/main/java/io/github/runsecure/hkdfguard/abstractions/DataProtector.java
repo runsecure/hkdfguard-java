@@ -25,6 +25,12 @@ public interface DataProtector {
      * @param encrypted the formatted, encrypted string
      * @param result    receives the decrypted plaintext characters
      * @return the number of chars written to result
+     * @throws EncryptedFormatException           encrypted isn't a formatted, encrypted string
+     * @throws AuthenticationTagMismatchException encrypted was altered, was encrypted for another
+     *                                            protector, or names a key version the ring doesn't
+     *                                            hold - one error for all three, so that the
+     *                                            failure doesn't tell whoever supplied the value
+     *                                            which versions exist
      */
     int decrypt(CharSequence encrypted, char[] result);
 

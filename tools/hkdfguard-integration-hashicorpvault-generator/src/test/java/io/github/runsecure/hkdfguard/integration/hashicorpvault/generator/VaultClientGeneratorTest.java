@@ -11,6 +11,9 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -21,11 +24,26 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class VaultClientGeneratorTest {
     private static final String P = "io/github/runsecure/hkdfguard/integration/hashicorpvault/";
 
     // --- The library's own generated code -------------------------------------------------------
+
+    // SHA-256 of the library's openapi.json with LF line endings: vault-client-go's spec, and the
+    // file the .NET library is generated from. Replacing the spec means replacing this too, so a
+    // changed spec is always a deliberate, reviewed change (docs/how-to/use-hashicorp-vault-client.md).
+    private static final String SPEC_SHA256 = "c05b94625297d6ace4e578507d0e9458b5a4995626a96627b890b5a0e8af4173";
+
+    @Test
+    void theSpec_IsTheRecordedOne() throws IOException, NoSuchAlgorithmException {
+        var spec = Files.readString(library().resolve("openapi.json")).replace("\r\n", "\n");
+
+        var actual = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(spec.getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(SPEC_SHA256, actual, "openapi.json is not the spec whose hash is recorded here. If it was replaced on purpose, record the new hash.");
+    }
 
     @Test
     void theGeneratedCode_IsWhatTheSpecGenerates() throws IOException {
@@ -43,6 +61,79 @@ class VaultClientGeneratorTest {
         assertEquals(expected.keySet(), onDisk.keySet(), "src/generated/java isn't what openapi.json generates: regenerate it.");
         for (var file : expected.entrySet())
             assertEquals(file.getValue(), onDisk.get(file.getKey()), file.getKey() + " differs from what openapi.json generates: regenerate it.");
+    }
+
+    /**
+     * Security review L-12: the secret-member list names members by their schema, so a new request
+     * whose name it doesn't expect - RadiusLoginWithUsernameRequest was one - would hold its
+     * credential as a String. Every request member with a credential's name must be char[].
+     */
+    @Test
+    void everyRequestMemberNamedLikeACredential_IsHeldAsCharacters() throws IOException {
+        var library = library();
+        var files = VaultClientGenerator.generate(Files.readString(library.resolve("openapi.json")), null);
+        var credential = Pattern.compile("private String (password|secretId|jwt|token|backup);");
+
+        var held = new TreeSet<String>();
+        var asString = new TreeSet<String>();
+        for (var file : files.entrySet()) {
+            if (!file.getKey().startsWith(P + "schema/") || !file.getKey().endsWith("Request.java"))
+                continue;
+            var schema = file.getKey().substring((P + "schema/").length(), file.getKey().length() - ".java".length());
+            var matcher = credential.matcher(file.getValue());
+            while (matcher.find())
+                asString.add(schema + "." + matcher.group(1));
+            if (file.getValue().contains("private char[] "))
+                held.add(schema);
+        }
+
+        assertEquals(new TreeSet<String>(), asString, "Add these to VaultClientGenerator's SECRET_MEMBER, or say there why they aren't secret.");
+        assertTrue(held.containsAll(List.of("RadiusLoginRequest", "RadiusLoginWithUsernameRequest", "AwsLoginRequest",
+                "TransitRestoreKeyRequest", "TransitRestoreAndRenameKeyRequest")), held.toString());
+    }
+
+    // Request members of the published API whose names suggest a credential but that aren't one -
+    // each reviewed: public values, identifiers and algorithm names. Widening generator.json can
+    // add a member like these; this list makes someone decide whether it is secret.
+    private static final List<String> REVIEWED_NOT_SECRET = List.of(
+            "CloudFoundryLoginRequest.cfInstanceCert", "OktaLoginRequest.nonce",
+            "TransitCreateKeyRequest.managedKeyId", "TransitCreateKeyRequest.managedKeyName",
+            "TransitDecryptRequest.nonce", "TransitEncryptRequest.nonce", "TransitGenerateDataKeyRequest.nonce",
+            "TransitImportKeyRequest.publicKey", "TransitImportKeyVersionRequest.publicKey", "TransitRewrapRequest.nonce",
+            "TransitRotateKeyRequest.managedKeyId", "TransitRotateKeyRequest.managedKeyName",
+            "TransitSetCertificateForKeyRequest.certificateChain",
+            "TransitSignRequest.signatureAlgorithm", "TransitSignWithAlgorithmRequest.signatureAlgorithm",
+            "TransitVerifyRequest.signature", "TransitVerifyRequest.signatureAlgorithm",
+            "TransitVerifyWithAlgorithmRequest.signature", "TransitVerifyWithAlgorithmRequest.signatureAlgorithm");
+
+    /**
+     * Security review I-20: the check above knows four names. Every String member of a published
+     * request whose name looks like a credential's must be on {@link #REVIEWED_NOT_SECRET}, or be
+     * added to VaultClientGenerator's SECRET_MEMBER.
+     */
+    @Test
+    void everyPublishedRequestMemberThatLooksLikeACredential_IsCharactersOrReviewed() throws IOException {
+        var library = library();
+        var files = VaultClientGenerator.generate(Files.readString(library.resolve("openapi.json")),
+                Files.readString(library.resolve("generator.json")));
+        var member = Pattern.compile("private String (\\w+);");
+        var credentialLike = Pattern.compile("(?i)(?:pass|secret|token|jwt|nonce|otp|private|credential|signature|plaintext|backup|key|cert|code|pin|seed|auth)");
+
+        var unreviewed = new TreeSet<String>();
+        for (var file : files.entrySet()) {
+            if (!file.getKey().startsWith(P + "schema/") || !file.getKey().endsWith("Request.java"))
+                continue;
+            var schema = file.getKey().substring((P + "schema/").length(), file.getKey().length() - ".java".length());
+            var matcher = member.matcher(file.getValue());
+            while (matcher.find()) {
+                var name = schema + "." + matcher.group(1);
+                if (credentialLike.matcher(matcher.group(1)).find() && !REVIEWED_NOT_SECRET.contains(name))
+                    unreviewed.add(name);
+            }
+        }
+
+        assertEquals(new TreeSet<String>(), unreviewed,
+                "Hold these as char[] (VaultClientGenerator's SECRET_MEMBER), or add them to REVIEWED_NOT_SECRET once checked.");
     }
 
     @Test
@@ -211,6 +302,35 @@ class VaultClientGeneratorTest {
                 """, ""), null);
 
         assertContains("Ends *&#47; here, &#64;see &#92;u0041 {&#64;code x}.", files.get(P + "SystemApi.java"));
+    }
+
+    // A path is written inside {@code}, where javadoc escapes don't apply, and the version into a
+    // line comment: either could otherwise end its comment and add code to the generated file.
+    @ParameterizedTest
+    @ValueSource(strings = {"1.0*/ class X {} /*", "1.0\\u000aclass X {}", "1.0\\nclass X {}", "1 0", ""})
+    void aVersionThatCouldLeaveItsComment_IsRefused(String version) {
+        var document = "{\"openapi\": \"3.0.2\", \"info\": {\"title\": \"test\", \"version\": \"" + version + "\"}, \"paths\": {}}";
+
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(document, null));
+
+        assertContains("info.version", e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/x*/ int y; /*", "/x\\\\u002a/", "/x y", "/x@y", "/x\\u00e9"})
+    void aPathThatCouldLeaveItsJavadoc_IsRefused(String path) {
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(
+                spec("\"" + path + "\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""), null));
+
+        assertContains("can't be written into javadoc", e.getMessage());
+    }
+
+    @Test
+    void aPathHoldingARegularExpression_AsVaultsOwnSpecDoes_IsAccepted() {
+        var files = VaultClientGenerator.generate(
+                spec("\"/x/^.*$\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""), null);
+
+        assertContains("{@code GET /v1/x/^.*$}", files.get(P + "SystemApi.java"));
     }
 
     static List<Object[]> refusals() {
@@ -384,6 +504,19 @@ class VaultClientGeneratorTest {
             assertThrows(IllegalArgumentException.class, () -> Json.parse(bad), bad);
     }
 
+    // Readers differ on which of a twice-named member they take, so the generator takes neither.
+    @Test
+    void json_RefusesAMemberNamedTwice_AndNestingPastItsLimit() {
+        var twice = assertThrows(IllegalArgumentException.class, () -> Json.parse("{\"a\": {\"x\": 1, \"x\": 2}}"));
+        assertContains("\"x\" is named twice", twice.getMessage());
+
+        var deepest = "[".repeat(Json.MAX_DEPTH) + "]".repeat(Json.MAX_DEPTH);
+        Json.parse(deepest);
+        var tooDeep = assertThrows(IllegalArgumentException.class, () -> Json.parse("[" + deepest + "]"));
+        assertContains("Nested more than " + Json.MAX_DEPTH, tooDeep.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> Json.parse("{\"a\":".repeat(Json.MAX_DEPTH + 1) + "1" + "}".repeat(Json.MAX_DEPTH + 1)));
+    }
+
     // --- The command ----------------------------------------------------------------------------
 
     @Test
@@ -410,17 +543,21 @@ class VaultClientGeneratorTest {
         var output = directory.resolve("out").toAbsolutePath().normalize();
         Files.writeString(spec, spec("\"/sys/x\": {\"get\": {\"operationId\": \"x\", \"tags\": [\"system\"], \"responses\": {}}}", ""));
         Files.createDirectories(output.resolve(P + "schema"));
-        Files.writeString(output.resolve(P + "schema/Stale.java"), "stale");
+        Files.writeString(output.resolve(P + "schema/Stale.java"), VaultClientGenerator.GENERATED_MARKER + " from openapi.json\nstale");
+        // A .java file the generator didn't write is left, whatever the output directory holds.
+        Files.writeString(output.resolve(P + "Handwritten.java"), "class Handwritten {}");
         Files.writeString(output.resolve("keep.txt"), "not generated");
 
-        assertEquals(new Result(0, "2 files from " + spec + ": 2 written, 0 unchanged, 1 stale deleted, in " + output + "."),
+        var left = "Left " + output.resolve(P + "Handwritten.java") + ": not one the generator wrote." + System.lineSeparator();
+        assertEquals(new Result(0, left + "2 files from " + spec + ": 2 written, 0 unchanged, 1 stale deleted, in " + output + "."),
                 run(directory, "--spec", spec.toString(), "--output", output.toString()));
         var written = Files.getLastModifiedTime(output.resolve(P + "SystemApi.java"));
-        assertEquals(new Result(0, "2 files from " + spec + ": 0 written, 2 unchanged, 0 stale deleted, in " + output + "."),
+        assertEquals(new Result(0, left + "2 files from " + spec + ": 0 written, 2 unchanged, 0 stale deleted, in " + output + "."),
                 run(directory, "--spec", spec.toString(), "--output", output.toString()));
         assertEquals(written, Files.getLastModifiedTime(output.resolve(P + "SystemApi.java")));
         assertFalse(Files.exists(output.resolve(P + "schema/Stale.java")));
         assertTrue(Files.exists(output.resolve("keep.txt")));
+        assertEquals("class Handwritten {}", Files.readString(output.resolve(P + "Handwritten.java")));
     }
 
     @Test
@@ -455,6 +592,78 @@ class VaultClientGeneratorTest {
     }
 
     private record Result(int code, String message) {
+    }
+
+    @Test
+    void aSecretsEnginesMount_IsKeptOffVaultsOwnApis_AndOnlyAListedFolderMayBeEmpty() {
+        var secrets = VaultClientGenerator.generate(spec("""
+                "/{b_mount_path}/{path}": {
+                  "parameters": [{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "b_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "b"}}],
+                  "get": {"operationId": "b-read", "tags": ["secrets"], "responses": {"200": {"description": "OK"}}}
+                },
+                "/{b_mount_path}/{path}/": {
+                  "parameters": [{"name": "path", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "b_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "b"}}],
+                  "get": {"operationId": "b-list", "tags": ["secrets"],
+                          "parameters": [{"name": "list", "in": "query", "required": true, "schema": {"type": "string", "enum": ["true"]}}],
+                          "responses": {"200": {"description": "OK"}}}
+                },
+                "/auth/{c_mount_path}/role/{name}/": {
+                  "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string"}},
+                                 {"name": "c_mount_path", "in": "path", "required": true, "schema": {"type": "string", "default": "c"}}],
+                  "get": {"operationId": "c-read", "tags": ["secrets"], "responses": {"200": {"description": "OK"}}}
+                }
+                """, ""), null).get(P + "SecretsApi.java");
+
+        // Straight under /v1, where sys, auth and identity are: the mount path is checked, and so is
+        // every segment of a path straight after it (a namespace "admin", then "sys/...").
+        assertContains("\"/v1/\" + VaultClient.escapePathSegment(VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" "
+                + "+ VaultClient.escapeSecretPath(path, options);", secrets);
+        // What a list lists may be "", the root.
+        assertContains("VaultClient.secretsMountPathOr(options, \"b\")) + \"/\" + VaultClient.escapeSecretPathOrEmpty(path, options) + \"/\";", secrets);
+        // Under /v1/auth/ it can reach nothing else; and a trailing '/' alone doesn't make a list.
+        assertContains("\"/v1/auth/\" + VaultClient.escapePathSegment(VaultClient.mountPathOr(options, \"c\")) + \"/role/\" "
+                + "+ VaultClient.escapePathSegment(name) + \"/\";", secrets);
+    }
+
+    @Test
+    void aRequestsSecretMembers_AreHeldAsCharacters_AndNothingElseIs() {
+        var files = VaultClientGenerator.generate(spec("", """
+                "ThingLoginRequest": {"type": "object", "required": ["password"], "properties": {
+                  "username": {"type": "string"}, "password": {"type": "string"}, "token": {"type": "string", "deprecated": true}}},
+                "ThingLoginResponse": {"type": "object", "properties": {"password": {"type": "string"}, "token": {"type": "string"}}},
+                "TransitEncryptRequest": {"type": "object", "properties": {"plaintext": {"type": "string"}, "context": {"type": "string"}}}
+                """), null);
+
+        var login = files.get(P + "schema/ThingLoginRequest.java");
+        assertContains("    private String username;\n    private char[] password;\n    private char[] token;\n", login);
+        assertContains("     * @return the value - the array this model holds, not a copy; null for none\n     */\n    public char[] getPassword() {", login);
+        assertContains("into the request when the method that sends this model is called; zero it after that.\n     *\n"
+                + "     * @param value the value; null for none (it's required, though)\n     * @return this model\n     */\n"
+                + "    public ThingLoginRequest setPassword(char[] value) {\n        this.password = value;", login);
+        assertContains("    public ThingLoginRequest setPassword(String value) {\n        this.password = value == null ? null : value.toCharArray();", login);
+        assertContains("     * @deprecated Deprecated by Vault.\n     */\n    @Deprecated\n    public ThingLoginRequest setToken(String value) {", login);
+        assertContains("writer.name(\"password\").value(this.password);", login);
+        assertContains("model.password = json.member(\"password\").readChars();", login);
+        assertContains("public ThingLoginRequest setUsername(String value) {\n        this.username = value;", login);
+        assertFalse(login.contains("setUsername(char[]"));
+
+        // A response is read from text that was a String already.
+        assertFalse(files.get(P + "schema/ThingLoginResponse.java").contains("char[]"));
+
+        var encrypt = files.get(P + "schema/TransitEncryptRequest.java");
+        assertContains("private char[] plaintext;", encrypt);
+        assertContains("private String context;", encrypt);
+    }
+
+    @Test
+    void aSecretMemberThatIsntAPlainString_StopsTheGenerator() {
+        var e = assertThrows(IllegalArgumentException.class, () -> VaultClientGenerator.generate(spec("", """
+                "ThingLoginRequest": {"type": "object", "properties": {"password": {"type": "integer"}}}
+                """), null));
+
+        assertEquals("ThingLoginRequest.password is listed as a secret but is a Integer; only a plain string can be held as char[].", e.getMessage());
     }
 
     private static Result run(Path currentDirectory, String... args) {

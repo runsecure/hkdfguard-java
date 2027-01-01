@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#googleCloudLoginAsync}. */
 public final class GoogleCloudLoginRequest implements VaultModel {
-    private String jwt;
+    private char[] jwt;
     private String role;
 
     /** An empty model: set what it should hold. */
@@ -19,20 +19,35 @@ public final class GoogleCloudLoginRequest implements VaultModel {
     /**
      * A signed JWT. This is either a self-signed service account JWT ('iam' roles only) or a GCE identity metadata token ('iam', 'gce' roles).
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getJwt() {
+    public char[] getJwt() {
         return jwt;
     }
 
     /**
      * A signed JWT. This is either a self-signed service account JWT ('iam' roles only) or a GCE identity metadata token ('iam', 'gce' roles).
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public GoogleCloudLoginRequest setJwt(char[] value) {
+        this.jwt = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setJwt(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public GoogleCloudLoginRequest setJwt(String value) {
-        this.jwt = value;
+        this.jwt = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -77,7 +92,7 @@ public final class GoogleCloudLoginRequest implements VaultModel {
     public static GoogleCloudLoginRequest fromJson(JsonValue json) {
         json.requireObject("GoogleCloudLoginRequest");
         var model = new GoogleCloudLoginRequest();
-        model.jwt = json.member("jwt").readString();
+        model.jwt = json.member("jwt").readChars();
         model.role = json.member("role").readString();
         return model;
     }

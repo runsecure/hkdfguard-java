@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#jwtOidcRequestAuthorizationUrlAsync}. */
 public final class JwtOidcRequestAuthorizationUrlRequest implements VaultModel {
-    private String clientNonce;
+    private char[] clientNonce;
     private String redirectUri;
     private String role;
 
@@ -20,20 +20,35 @@ public final class JwtOidcRequestAuthorizationUrlRequest implements VaultModel {
     /**
      * Optional client-provided nonce that must match during callback, if present.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getClientNonce() {
+    public char[] getClientNonce() {
         return clientNonce;
     }
 
     /**
      * Optional client-provided nonce that must match during callback, if present.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public JwtOidcRequestAuthorizationUrlRequest setClientNonce(char[] value) {
+        this.clientNonce = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setClientNonce(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public JwtOidcRequestAuthorizationUrlRequest setClientNonce(String value) {
-        this.clientNonce = value;
+        this.clientNonce = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -100,7 +115,7 @@ public final class JwtOidcRequestAuthorizationUrlRequest implements VaultModel {
     public static JwtOidcRequestAuthorizationUrlRequest fromJson(JsonValue json) {
         json.requireObject("JwtOidcRequestAuthorizationUrlRequest");
         var model = new JwtOidcRequestAuthorizationUrlRequest();
-        model.clientNonce = json.member("client_nonce").readString();
+        model.clientNonce = json.member("client_nonce").readChars();
         model.redirectUri = json.member("redirect_uri").readString();
         model.role = json.member("role").readString();
         return model;
