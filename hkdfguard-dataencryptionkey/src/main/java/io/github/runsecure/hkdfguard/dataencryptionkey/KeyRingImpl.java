@@ -189,7 +189,7 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
 
     /**
      * The current ephemeral key at {@code version} refused an encrypt. Starts one early rotation on
-     * a virtual thread, unless one is running, one started less than
+     * a thread of its own, unless one is running, one started less than
      * {@link #earlyRotationMinimumGap} ago, the version is no longer current, or the ring is closing.
      * Never blocks the caller and never throws.
      */
@@ -210,9 +210,9 @@ public final class KeyRingImpl implements KeyRing, AutoCloseable {
             lastEarlyRotationStart = now;
             var logger = rotationLogger;
             try {
-                // A virtual thread: an early rotation is rare and short-lived, and is never waited on
-                // by the encrypt that reported it.
-                earlyRotationThread = Thread.ofVirtual().name("hkdfguard-key-ring-early-rotation")
+                // A platform thread, as for the scheduled rotation: a native KMS would pin a virtual
+                // thread's carrier. Daemon, and never waited on by the encrypt that reported it.
+                earlyRotationThread = Thread.ofPlatform().daemon().name("hkdfguard-key-ring-early-rotation")
                         .start(() -> runEarlyRotation(createKey, logger, version, reason));
             } catch (Throwable t) {
                 // Out of threads, say: the next report or interval tries again.

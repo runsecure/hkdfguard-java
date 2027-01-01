@@ -63,12 +63,8 @@ public final class VaultClientGenerator {
     // sent, so such a value never becomes a String here. Vault's spec doesn't say which members
     // these are; this list does. A member it names must be a plain string.
     private static final Pattern SECRET_MEMBER = Pattern.compile(
-            // What a login proves itself with: LoginRequest and its variants, such as
-            // RadiusLoginWithUsernameRequest. AWS's nonce is the client's proof of identity for an
-            // EC2 instance login.
-            "(?:\\w*Login\\w*Request\\.(?:password|secret_id|jwt|token|totp|authorization|signature|request_headers"
-                    + "|identity_request_headers|iam_request_headers)"
-                    + "|AwsLoginRequest\\.nonce"
+            // AWS's nonce is the client's proof of identity for an EC2 instance login.
+            "(?:AwsLoginRequest\\.nonce"
                     // A credential in any request - a token named in a body, a password or AppRole secret id
                     // being set or looked up - then an OIDC callback's proof, a token's chosen id, and what
                     // transit is asked to encrypt.
@@ -79,6 +75,14 @@ public final class VaultClientGenerator {
                     + "|TransitEncryptRequest\\.plaintext"
                     // A transit key's backup holds the key itself.
                     + "|TransitRestore\\w*Request\\.backup)");
+
+    // What a login proves itself with: these members of LoginRequest and its variants, such as
+    // RadiusLoginWithUsernameRequest. Only for a schema whose name contains "Login", which isSecret
+    // checks: a second \w* here would make matching quadratic.
+    private static final Pattern LOGIN_SECRET_MEMBER = Pattern.compile(
+            "\\w*Request\\.(?:password|secret_id|jwt|token|totp|authorization|signature|request_headers"
+                    + "|identity_request_headers|iam_request_headers)");
+
     private static final JavaType SECRET = JavaType.of("char[]", "readChars");
 
     /** How every generated file starts: the command deletes a stale .java file only if it does too. */
@@ -170,6 +174,11 @@ public final class VaultClientGenerator {
         // Prose from the spec can carry its own line endings.
         files.replaceAll((path, content) -> content.replace("\r\n", "\n").replace('\r', '\n'));
         return files;
+    }
+
+    private static boolean isSecret(String schema, String member) {
+        var name = schema + "." + member;
+        return SECRET_MEMBER.matcher(name).matches() || (schema.contains("Login") && LOGIN_SECRET_MEMBER.matcher(name).matches());
     }
 
     // The settings' include patterns; null without settings or an include list.
@@ -675,7 +684,7 @@ public final class VaultClientGenerator {
                 uniqueField = field + i;
             field = uniqueField;
             var propertyType = typeOf(name + "." + member.getKey(), member.getValue(), isRequest);
-            if (isRequest && SECRET_MEMBER.matcher(name + "." + member.getKey()).matches()) {
+            if (isRequest && isSecret(name, member.getKey())) {
                 if (!propertyType.name().equals("String"))
                     throw new IllegalArgumentException(name + "." + member.getKey() + " is listed as a secret but is a " + propertyType.name()
                             + "; only a plain string can be held as char[].");

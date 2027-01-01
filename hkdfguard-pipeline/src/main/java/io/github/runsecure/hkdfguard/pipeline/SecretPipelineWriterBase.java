@@ -420,6 +420,9 @@ public abstract class SecretPipelineWriterBase implements SecretPipelineWriter {
      * owner read and write always, group read and other read if the replaced file allowed them, and
      * nothing else - no write for group or others, no execute, no set-id.
      */
+    // Read by others is kept by design (S2612): the values are encrypted, and the application reading
+    // them may run under another account. It is never added where the replaced file didn't allow it.
+    @SuppressWarnings("java:S2612")
     static Set<PosixFilePermission> narrowed(Set<PosixFilePermission> replaced) {
         var permissions = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
         if (replaced.contains(PosixFilePermission.GROUP_READ))

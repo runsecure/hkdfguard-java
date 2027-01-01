@@ -83,6 +83,9 @@ public final class SecureFileSystem {
             verify(existing, true);
         // Asked for as 0755, which the umask can only narrow: one that leaves the group's write permission
         // (002) would otherwise have the check refuse the folder just created.
+        // Others may list it by design (S2612): an application under another account reads what is written
+        // here, which is encrypted. Only who may write matters, and that is the owner alone.
+        @SuppressWarnings("java:S2612")
         var asked = full.getFileSystem().supportedFileAttributeViews().contains("posix")
                 ? new FileAttribute<?>[] {PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x"))}
                 : new FileAttribute<?>[0];

@@ -142,7 +142,7 @@ final class LinuxPackageVersion {
 
     // A pre-release (1.0.0~rc1) sorts before the release it names.
     private static boolean isOlder(Version version, int[] other) {
-        var order = Arrays.compare(version.numbers(), other);
+        var order = Arrays.compare(new int[] {version.major(), version.minor(), version.patch()}, other);
         return order < 0 || (order == 0 && version.prerelease());
     }
 
@@ -224,7 +224,7 @@ final class LinuxPackageVersion {
     }
 
     /** A package version's major, minor and patch numbers, and whether it is a pre-release of them. */
-    record Version(int[] numbers, boolean prerelease) {
+    record Version(int major, int minor, int patch, boolean prerelease) {
     }
 
     /**
@@ -246,7 +246,7 @@ final class LinuxPackageVersion {
             if (numbers[i] > 0xFFFF)
                 return null;
         }
-        return new Version(numbers, match.group(4) != null);
+        return new Version(numbers[0], numbers[1], numbers[2], match.group(4) != null);
     }
 
     /**
@@ -280,7 +280,7 @@ final class LinuxPackageVersion {
             numbers[i] = value;
             rest = rest.substring(digits);
         }
-        return new Version(numbers, rest.startsWith("~"));
+        return new Version(numbers[0], numbers[1], numbers[2], rest.startsWith("~"));
     }
 
     /**

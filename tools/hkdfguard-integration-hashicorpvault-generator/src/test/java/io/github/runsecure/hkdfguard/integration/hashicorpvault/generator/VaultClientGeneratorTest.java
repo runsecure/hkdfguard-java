@@ -117,7 +117,7 @@ class VaultClientGeneratorTest {
         var files = VaultClientGenerator.generate(Files.readString(library.resolve("openapi.json")),
                 Files.readString(library.resolve("generator.json")));
         var member = Pattern.compile("private String (\\w+);");
-        var credentialLike = Pattern.compile("(?i).*(pass|secret|token|jwt|nonce|otp|private|credential|signature|plaintext|backup|key|cert|code|pin|seed|auth).*");
+        var credentialLike = Pattern.compile("(?i)(?:pass|secret|token|jwt|nonce|otp|private|credential|signature|plaintext|backup|key|cert|code|pin|seed|auth)");
 
         var unreviewed = new TreeSet<String>();
         for (var file : files.entrySet()) {
@@ -127,7 +127,7 @@ class VaultClientGeneratorTest {
             var matcher = member.matcher(file.getValue());
             while (matcher.find()) {
                 var name = schema + "." + matcher.group(1);
-                if (credentialLike.matcher(matcher.group(1)).matches() && !REVIEWED_NOT_SECRET.contains(name))
+                if (credentialLike.matcher(matcher.group(1)).find() && !REVIEWED_NOT_SECRET.contains(name))
                     unreviewed.add(name);
             }
         }

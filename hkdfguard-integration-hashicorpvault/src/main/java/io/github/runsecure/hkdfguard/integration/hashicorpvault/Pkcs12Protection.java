@@ -151,8 +151,32 @@ final class Pkcs12Protection {
         }
     }
 
-    /** One value: its tag, and where its contents are in buffer. */
-    private record Value(byte[] buffer, int tag, int start, int end) {
+    /** One value: its tag, and where its contents are in buffer. Not a record: two are never compared, and buffer is shared, not a value. */
+    private static final class Value {
+        private final byte[] buffer;
+        private final int tag;
+        private final int start;
+        private final int end;
+
+        Value(byte[] buffer, int tag, int start, int end) {
+            this.buffer = buffer;
+            this.tag = tag;
+            this.start = start;
+            this.end = end;
+        }
+
+        byte[] buffer() {
+            return buffer;
+        }
+
+        int tag() {
+            return tag;
+        }
+
+        int start() {
+            return start;
+        }
+
         int length() {
             return end - start;
         }

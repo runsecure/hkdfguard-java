@@ -55,8 +55,7 @@ public final class NativeCryptoProviderFactory implements CryptoProviderFactory 
     private final NativeAead nativeAead;
     private final NativeErrors errors;
     private final Executor executor;
-    private final Logger logger;
-    private final Logger ephemeralLogger;
+    private final Logger logger; // null for each kind of provider's own default
 
     /** A factory whose native keys log through NativeCryptoProvider's logger, and managed keys through InMemoryCryptoProvider's. */
     public NativeCryptoProviderFactory() {
@@ -75,8 +74,7 @@ public final class NativeCryptoProviderFactory implements CryptoProviderFactory 
         this.nativeAead = Objects.requireNonNull(nativeAead, "nativeAead");
         this.errors = Objects.requireNonNull(errors, "errors");
         this.executor = Objects.requireNonNull(executor, "executor");
-        this.logger = logger != null ? logger : LoggerFactory.getLogger(NativeCryptoProvider.class);
-        this.ephemeralLogger = logger;
+        this.logger = logger;
     }
 
     /**
@@ -120,7 +118,7 @@ public final class NativeCryptoProviderFactory implements CryptoProviderFactory 
             if (existing != null && existing != algorithm)
                 throw mixedAlgorithms(serviceName, keyFilePath, existing, algorithm);
 
-            var provider = NativeCryptoProvider.forKeyFile(nativeAead, errors, serviceName, keyFilePath, algorithm, logger);
+            var provider = NativeCryptoProvider.forKeyFile(nativeAead, errors, serviceName, keyFilePath, algorithm, nativeLogger());
             provider.open();
 
             existing = ALGORITHM_BY_KEY_FILE.putIfAbsent(mapKey, algorithm);
@@ -171,7 +169,7 @@ public final class NativeCryptoProviderFactory implements CryptoProviderFactory 
             ArrayUtility.zeroMemory(buffer);
         }
 
-        var provider = NativeCryptoProvider.forWrappedKey(nativeAead, errors, serviceName, payload, algorithm, logger);
+        var provider = NativeCryptoProvider.forWrappedKey(nativeAead, errors, serviceName, payload, algorithm, nativeLogger());
         try {
             provider.open();
             return provider;
@@ -188,7 +186,12 @@ public final class NativeCryptoProviderFactory implements CryptoProviderFactory 
      */
     @Override
     public CryptoProvider createEphemeral(AeadAlgorithm algorithm) {
-        return InMemoryCryptoProvider.create(algorithm, ephemeralLogger);
+        return InMemoryCryptoProvider.create(algorithm, logger);
+    }
+
+    // NativeCryptoProvider takes null as "don't log"; InMemoryCryptoProvider has a default of its own.
+    private Logger nativeLogger() {
+        return logger != null ? logger : LoggerFactory.getLogger(NativeCryptoProvider.class);
     }
 
     /**
