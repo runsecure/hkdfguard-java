@@ -1,11 +1,14 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.abstractions.KeyRing;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
@@ -22,6 +25,7 @@ public final class VaultClientOptions {
 
     private final URI address;
     private final boolean allowUnencryptedHttp;
+    private final boolean allowLoopbackHttp;
     private final HttpClient httpClient;
     private final Duration requestTimeout;
     private final VaultTlsOptions tls;
@@ -36,6 +40,7 @@ public final class VaultClientOptions {
     private VaultClientOptions(Builder builder) {
         address = builder.address;
         allowUnencryptedHttp = builder.allowUnencryptedHttp;
+        allowLoopbackHttp = builder.allowLoopbackHttp;
         httpClient = builder.httpClient;
         requestTimeout = builder.requestTimeout;
         tls = builder.tls;
@@ -58,6 +63,7 @@ public final class VaultClientOptions {
         return new Builder()
                 .address(address)
                 .allowUnencryptedHttp(allowUnencryptedHttp)
+                .allowLoopbackHttp(allowLoopbackHttp)
                 .httpClient(httpClient)
                 .requestTimeout(requestTimeout)
                 .tls(tls)
@@ -71,9 +77,9 @@ public final class VaultClientOptions {
     }
 
     /**
-     * Vault's address, scheme://host:port - VAULT_ADDR. https; http only on a loopback address (a
-     * local agent or dev server) unless {@link #allowUnencryptedHttp()} is set, since every request
-     * carries a token. A path, if any, is kept as a prefix (Vault behind a reverse proxy). Unix domain
+     * Vault's address, scheme://host:port - VAULT_ADDR. https; http only on a loopback IP address (a
+     * local agent or dev server) with {@link #allowLoopbackHttp()}, or anywhere with
+     * {@link #allowUnencryptedHttp()}, since every request carries a token. A path, if any, is kept as a prefix (Vault behind a reverse proxy). Unix domain
      * sockets (unix://), which vault-client-go also reaches, aren't: java.net.http can't connect to
      * one. Default {@link #DEFAULT_ADDRESS}.
      */
@@ -81,9 +87,21 @@ public final class VaultClientOptions {
         return address;
     }
 
-    /** Allows an http address that isn't loopback, and redirects to one. Off: the token would cross the network in the clear. */
+    /** Allows an http address anywhere, and redirects to one. Off: the token would cross the network in the clear. */
     public boolean allowUnencryptedHttp() {
         return allowUnencryptedHttp;
+    }
+
+    /**
+     * Allows an http address on a loopback IP address - 127.0.0.1 or [::1], say: a local Vault Agent
+     * or dev server - and redirects to one. Off, so the address must be https: over http the token is
+     * readable by whatever else can listen on, or capture, the machine's loopback interface, and
+     * nothing shows that the listening process is Vault. A name is never loopback, "localhost"
+     * included: what it resolves to is decided by the hosts file and resolver when the connection is
+     * made. Set only in code, never from the environment.
+     */
+    public boolean allowLoopbackHttp() {
+        return allowLoopbackHttp;
     }
 
     /**
@@ -173,26 +191,75 @@ public final class VaultClientOptions {
      * <li>VAULT_TOKEN - {@link #token()}, protected with tokenProtector; ignored without one</li>
      * <li>VAULT_NAMESPACE - {@link #namespace()}</li>
      * <li>VAULT_SKIP_VERIFY, VAULT_CACERT, VAULT_CACERT_BYTES, VAULT_CAPATH, VAULT_CLIENT_CERT,
-     * VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - {@link #tls()}</li>
+     * VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME - {@link #tls()}. VAULT_SKIP_VERIFY turning
+     * verification off, and VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH, are refused here: unlike
+     * vault-client-go, a variable alone never decides which server is trusted to be Vault.
+     * {@link #fromEnvironment(DataProtector, KeyRing, boolean, boolean)} can allow each. The files
+     * named are read only once {@link #tls()} is given a {@link VaultTlsOptions#fileReader()}.</li>
      * <li>VAULT_RETRY_WAIT_MIN, VAULT_RETRY_WAIT_MAX, VAULT_MAX_RETRIES - {@link #retry()}</li>
      * </ul>
      *
      * @param tokenProtector the protector the client will be given, to protect VAULT_TOKEN with;
      *                       null to ignore VAULT_TOKEN
-     * @throws IllegalArgumentException a variable is set to a value that isn't one
+     * @throws IllegalArgumentException a variable is set to a value that isn't one,
+     *                                  VAULT_SKIP_VERIFY is true, or a CA variable is set
      */
     public static VaultClientOptions fromEnvironment(DataProtector tokenProtector) {
         return fromEnvironment(System::getenv, tokenProtector);
     }
 
+    /**
+     * {@link #fromEnvironment(DataProtector)}, with VAULT_TOKEN kept encrypted under keyRing's current
+     * key as it rotates ({@link StaticVaultToken#keepCurrent}). Use this with a ring that retires keys:
+     * otherwise the token stops decrypting, and every request fails, once the key it was protected
+     * under retires.
+     *
+     * @param tokenProtector the protector the client will be given, a protector on keyRing; null to
+     *                       ignore VAULT_TOKEN
+     * @param keyRing        the ring tokenProtector is on
+     * @throws NullPointerException     keyRing is null
+     * @throws IllegalArgumentException a variable is set to a value that isn't one,
+     *                                  VAULT_SKIP_VERIFY is true, or a CA variable is set
+     */
+    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing) {
+        return fromEnvironment(System::getenv, tokenProtector, Objects.requireNonNull(keyRing, "keyRing"), false, false);
+    }
+
+    /**
+     * {@link #fromEnvironment(DataProtector, KeyRing)}, saying whether VAULT_SKIP_VERIFY may turn TLS
+     * certificate verification off, and whether VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH may
+     * replace the CAs Vault's certificate must chain to. Either lets whoever sets a variable choose which
+     * server gets every token, so each that is used is logged as a warning.
+     *
+     * @param tokenProtector               the protector the client will be given; null to ignore VAULT_TOKEN
+     * @param keyRing                      the ring tokenProtector is on, to keep VAULT_TOKEN encrypted
+     *                                     under its current key; null to protect it once
+     * @param allowInsecureFromEnvironment true to let VAULT_SKIP_VERIFY turn verification off - for
+     *                                     development only
+     * @param allowCaFromEnvironment       true to let VAULT_CACERT, VAULT_CACERT_BYTES and VAULT_CAPATH
+     *                                     replace the trusted CAs
+     * @throws IllegalArgumentException a variable is set to a value that isn't one, VAULT_SKIP_VERIFY is
+     *                                  true without allowInsecureFromEnvironment, or a CA variable is
+     *                                  set without allowCaFromEnvironment
+     */
+    public static VaultClientOptions fromEnvironment(DataProtector tokenProtector, KeyRing keyRing, boolean allowInsecureFromEnvironment,
+                                                     boolean allowCaFromEnvironment) {
+        return fromEnvironment(System::getenv, tokenProtector, keyRing, allowInsecureFromEnvironment, allowCaFromEnvironment);
+    }
+
     static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector) {
+        return fromEnvironment(variable, tokenProtector, null, false, false);
+    }
+
+    static VaultClientOptions fromEnvironment(Function<String, String> variable, DataProtector tokenProtector, KeyRing keyRing,
+                                              boolean allowInsecureFromEnvironment, boolean allowCaFromEnvironment) {
         var options = builder();
 
         // Later variables win, as in vault-client-go.
         for (var name : new String[] {"VAULT_ADDR", "VAULT_AGENT_ADDR"}) {
             var address = value(variable, name);
             if (address != null)
-                options.address(parse(name, address, VaultClientOptions::parseAddress));
+                options.address(parseAddress(name, address));
         }
 
         var timeout = value(variable, "VAULT_CLIENT_TIMEOUT");
@@ -215,13 +282,29 @@ public final class VaultClientOptions {
         if (token != null) {
             if (!VaultHttp.isValidToken(token))
                 throw new IllegalArgumentException("VAULT_TOKEN isn't a token: printable ASCII, with no spaces.");
-            options.token(StaticVaultToken.protect(tokenProtector, token));
+            options.token(keyRing == null ? StaticVaultToken.protect(tokenProtector, token) : StaticVaultToken.protect(tokenProtector, keyRing, token));
         }
 
         var tls = VaultTlsOptions.builder();
         var skipVerify = value(variable, "VAULT_SKIP_VERIFY");
-        if (skipVerify != null)
-            tls.insecureSkipVerify(parse("VAULT_SKIP_VERIFY", skipVerify, VaultClientOptions::parseBool));
+        if (skipVerify != null) {
+            var insecure = parse("VAULT_SKIP_VERIFY", skipVerify, VaultClientOptions::parseBool);
+            if (insecure && !allowInsecureFromEnvironment)
+                throw new IllegalArgumentException("VAULT_SKIP_VERIFY turns off the check that the server is Vault, and is taken from the environment"
+                        + " only with fromEnvironment's allowInsecureFromEnvironment parameter - for development only. Unset it, or set it to false.");
+            tls.insecureSkipVerify(insecure);
+        }
+        var caVariables = new ArrayList<String>();
+        for (var name : new String[] {"VAULT_CACERT", "VAULT_CACERT_BYTES", "VAULT_CAPATH"}) {
+            if (value(variable, name) == null)
+                continue;
+            if (!allowCaFromEnvironment)
+                throw new IllegalArgumentException(name + " replaces the certificate authorities Vault's certificate must come from, and is taken from"
+                        + " the environment only with fromEnvironment's allowCaFromEnvironment parameter: whoever sets it chooses which server gets"
+                        + " every token. Unset it, or set the CA in code.");
+            caVariables.add(name);
+        }
+        tls.caFromEnvironment(caVariables);
         var caCert = value(variable, "VAULT_CACERT");
         if (caCert != null)
             tls.serverCertificateFile(Path.of(caCert));
@@ -268,14 +351,23 @@ public final class VaultClientOptions {
             return parse.apply(value);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Configuration error: could not convert the " + name + " environment variable's value '"
-                    + value + "': " + e.getMessage(), e);
+                    + LogText.quote(value) + "': " + LogText.quote(String.valueOf(e.getMessage()), LogText.MAX_QUOTED_PATH_LENGTH), e);
         }
     }
 
-    private static URI parseAddress(String address) {
-        var uri = URI.create(address);
+    // An address is never quoted, whole or in part, when it can't be read: it may hold credentials
+    // (https://user:password@vault:8200), and what URI.create says of a bad one quotes all of it.
+    private static URI parseAddress(String name, String address) {
+        URI uri;
+        try {
+            uri = URI.create(address);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Configuration error: the " + name + " environment variable's value isn't a URI. "
+                    + "It isn't shown, since an address may hold credentials.");
+        }
         if (!uri.isAbsolute())
-            throw new IllegalArgumentException("Not an absolute URI.");
+            throw new IllegalArgumentException("Configuration error: the " + name + " environment variable's value " + VaultHttp.shown(uri)
+                    + " isn't an absolute URI, e.g. https://vault.example.com:8200.");
         return uri;
     }
 
@@ -302,6 +394,7 @@ public final class VaultClientOptions {
     public static final class Builder {
         private URI address = DEFAULT_ADDRESS;
         private boolean allowUnencryptedHttp;
+        private boolean allowLoopbackHttp;
         private HttpClient httpClient;
         private Duration requestTimeout = Duration.ofSeconds(60);
         private VaultTlsOptions tls = VaultTlsOptions.builder().build();
@@ -325,6 +418,12 @@ public final class VaultClientOptions {
         /** See {@link VaultClientOptions#allowUnencryptedHttp()}. */
         public Builder allowUnencryptedHttp(boolean allowUnencryptedHttp) {
             this.allowUnencryptedHttp = allowUnencryptedHttp;
+            return this;
+        }
+
+        /** See {@link VaultClientOptions#allowLoopbackHttp()}. */
+        public Builder allowLoopbackHttp(boolean allowLoopbackHttp) {
+            this.allowLoopbackHttp = allowLoopbackHttp;
             return this;
         }
 

@@ -6,7 +6,7 @@ import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatProvider;
 import io.github.runsecure.hkdfguard.abstractions.KeyRing;
 import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.abstractions.Utf8Utility;
@@ -17,6 +17,7 @@ import io.github.runsecure.hkdfguard.diagnostics.AttributeNames;
 import io.github.runsecure.hkdfguard.diagnostics.CacheMetrics;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.diagnostics.SpanNames;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
@@ -64,7 +65,7 @@ import org.slf4j.LoggerFactory;
  * <p>
  * <b>Every value is bound to its name.</b> A member's value must be encrypted with the purpose
  * {@link ProtectedConfigurationPurpose#forKey ProtectedConfigurationPurpose.forKey(name)} - as
- * {@code AesGcmPipelineDataProtectorImpl.encrypt(value, name)} writes it - and a value moved under
+ * {@code PipelineDataProtectorImpl.encrypt(value, name)} writes it - and a value moved under
  * any other name fails authentication. The file is delivered as one, so it is loaded as one: a
  * value that fails authentication, or names a key version the ring doesn't hold, fails the whole
  * load with a {@link CryptographicException} or {@link NoSuchElementException}, and nothing is
@@ -182,7 +183,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
         this.filePath = filePath.toAbsolutePath().normalize();
         if (!Files.isRegularFile(this.filePath))
-            throw new NoSuchFileException(this.filePath.toString(), null, "The secrets file '" + this.filePath + "' doesn't exist.");
+            throw new NoSuchFileException(this.filePath.toString(), null, "The secrets file '" + LogText.quote(this.filePath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' doesn't exist.");
 
         this.trust = trust;
         this.keyRing = keyRing;
@@ -253,14 +254,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
     private int decryptTraced(String name, ToIntFunction<KeyTrackingValue> decrypt) {
         try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.DECRYPT)) {
-            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+            if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                 HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.DECRYPT, Attributes.of(NAME, String.valueOf(name)));
-                HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.DECRYPT, String.valueOf(name));
-            }
 
             try {
                 var value = getValue(name);
-                return value == null ? 0 : decrypt.applyAsInt(value);
+                var written = value == null ? 0 : decrypt.applyAsInt(value);
+                logCompleted(SpanNames.Cache.DECRYPT, name);
+                return written;
             } catch (RuntimeException e) {
                 op.recordException(e);
                 throw e;
@@ -310,15 +311,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
             throwIfRecentlyFailed();
 
             try (var op = HkdfGuardTelemetry.CACHE.startSpan(SpanNames.Cache.POPULATE)) {
-                if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled()) {
+                if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
                     HkdfGuardTelemetry.CACHE.logSensitiveOperation(op.span(), SpanNames.Cache.POPULATE, Attributes.of(NAME, filePath.toString()));
-                    HkdfGuardLog.sensitiveOperationLogged(logger, SpanNames.Cache.POPULATE, filePath.toString());
-                }
 
                 try {
                     var contents = read();
                     if (contents == null) {
                         lastFailure = null;
+                        logCompleted(SpanNames.Cache.POPULATE, filePath.toString());
                         recordOperation("not_found");
                         return null;
                     }
@@ -327,6 +327,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
                     for (var secret : parsed.entrySet())
                         authenticate(secret.getKey(), secret.getValue());
 
+                    logCompleted(SpanNames.Cache.POPULATE, filePath.toString());
                     recordOperation("success");
                     lastFailure = null;
                     values = parsed;
@@ -351,7 +352,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
         } catch (RuntimeException e) {
             // The file is read on this thread, so the future is already complete: join only
             // unwraps its failure.
-            switch (KeyWrapperFutures.unwrap(e)) {
+            switch (FutureUtility.unwrap(e)) {
                 case NoSuchFileException _ -> {
                     return null;
                 }
@@ -388,14 +389,14 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
 
                 var name = reader.getString();
                 if (!FilePerSecretCacheImpl.isValidName(name))
-                    throw invalid("names a secret '" + name + "', which isn't a secret's name");
+                    throw invalid("names a secret '" + LogText.quote(name) + "', which isn't a secret's name");
 
                 reader.read();
                 var encrypted = reader.token() == Token.STRING ? reader.getString().strip() : "";
                 if (encrypted.isEmpty())
-                    throw invalid("holds no value for '" + name + "': each must be a non-empty string");
+                    throw invalid("holds no value for '" + LogText.quote(name) + "': each must be a non-empty string");
                 if (parsed.putIfAbsent(name, formatProvider.parse(encrypted)) != null)
-                    throw invalid("names '" + name + "' more than once");
+                    throw invalid("names '" + LogText.quote(name) + "' more than once");
             }
 
             // Anything after the object - a second value, stray text - throws here.
@@ -420,7 +421,7 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
     }
 
     private InvalidSecretDataException invalid(String problem) {
-        return new InvalidSecretDataException("The secrets file '" + filePath + "' " + problem + ".");
+        return new InvalidSecretDataException("The secrets file '" + LogText.quote(filePath.toString(), LogText.MAX_QUOTED_PATH_LENGTH) + "' " + problem + ".");
     }
 
     // Decrypts value once into a buffer that is zeroed at once, so only values that authenticate
@@ -432,6 +433,13 @@ public final class JsonSecretsFileReadOnlyCacheImpl implements ProtectedReadOnly
         } finally {
             ArrayUtility.zeroMemory(plaintext);
         }
+    }
+
+    // Once the operation has succeeded, value found or not: an entry that says "completed" must not
+    // precede the outcome.
+    private void logCompleted(String operation, String name) {
+        if (HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled())
+            HkdfGuardLog.sensitiveOperationLogged(logger, operation, name);
     }
 
     private static void recordOperation(String result) {

@@ -1,11 +1,11 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
 /**
- * A certificate in an operating system certificate store, found by its subject, so a renewed
- * certificate an administrator adds under the same subject is picked up with no change to
- * configuration. Of the certificates with that subject, the one opened is the one valid now - and
- * with its private key, when one is required - that expires last; an expired or not-yet-valid one
- * is never chosen. Its private key stays in the store: on Windows the loader holds a CNG or CryptoAPI
+ * A certificate in an operating system certificate store, found by its subject, its thumbprint
+ * ({@link CertificateOptions#getThumbprint()}), or both. By subject alone, a renewed certificate an
+ * administrator adds under the same subject is picked up with no change to configuration. Of the
+ * certificates that match, the one opened is the one valid now - and with its private key, when one
+ * is required - that expires last; an expired or not-yet-valid one is never chosen. Its private key stays in the store: on Windows the loader holds a CNG or CryptoAPI
  * handle to it, never the key itself.
  *
  * <p>On Java, a store is opened through the JDK's {@code KeyStore}, which has fewer stores than
@@ -13,8 +13,9 @@ package io.github.runsecure.hkdfguard.options.certificate;
  * location, and on macOS the user's keychain search list and the system roots (see
  * {@link CertificateOptionsValidator} for the exact mapping, and what it refuses).
  *
- * <p>Matching by subject trusts whoever can add a certificate to the store to choose it: keep it to
- * a store only administrators can write, such as LocalMachine's My.
+ * <p>Matching by subject alone trusts whoever can add a certificate to the store to choose it: keep
+ * it to a store only administrators can write, such as LocalMachine's My, or pin the certificate by
+ * {@link CertificateOptions#getThumbprint()}, which no other certificate can match.
  *
  * <p>A JavaBean, so a configuration binder can populate it. Not thread-safe.
  */
@@ -59,7 +60,8 @@ public final class CertificateStoreOptions {
      * The certificate's subject distinguished name, as the certificate states it:
      * {@code "CN=api.example.com, O=Contoso"}. Compared to each certificate's whole subject,
      * attribute by attribute, each value decoded and compared ignoring case - never as a substring,
-     * so {@code "CN=api"} doesn't match {@code "CN=api.example.com"}.
+     * so {@code "CN=api"} doesn't match {@code "CN=api.example.com"}. Required unless
+     * {@link CertificateOptions#getThumbprint()} is set.
      *
      * @return the subject, or {@code null} when unset
      */

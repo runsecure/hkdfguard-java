@@ -35,7 +35,8 @@ import java.util.concurrent.CompletionException;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The loader against real certificates and key files the tests make, and in-memory stores standing in for the operating system's. */
 class CertificateOptionsLoaderTest {
@@ -46,8 +47,19 @@ class CertificateOptionsLoaderTest {
     private static final String NON_ASCII_PASSWORD = "pässwörd-123";
     private static final Instant NOW = Instant.parse("2026-11-03T12:00:00Z");
 
-    @TempDir
-    Path folder;
+    private TrustedTempDirectory trusted;
+    private Path folder;
+
+    @org.junit.jupiter.api.BeforeEach
+    void createTrustedFolder() throws IOException {
+        trusted = new TrustedTempDirectory();
+        folder = trusted.path();
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void deleteTrustedFolder() throws IOException {
+        trusted.close();
+    }
 
     private final FakePasswords passwords = new FakePasswords().with("tls-password", PASSWORD);
     private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
@@ -68,7 +80,7 @@ class CertificateOptionsLoaderTest {
     }
 
     private CertificateOptionsLoader loader(Platform platform, MemoryKeyStore store) {
-        return new CertificateOptionsLoader(passwords, clock, new CertificateOptionsValidator(platform), type -> {
+        return new CertificateOptionsLoader(passwords, clock, trusted.trust(), new CertificateOptionsValidator(platform), type -> {
             opened.add(type);
             return store.keyStore();
         });
@@ -219,6 +231,71 @@ class CertificateOptionsLoaderTest {
     }
 
     @Test
+    void aThumbprint_PinsAStoresCertificate_WithOrWithoutItsSubject() {
+        var pinned = entry(-200, 100);
+        var renewed = entry(-5, 400);
+        for (var algorithm : List.of("SHA-1", "SHA-256")) {
+            var options = store(null, true);
+            options.setThumbprint(thumbprint(pinned.chain()[0], algorithm));
+            try (var certificate = loader(renewed, pinned).load(options)) {
+                assertEquals(pinned.chain()[0], certificate.getCertificate());
+            }
+            options.getWindows().setSubject(SUBJECT);
+            try (var certificate = loader(renewed, pinned).load(options)) {
+                assertEquals(pinned.chain()[0], certificate.getCertificate());
+            }
+        }
+    }
+
+    @Test
+    void aStoreWithoutTheCertificatePinned_SaysWhichWasMeant() {
+        var pinned = entry(-1, 100);
+        var thumbprint = thumbprint(pinned.chain()[0], "SHA-1");
+        var options = store(null, true);
+        options.setThumbprint(thumbprint.toLowerCase(java.util.Locale.ROOT));
+        assertEquals("The LocalMachine My store holds no certificate whose thumbprint is " + thumbprint + ".",
+                assertThrows(IllegalStateException.class, () -> loader(entry(-1, 100)).load(options)).getMessage());
+
+        options.getWindows().setSubject("CN=other");
+        assertEquals("The LocalMachine My store holds no certificate whose subject is 'CN=other' and thumbprint " + thumbprint + ".",
+                assertThrows(IllegalStateException.class, () -> loader(pinned).load(options)).getMessage());
+
+        var expired = entry(-400, -1);
+        var expiredOptions = store(null, true);
+        expiredOptions.setThumbprint(thumbprint(expired.chain()[0], "SHA-1"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> loader(expired, entry(-1, 100)).load(expiredOptions)).getMessage()
+                .contains("1 certificate(s) whose thumbprint is"));
+    }
+
+    @Test
+    void aFilesCertificate_MustHaveTheThumbprintPinned() throws Exception {
+        var key = TestCertificates.ec();
+        var original = TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300));
+        var options = pfx(write("tls.pfx", pkcs12(key, original, PASSWORD.toCharArray())));
+        options.setThumbprint(thumbprint(original, "SHA-256"));
+        try (var loaded = loader().load(options); var loadedAsync = loader().loadAsync(options).join()) {
+            assertEquals(original, loaded.getCertificate());
+            assertEquals(original, loadedAsync.getCertificate());
+        }
+
+        var other = "00".repeat(20);
+        options.setThumbprint(other);
+        var ex = assertThrows(CryptographicException.class, () -> loader().load(options));
+        assertEquals("The certificate '" + SUBJECT + "' (thumbprint " + thumbprint(original, "SHA-1") + ") isn't the one Thumbprint pins (" + other + ").",
+                ex.getMessage());
+        assertInstanceOf(CryptographicException.class, failure(loader().loadAsync(options)));
+    }
+
+    private static String thumbprint(X509Certificate certificate, String algorithm) {
+        try {
+            return java.util.HexFormat.of().withUpperCase()
+                    .formatHex(java.security.MessageDigest.getInstance(algorithm).digest(certificate.getEncoded()));
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
     void eachWindowsStore_OpensItsSunMscapiKeyStore() {
         var options = store();
         var expected = List.of("Windows-MY-CURRENTUSER", "Windows-ROOT-CURRENTUSER", "Windows-MY-LOCALMACHINE", "Windows-ROOT-LOCALMACHINE");
@@ -268,7 +345,7 @@ class CertificateOptionsLoaderTest {
 
     @Test
     void aStoreThatCantBeOpened_IsACryptographicException() {
-        var loader = new CertificateOptionsLoader(passwords, clock, new CertificateOptionsValidator(Platform.WINDOWS), type -> {
+        var loader = new CertificateOptionsLoader(passwords, clock, trusted.trust(), new CertificateOptionsValidator(Platform.WINDOWS), type -> {
             throw new java.security.KeyStoreException("no such store");
         });
 
@@ -327,7 +404,7 @@ class CertificateOptionsLoaderTest {
         assertEquals("The password source holds no secret named 'absent'.", missing.getMessage());
         assertInstanceOf(NoSuchElementException.class, failure(loader().loadAsync(pfx(path, "absent", false, true))));
 
-        var noSource = new CertificateOptionsLoader(null, clock);
+        var noSource = new CertificateOptionsLoader(null, clock, trusted.trust());
         assertThrows(IllegalStateException.class, () -> noSource.load(pfx(path)));
         assertInstanceOf(IllegalStateException.class, failure(noSource.loadAsync(pfx(path))));
     }
@@ -336,7 +413,7 @@ class CertificateOptionsLoaderTest {
     void anUnprotectedPfx_IsOpened_WhenAllowed() throws Exception {
         var key = TestCertificates.ec();
         var path = write("tls.pfx", pkcs12(key, TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)), new char[0]));
-        var loader = new CertificateOptionsLoader(null, clock);
+        var loader = new CertificateOptionsLoader(null, clock, trusted.trust());
 
         try (var loaded = loader.load(pfx(path, null, true, true)); var loadedAsync = loader.loadAsync(pfx(path, null, true, true)).join()) {
             assertSigns(loaded);
@@ -454,7 +531,7 @@ class CertificateOptionsLoaderTest {
         var key = TestCertificates.ec();
         var original = TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300));
         var pfxPath = write("tls.pfx", pkcs12(key, original, NON_ASCII_PASSWORD.toCharArray()));
-        var keyPem = TestCertificates.encryptedPbes2Pem(key.getPrivate(), NON_ASCII_PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 1000);
+        var keyPem = TestCertificates.encryptedPbes2Pem(key.getPrivate(), NON_ASCII_PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2048);
         var pemOptions = pem(write("tls.crt", TestCertificates.certificatePem(original)), write("tls.key", keyPem), "tls-password-utf8", false);
 
         for (var options : List.of(pfx(pfxPath, "tls-password-utf8", false, true), pemOptions)) {
@@ -480,7 +557,7 @@ class CertificateOptionsLoaderTest {
         var leaf = TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300));
         var issuer = TestCertificates.selfSigned(TestCertificates.ec(), "CN=Contoso CA", days(-10), days(900));
         var options = pem(write("chain.crt", TestCertificates.certificatePem(leaf, issuer)),
-                write("tls.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 1000)),
+                write("tls.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2048)),
                 "tls-password", false);
 
         try (var loaded = loader().load(options)) {
@@ -496,16 +573,41 @@ class CertificateOptionsLoaderTest {
         var options = pem(write("tls.crt", TestCertificates.certificatePem(original)),
                 write("tls.key", TestCertificates.pem("PRIVATE KEY", key.getPrivate().getEncoded())), null, true);
 
-        try (var loaded = new CertificateOptionsLoader(null, clock).load(options)) {
+        try (var loaded = new CertificateOptionsLoader(null, clock, trusted.trust()).load(options)) {
             assertSigns(loaded);
         }
+    }
+
+    /** Security review I-4: a password gone by the time it is read is missing, not empty. */
+    @Test
+    void aPasswordRemovedBetweenItsLengthAndItsValue_IsMissing_NotEmpty() throws Exception {
+        var key = TestCertificates.ec();
+        var path = write("tls.pfx", pkcs12(key, TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)), PASSWORD.toCharArray()));
+        passwords.removedBeforeDecrypt = true;
+
+        var missing = assertThrows(NoSuchElementException.class, () -> loader().load(pfx(path)));
+        assertEquals("The password source holds no secret named 'tls-password'.", missing.getMessage());
+        passwords.with("tls-password", PASSWORD);
+        assertInstanceOf(NoSuchElementException.class, failure(loader().loadAsync(pfx(path))));
+    }
+
+    /** Security review I-3: a plain key beside the encrypted one isn't left unnoticed. */
+    @Test
+    void aPemKeyFileHoldingMoreThanOneKey_IsRefused() throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = write("tls.crt", TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300))));
+        var both = write("both.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2048)
+                + TestCertificates.pem("PRIVATE KEY", key.getPrivate().getEncoded()));
+
+        var ex = assertThrows(CryptographicException.class, () -> loader().load(pem(certificate, both, "tls-password", false)));
+        assertTrue(ex.getMessage().contains("holds more than one PEM private key block"), ex.getMessage());
     }
 
     @Test
     void aPemKey_OfTheWrongKind_IsRefused_SayingWhy() throws Exception {
         var key = TestCertificates.ec();
         var certificate = write("tls.crt", TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300))));
-        var encrypted = write("encrypted.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 1000));
+        var encrypted = write("encrypted.key", TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2048));
         var plain = write("plain.key", TestCertificates.pem("PRIVATE KEY", key.getPrivate().getEncoded()));
         var pkcs1 = write("pkcs1.key", TestCertificates.pem("RSA PRIVATE KEY", new byte[] { 0x30, 0x00 }));
         var another = write("another.key", TestCertificates.pem("PRIVATE KEY", TestCertificates.ec().getPrivate().getEncoded()));
@@ -578,6 +680,31 @@ class CertificateOptionsLoaderTest {
         assertThrows(CertificateOptionsValidationException.class, () -> loader(Platform.LINUX, MemoryKeyStore.of()).load(options));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"})
+    void aCertificateFile_ThatAlsoHoldsAPrivateKey_IsRefused(String label) throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)));
+        var keyPem = TestCertificates.pem(label, key.getPrivate().getEncoded());
+        var linux = new LinuxOpenSslProviderOptions();
+        var fromLinux = new CertificateOptions();
+        fromLinux.setLinux(linux);
+        fromLinux.setRequirePrivateKey(false);
+
+        for (var combined : List.of(certificate + keyPem, keyPem + certificate)) {
+            var path = write("combined.pem", combined);
+            var withKey = pem(path, path, null, true);
+            var ex = assertThrows(CryptographicException.class, () -> loader().load(withKey));
+            assertEquals("File.Path holds a private key. Give the certificate alone there, and the key in its own file or provider.", ex.getMessage());
+            withKey.setRequirePrivateKey(false);
+            assertThrows(CryptographicException.class, () -> loader().load(withKey));
+
+            linux.setCertificateFile(path);
+            ex = assertThrows(CryptographicException.class, () -> loader(Platform.LINUX, MemoryKeyStore.of()).load(fromLinux));
+            assertTrue(ex.getMessage().startsWith("Linux.CertificateFile holds a private key."), ex.getMessage());
+        }
+    }
+
     // --- Validation and async --------------------------------------------------------------------
 
     @Test
@@ -622,13 +749,121 @@ class CertificateOptionsLoaderTest {
         assertTrue(ArrayUtility.isNullOrEmpty(passwords.buffers.get(0)));
     }
 
+    // --- Where files are read from, and how much --------------------------------------------
+
+    @Test
+    @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
+    void aFile_WhereSomeoneUntrustedCouldHaveWrittenIt_IsRefused_WhateverItHolds() throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300));
+        var certificatePath = write("ca.crt", TestCertificates.certificatePem(certificate));
+        var pfxPath = write("tls.pfx", pkcs12(key, certificate, PASSWORD.toCharArray()));
+        var trustOnly = pem(certificatePath, null, null, false);
+        trustOnly.setRequirePrivateKey(false);
+        // This user owns the folder, and the default loader trusts no one but administrators.
+        var untrusting = new CertificateOptionsLoader(passwords, clock);
+        assumeTrue(((Number) Files.getAttribute(folder, "unix:uid")).longValue() != 0, "root owns everything it makes.");
+
+        for (var options : List.of(trustOnly, pfx(pfxPath))) {
+            var e = assertThrows(UncheckedIOException.class, () -> untrusting.load(options));
+            assertInstanceOf(java.nio.file.AccessDeniedException.class, e.getCause());
+            assertTrue(e.getCause().getMessage().contains("not trusted"), e.getCause().getMessage());
+            assertInstanceOf(UncheckedIOException.class, failure(untrusting.loadAsync(options)));
+        }
+        // The same files, once their owner is trusted.
+        try (var loaded = loader().load(trustOnly)) {
+            assertEquals(certificate, loaded.getCertificate());
+        }
+
+        // A folder anyone can write is refused whoever is trusted.
+        Files.setPosixFilePermissions(folder, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
+        var e = assertThrows(UncheckedIOException.class, () -> loader().load(trustOnly));
+        assertInstanceOf(java.nio.file.AccessDeniedException.class, e.getCause());
+    }
+
+    @Test
+    void aFile_LongerThanACertificateCouldBe_IsRefused_BeforeItIsRead() throws Exception {
+        // A gigabyte by its size alone, as a wrong path - a log, a device - could be.
+        var path = folder.resolve("huge.pfx");
+        try (var file = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+            file.write(java.nio.ByteBuffer.wrap(new byte[1]), 1L << 30);
+        }
+
+        var e = assertThrows(UncheckedIOException.class, () -> loader().load(pfx(path.toString())));
+
+        assertInstanceOf(io.github.runsecure.hkdfguard.securefile.FileTooLargeException.class, e.getCause());
+        assertTrue(e.getCause().getMessage().contains(Integer.toString(CertificateOptionsLoader.MAX_FILE_BYTES)), e.getCause().getMessage());
+    }
+
+    @Test
+    void aMissingFile_IsReportedAsMissing() {
+        var e = assertThrows(UncheckedIOException.class, () -> loader().load(pfx(folder.resolve("absent.pfx").toString())));
+
+        assertInstanceOf(java.nio.file.NoSuchFileException.class, e.getCause());
+    }
+
+    @Test
+    void aPasswordSource_ClaimingAHugePassword_IsRefused_BeforeABufferIsMadeForIt() throws Exception {
+        var key = TestCertificates.ec();
+        var path = write("tls.pfx", pkcs12(key, TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)), PASSWORD.toCharArray()));
+        var claims = new FakePasswords().with("tls-password", PASSWORD);
+        claims.claimedLength = Integer.MAX_VALUE - 8;
+        var loader = new CertificateOptionsLoader(claims, clock, trusted.trust());
+
+        var e = assertThrows(CryptographicException.class, () -> loader.load(pfx(path)));
+        assertTrue(e.getMessage().contains("'tls-password'") && e.getMessage().contains(Integer.toString(CertificateOptionsLoader.MAX_PASSWORD_LENGTH)),
+                e.getMessage());
+        assertInstanceOf(CryptographicException.class, failure(loader.loadAsync(pfx(path))));
+        assertEquals(0, claims.buffers.size());
+    }
+
+    // --- How a file's password protects it ----------------------------------------------------
+
+    @Test
+    void aPemKey_WithFewerIterationsThanAnyToolWrites_OrAShortSalt_IsRefused() throws Exception {
+        var key = TestCertificates.ec();
+        var certificate = write("tls.crt", TestCertificates.certificatePem(TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300))));
+
+        for (var iterations : new int[] {1, 1_999}) {
+            var weak = write("weak" + iterations + ".key",
+                    TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", iterations));
+            var e = assertThrows(CryptographicException.class, () -> loader().load(pem(certificate, weak, "tls-password", false)));
+            assertTrue(e.getMessage().contains(iterations + " PBKDF2 iterations") && e.getMessage().contains("2000-"), e.getMessage());
+        }
+
+        var atTheMinimum = write("minimum.key",
+                TestCertificates.encryptedPbes2Pem(key.getPrivate(), PASSWORD.toCharArray(), "PBEWithHmacSHA256AndAES_256", 2_000));
+        try (var loaded = loader().load(pem(certificate, atTheMinimum, "tls-password", false))) {
+            assertTrue(loaded.hasPrivateKey());
+        }
+
+        var shortSalt = write("short-salt.key", TestCertificates.pbes2PemWithoutKey("PBEWithHmacSHA256AndAES_256", 100_000, PemKeys.MIN_SALT_LENGTH - 1));
+        var e = assertThrows(CryptographicException.class, () -> loader().load(pem(certificate, shortSalt, "tls-password", false)));
+        assertTrue(e.getMessage().contains("salt of " + (PemKeys.MIN_SALT_LENGTH - 1) + " byte"), e.getMessage());
+    }
+
+    @Test
+    void aPfx_ProtectedAsOldToolsDid_IsRefused_BeforeItsPasswordIsUsed() throws Exception {
+        var key = TestCertificates.ec();
+        var legacy = Pkcs12PolicyTestFiles.legacy(key, TestCertificates.selfSigned(key, SUBJECT, days(-10), days(300)), PASSWORD.toCharArray());
+        var path = write("legacy.pfx", legacy);
+
+        var e = assertThrows(CryptographicException.class, () -> loader().load(pfx(path)));
+
+        assertTrue(e.getMessage().contains("isn't accepted") && e.getMessage().contains("openssl pkcs12 -export"), e.getMessage());
+        // The JDK itself opens it: only the loader's rule refuses it.
+        var keyStore = KeyStore.getInstance("PKCS12");
+        keyStore.load(new java.io.ByteArrayInputStream(legacy), PASSWORD.toCharArray());
+        assertTrue(keyStore.isKeyEntry("tls"));
+    }
+
     @Test
     void thePublicConstructors_ValidateForThisOperatingSystem() throws Exception {
         var key = TestCertificates.ec();
         // A real certificate: the system clock judges it valid now.
         var path = write("tls.pfx", pkcs12(key, TestCertificates.selfSigned(key, SUBJECT, Instant.now().minusSeconds(60), Instant.now().plusSeconds(3600)),
                 PASSWORD.toCharArray()));
-        try (var loaded = new CertificateOptionsLoader(passwords).load(pfx(path))) {
+        try (var loaded = new CertificateOptionsLoader(passwords, null, trusted.trust()).load(pfx(path))) {
             assertTrue(loaded.hasPrivateKey());
         }
         assertThrows(IllegalStateException.class, () -> new CertificateOptionsLoader().load(pfx(path)));

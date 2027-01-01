@@ -35,7 +35,12 @@ final class ReceiveBufferScrubber implements ClientInterceptor {
     // For a stream that doesn't report its length; the buffer doubles from here.
     private static final int INITIAL_BUFFER_LENGTH = 4096;
 
-    private static final int MAX_BUFFER_LENGTH = Integer.MAX_VALUE - 8;
+    /**
+     * The largest response message read. Secret Manager's payloads are at most 64 KiB, so this is far
+     * beyond any response it gives; gax's default limit on an inbound message is none at all
+     * (Integer.MAX_VALUE), and a stream's reported length would otherwise size the buffer unchecked.
+     */
+    static final int MAX_MESSAGE_LENGTH = 1024 * 1024;
 
     @Override
     public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
@@ -77,6 +82,8 @@ final class ReceiveBufferScrubber implements ClientInterceptor {
             byte[] buffer = null;
             try {
                 var available = stream.available();
+                if (available > MAX_MESSAGE_LENGTH)
+                    throw tooLarge();
                 buffer = new byte[available > 0 ? available : INITIAL_BUFFER_LENGTH];
                 var length = 0;
                 while (true) {
@@ -86,9 +93,9 @@ final class ReceiveBufferScrubber implements ClientInterceptor {
                         var next = stream.read();
                         if (next < 0)
                             break;
-                        if (buffer.length == MAX_BUFFER_LENGTH)
-                            throw Status.RESOURCE_EXHAUSTED.withDescription("The response message is too large.").asRuntimeException();
-                        var grown = Arrays.copyOf(buffer, (int) Math.min(buffer.length * 2L, MAX_BUFFER_LENGTH));
+                        if (buffer.length >= MAX_MESSAGE_LENGTH)
+                            throw tooLarge();
+                        var grown = Arrays.copyOf(buffer, Math.min(buffer.length * 2, MAX_MESSAGE_LENGTH));
                         ArrayUtility.zeroMemory(buffer);
                         buffer = grown;
                         buffer[length++] = (byte) next;
@@ -109,6 +116,12 @@ final class ReceiveBufferScrubber implements ClientInterceptor {
                 if (buffer != null)
                     ArrayUtility.zeroMemory(buffer);
             }
+        }
+
+        private static RuntimeException tooLarge() {
+            return Status.RESOURCE_EXHAUSTED
+                    .withDescription("The response message is larger than " + MAX_MESSAGE_LENGTH + " bytes.")
+                    .asRuntimeException();
         }
     }
 }

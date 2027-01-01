@@ -11,18 +11,16 @@ import static org.junit.jupiter.api.Assertions.fail;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
 import io.github.runsecure.hkdfguard.abstractions.EncryptedFormatException;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmPipelineDataProtectorImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.PipelineDataProtectorImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
@@ -88,7 +86,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
     }
 
     private static DataEncryptionKey newKey(byte[] key) {
-        return new DataEncryptionKeyImpl(await(AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(key), "wrapped".getBytes(StandardCharsets.UTF_8), 60)));
+        return new DataEncryptionKeyImpl(new DekCryptoProvider(key));
     }
 
     private KeyRingImpl newRing() {
@@ -167,7 +165,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
 
     @Test
     void whatAPipelineWrites_DecryptsUnderTheKeyItWraps() throws IOException {
-        try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
+        try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 1);
              var writer = new InMemoryWriter(protector, Map.of("db-password", "pässwörd", "api-key", "key"))) {
             await(writer.pullSecretsAsync());
             writer.writeJsonSecrets(filePath());
@@ -311,6 +309,9 @@ class JsonSecretsFileReadOnlyCacheImplTest {
                 Arguments.of("{\"item\":\"  \"}", "no value for 'item'"),
                 Arguments.of("{\"../item\":\"x\"}", "isn't a secret's name"),
                 Arguments.of("{\"\":\"x\"}", "isn't a secret's name"),
+                // A name is quoted so that it can't forge a log line, or fill one.
+                Arguments.of("{\"a\\r\\n2026-01-01 ERROR forged\":\"x\"}", "names a secret 'a??2026-01-01 ERROR forged', which"),
+                Arguments.of("{\"" + "n".repeat(5000) + "/\":\"x\"}", "names a secret '" + "n".repeat(128) + "... (5001 characters)', which"),
                 Arguments.of("{\"item\":\"{0}\",\"ITEM\":\"{0}\"}", "'ITEM' more than once"),
                 Arguments.of("{\"item\":\"{0}\"} {}", "valid JSON"),
                 Arguments.of("{\"item\":\"{0}\" ", "valid JSON"),
@@ -379,7 +380,9 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         var entries = logger.entries();
         assertEquals(1, entries.size());
         assertEquals(Level.ERROR, entries.getFirst().level());
-        assertInstanceOf(CryptographicException.class, entries.getFirst().exception());
+        // By its types alone: sensitive logging is off.
+        assertTrue(assertInstanceOf(RedactedException.class, entries.getFirst().exception()).getMessage()
+                .startsWith("io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException"));
 
         clock.addAndGet(JsonSecretsFileReadOnlyCacheImpl.RETRY_AFTER_FAILURE.toNanos() - 1);
         assertThrows(CryptographicException.class, () -> cache.decrypt("reader", new byte[16]));
@@ -394,7 +397,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         var ring = newRing();
         var members = new LinkedHashMap<String, String>();
         members.put("item", encrypt(ring, "item", "fine"));
-        members.put("old", new DefaultFormatProviderImpl().format(new KeyTrackingValue(7, random(40))));
+        members.put("old", new DefaultFormatProviderImpl().format(7, Base64.getEncoder().encode(random(40))));
         writeRaw(json(members));
 
         assertThrows(NoSuchElementException.class, () -> createCache(ring).decrypt("item", new byte[16]));
@@ -467,6 +470,24 @@ class JsonSecretsFileReadOnlyCacheImplTest {
     }
 
     @Test
+    void withSensitiveLogging_AFailedLookup_IsNeverLoggedAsCompleted() throws IOException {
+        var ring = newRing();
+        writeRaw(json(new LinkedHashMap<>(java.util.Map.of("writer", encrypt(ring, "reader", "moved")))));
+        var logger = new RecordingLogger();
+        var cache = createCache(ring, JsonSecretsFileReadOnlyCacheImpl.DEFAULT_MAX_FILE_LENGTH, logger);
+        var original = HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled();
+        HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(true);
+        try {
+            assertThrows(CryptographicException.class, () -> cache.decrypt("writer", new byte[16]));
+        } finally {
+            HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(original);
+        }
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(Level.ERROR, logger.entries().getFirst().level());
+    }
+
+    @Test
     void sensitiveLogging_DoesntChangeTheResult() throws IOException {
         var ring = newRing();
         write(ring, "item", "value");
@@ -515,7 +536,7 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         private final Map<String, String> secrets;
 
         InMemoryWriter(PipelineDataProtector protector, Map<String, String> secrets) {
-            super(protector, List.copyOf(secrets.keySet()), name -> true);
+            super(protector, List.copyOf(secrets.keySet()), name -> true, false);
             this.secrets = secrets;
         }
 
@@ -523,36 +544,6 @@ class JsonSecretsFileReadOnlyCacheImplTest {
         protected void readSecret(String name, List<SecretRequest> requests, Map<String, String> values) {
             var value = secrets.get(name).getBytes(StandardCharsets.UTF_8);
             protectSecret(value, value.length, requests, values);
-        }
-    }
-
-    /** A KeyWrapper that always reveals the same fixed key. */
-    static final class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key;
-
-        FixedKeyWrapper(byte[] key) {
-            this.key = key;
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(Path path) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            throw new UnsupportedOperationException();
         }
     }
 }

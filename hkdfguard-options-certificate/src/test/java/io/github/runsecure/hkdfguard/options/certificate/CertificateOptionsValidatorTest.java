@@ -99,6 +99,55 @@ class CertificateOptionsValidatorTest {
         assertTrue(failure.startsWith("The " + source + " certificate source can only be used on " + source + "; this is "), failure);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "A9993E364706816ABA3E25717850C26C9CD0D89D", "a9 99 3e 36 47 06 81 6a ba 3e 25 71 78 50 c2 6c 9c d0 d8 9d",
+        "\u200eA9:99:3E:36:47:06:81:6A:BA:3E:25:71:78:50:C2:6C:9C:D0:D8:9D\u200f", "\ufeffA9993E36-4706816A\tBA3E25717850C26C9CD0D89D",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" })
+    void aThumbprint_StandsInForAStoresSubject_HoweverItIsWritten(String thumbprint) {
+        var windows = windowsStore(null);
+        windows.setThumbprint(thumbprint);
+        assertEquals(List.of(), failures(windows, Platform.WINDOWS));
+        var macOS = macOSStore(null);
+        macOS.setThumbprint(thumbprint);
+        assertEquals(List.of(), failures(macOS, Platform.MACOS));
+        var file = protectedFile();
+        file.setThumbprint(thumbprint);
+        assertEquals(List.of(), failures(file, Platform.LINUX));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "", " ", "A9993E", "A9993E364706816ABA3E25717850C26C9CD0D89", "G9993E364706816ABA3E25717850C26C9CD0D89D",
+        "A9993E364706816ABA3E25717850C26C9CD0D89D00", "\uff219993E364706816ABA3E25717850C26C9CD0D89D" })
+    void aThumbprintThatIsntOne_IsRefused(String thumbprint) {
+        var options = protectedFile();
+        options.setThumbprint(thumbprint);
+        assertEquals("Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, not '" + thumbprint + "'.",
+                single(failures(options, Platform.LINUX)));
+    }
+
+    @Test
+    void aThumbprint_IsReadUpTo256Characters_AndABlankSubjectIsStillRefused() {
+        var thumbprint = "A9993E364706816ABA3E25717850C26C9CD0D89D";
+        var options = protectedFile();
+        options.setThumbprint(thumbprint + " ".repeat(Thumbprints.MAX_LENGTH - thumbprint.length()));
+        assertEquals(List.of(), failures(options, Platform.LINUX));
+        options.setThumbprint(options.getThumbprint() + " ");
+        assertEquals(1, failures(options, Platform.LINUX).size());
+
+        var blank = windowsStore(" ");
+        blank.setThumbprint(thumbprint);
+        assertTrue(single(failures(blank, Platform.WINDOWS)).startsWith("Windows.Subject is required unless Thumbprint is set"));
+    }
+
+    @Test
+    void aThumbprint_IsReadFromConfiguration() {
+        var options = CertificateOptions.fromMap(Map.of("Thumbprint", "AB CD", "Windows", Map.of()));
+        assertEquals("AB CD", options.getThumbprint());
+        assertTrue(options.toString().contains("thumbprint=AB CD"));
+        // Per store, as the Go port has it, is an unknown key: never silently ignored.
+        assertThrows(IllegalArgumentException.class, () -> CertificateOptions.fromMap(Map.of("Windows", Map.of("Thumbprint", "AB"))));
+    }
+
     @Test
     void anUnknownPlatform_IsNamedAsSuch() {
         assertTrue(single(failures(windowsStore(SUBJECT), Platform.OTHER)).endsWith("this is another operating system."));

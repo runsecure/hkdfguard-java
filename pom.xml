@@ -7,11 +7,11 @@
 
   <groupId>io.github.runsecure</groupId>
   <artifactId>hkdfguard-parent</artifactId>
-  <version>0.9.1</version>
+  <version>0.9.2</version>
   <packaging>pom</packaging>
 
   <name>HkdfGuard</name>
-  <description>HkdfGuard key wrapping and secret protection library for Java.</description>
+  <description>HkdfGuard data and secret protection library for Java.</description>
   <url>https://github.com/runsecure/hkdfguard-java</url>
 
   <!-- Every module is licensed under the Mozilla Public License 2.0 (see LICENSE). -->
@@ -48,7 +48,7 @@
   <modules>
     <module>hkdfguard-diagnostics</module>
     <module>hkdfguard-abstractions</module>
-    <module>hkdfguard-cryptoprovider-aesgcm256</module>
+    <module>hkdfguard-cryptoprovider-managed</module>
     <!-- Internal: the strict JSON reader shared by hkdfguard-cache and the Vault modules. -->
     <module>hkdfguard-remote-common</module>
     <!-- The Vault client, and the HTTP rules, token types and errors the two Vault modules share. -->
@@ -58,16 +58,17 @@
     <module>tools/hkdfguard-integration-hashicorpvault-generator</module>
     <!-- Internal: the OS calls and path checks shared by the two modules after it. -->
     <module>hkdfguard-platform</module>
-    <module>hkdfguard-keywrapping-v1</module>
+    <module>hkdfguard-native-interop</module>
     <module>hkdfguard-securefile</module>
-    <module>hkdfguard-keywrapping-awskms</module>
-    <module>hkdfguard-keywrapping-azurekeyvault</module>
-    <module>hkdfguard-keywrapping-googlekms</module>
-    <module>hkdfguard-keywrapping-hashicorpvault</module>
     <!-- Test-only helpers shared by other modules' tests; never published (see its POM). -->
     <module>hkdfguard-test-support</module>
     <module>hkdfguard-dataencryptionkey</module>
+    <!-- The pipeline's encryptor over the native hkdfguard-pipeline tool, whose agent process holds the
+         DEK. Linux only at run time; it builds, and most of its tests are skipped, elsewhere. -->
+    <module>hkdfguard-cryptoprovider-pipelineagent</module>
     <module>hkdfguard-cache</module>
+    <!-- Java 25: the CryptoProviderFactory over the native library, through hkdfguard-native-interop. -->
+    <module>hkdfguard-native</module>
     <module>hkdfguard-cache-awssecretsmanager</module>
     <module>hkdfguard-cache-azurekeyvault</module>
     <module>hkdfguard-cache-googlesecretmanager</module>
@@ -88,8 +89,6 @@
     <!-- Where one certificate and its key are opened from - the Windows store, the macOS keychain,
          a password-protected file - through the JDK's own KeyStore, CertificateFactory and PBE. -->
     <module>hkdfguard-options-certificate</module>
-    <!-- Linux credentials through systemd-creds, and a ProtectedReadOnlyCache over them. -->
-    <module>hkdfguard-systemdcredentials</module>
     <!-- ${...} templates resolved from the caches: a port of HkdfGuard.Integration.ConfigurationResolver,
          with the parts of ConfigurationResolver it uses. -->
     <module>hkdfguard-integration-configurationresolver</module>
@@ -99,12 +98,11 @@
   <properties>
     <!-- The bytecode level every module targets unless it says otherwise: Java 21, the previous
          Long Term Support release, so applications still on 21 can use the cryptographic core
-         (diagnostics, abstractions, the AES-GCM provider, key rings and caches). Only
-         hkdfguard-platform, hkdfguard-keywrapping-v1 and hkdfguard-securefile (with
-         hkdfguard-keywrapping-awskms, hkdfguard-keywrapping-azurekeyvault,
-         hkdfguard-keywrapping-googlekms and hkdfguard-keywrapping-hashicorpvault, which read key
-         files through it, hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
-         read secret files through it, and hkdfguard-pipeline and its four store writers, which
+         (diagnostics, abstractions, the managed provider, key rings and caches). Only
+         hkdfguard-platform, hkdfguard-native-interop, hkdfguard-native and hkdfguard-securefile (with
+         hkdfguard-cache-filepersecret and hkdfguard-cache-jsonsecretsfile, which
+         read secret files through it, hkdfguard-options-certificate, which reads certificates
+         through it, and hkdfguard-pipeline and its four store writers, which
          follow hkdfguard-cache-filepersecret's file-name rule)
          need Java 25 and override
          this: their native calls use the Foreign Function & Memory API, final only from Java 22. Building still needs JDK 25 (see the
@@ -119,26 +117,32 @@
     <opentelemetry.version>1.69.1</opentelemetry.version>
     <slf4j.version>2.0.20</slf4j.version>
     <junit.version>6.1.3</junit.version>
-    <!-- hkdfguard-keywrapping-awskms, hkdfguard-cache-awssecretsmanager and
+    <!-- hkdfguard-cache-awssecretsmanager and
          hkdfguard-pipeline-awssecretsmanager. One BOM version pins
          every AWS SDK module together. -->
     <awssdk.version>2.61.4</awssdk.version>
-    <!-- hkdfguard-keywrapping-azurekeyvault, hkdfguard-cache-azurekeyvault and
+    <!-- hkdfguard-cache-azurekeyvault and
          hkdfguard-pipeline-azurekeyvault. The Azure SDK BOM
          pins every com.azure library together. -->
     <azuresdk.version>1.3.10</azuresdk.version>
-    <!-- hkdfguard-keywrapping-googlekms, hkdfguard-cache-googlesecretmanager and
+    <!-- hkdfguard-cache-googlesecretmanager and
          hkdfguard-pipeline-googlesecretmanager. Google's libraries
-         BOM pins the Cloud KMS and Secret Manager clients with the gax, gRPC, Protobuf and auth
+         BOM pins the Secret Manager client with the gax, gRPC, Protobuf and auth
          versions they were released and tested with. -->
     <googlecloud.version>26.97.0</googlecloud.version>
     <!-- Newer than libraries-bom 26.91.0's 33.6.0-jre, which has GHSA-xxph-c9ww-hj94 (CVE-2026-102554:
-         deserializing some Guava collections can force a huge allocation). The Cloud KMS and Secret
-         Manager clients are the only modules that bring Guava; drop this once the BOM's own version
+         deserializing some Guava collections can force a huge allocation). The Secret Manager client
+         is the only module that brings Guava; drop this once the BOM's own version
          is 33.7.2 or later. -->
     <guava.version>33.8.0-jre</guava.version>
+    <!-- Build plugins only, never a dependency of the library. The plugins pinned below bring
+         plexus-utils 3.6.0 or 4.0.2, which have GHSA-6fmv-xxpf-w3cw (directory traversal when
+         extracting an archive); these are the fixed releases of each line, set on each plugin's
+         own class path. Drop an override once its plugin brings a fixed version itself. -->
+    <plexus-utils3.version>3.6.1</plexus-utils3.version>
+    <plexus-utils4.version>4.0.3</plexus-utils4.version>
 
-    <!-- The KeyWrapping module calls the native KMS library through the FFM API, a restricted
+    <!-- The native interop module calls the native library through the FFM API, a restricted
          API: tests grant it native access explicitly rather than relying on the JDK's warning. -->
     <hkdfguard.test.argLine>--enable-native-access=ALL-UNNAMED</hkdfguard.test.argLine>
   </properties>
@@ -157,7 +161,7 @@
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
+        <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -177,7 +181,12 @@
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-v1</artifactId>
+        <artifactId>hkdfguard-native-interop</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.runsecure</groupId>
+        <artifactId>hkdfguard-native</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -187,27 +196,12 @@
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-awskms</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-azurekeyvault</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-googlekms</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-keywrapping-hashicorpvault</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-dataencryptionkey</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.runsecure</groupId>
+        <artifactId>hkdfguard-cryptoprovider-pipelineagent</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -282,23 +276,12 @@
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-systemdcredentials</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-integration-configurationresolver</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>io.github.runsecure</groupId>
         <artifactId>hkdfguard-spring-boot-starter</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <!-- Tests only (test scope wherever it is used); never published. -->
-      <dependency>
-        <groupId>io.github.runsecure</groupId>
-        <artifactId>hkdfguard-test-support</artifactId>
         <version>${project.version}</version>
       </dependency>
 
@@ -368,6 +351,57 @@
   <build>
     <pluginManagement>
       <plugins>
+        <!-- Every plugin a build runs has its version fixed here, including the ones Maven binds
+             to the lifecycle by itself (clean, resources, install, deploy, site), whose versions
+             would otherwise come from whichever Maven runs the build. The enforcer's
+             requirePluginVersions rule below fails a build that uses one without a version. -->
+        <!-- Not part of any build: the dependency scan's build-plugins job runs its
+             resolve-plugins goal to list what every plugin here loads
+             (scripts/scan-build-plugins.py). -->
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-dependency-plugin</artifactId>
+          <version>3.11.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-clean-plugin</artifactId>
+          <version>3.5.0</version>
+          <dependencies>
+            <dependency>
+              <groupId>org.codehaus.plexus</groupId>
+              <artifactId>plexus-utils</artifactId>
+              <version>${plexus-utils4.version}</version>
+            </dependency>
+          </dependencies>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-resources-plugin</artifactId>
+          <version>3.5.0</version>
+          <dependencies>
+            <dependency>
+              <groupId>org.codehaus.plexus</groupId>
+              <artifactId>plexus-utils</artifactId>
+              <version>${plexus-utils3.version}</version>
+            </dependency>
+          </dependencies>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-install-plugin</artifactId>
+          <version>3.2.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-deploy-plugin</artifactId>
+          <version>3.2.0</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-site-plugin</artifactId>
+          <version>3.21.0</version>
+        </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-compiler-plugin</artifactId>
@@ -402,22 +436,66 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-javadoc-plugin</artifactId>
           <version>3.12.0</version>
-        </plugin>
-        <plugin>
-          <groupId>org.apache.maven.plugins</groupId>
-          <artifactId>maven-gpg-plugin</artifactId>
-          <version>3.2.8</version>
+          <dependencies>
+            <dependency>
+              <groupId>org.codehaus.plexus</groupId>
+              <artifactId>plexus-utils</artifactId>
+              <version>${plexus-utils4.version}</version>
+            </dependency>
+          </dependencies>
         </plugin>
         <plugin>
           <groupId>org.sonatype.central</groupId>
           <artifactId>central-publishing-maven-plugin</artifactId>
           <version>0.12.0</version>
         </plugin>
-        <!-- hkdfguard-keywrapping-v1 compiles hkdfguard-test-support's sources into its tests. -->
+        <!-- The release profile's SBOM: a CycloneDX bill of materials published beside each jar. It
+             runs in the release build, so its class path takes a Jackson without the advisories its
+             own 2.17 has (scripts/scan-build-plugins.py); one minor line, so one version for all. -->
+        <plugin>
+          <groupId>org.cyclonedx</groupId>
+          <artifactId>cyclonedx-maven-plugin</artifactId>
+          <version>2.9.3</version>
+          <dependencies>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-core</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-databind</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.core</groupId>
+              <artifactId>jackson-annotations</artifactId>
+              <version>2.23</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.dataformat</groupId>
+              <artifactId>jackson-dataformat-xml</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+            <dependency>
+              <groupId>com.fasterxml.jackson.dataformat</groupId>
+              <artifactId>jackson-dataformat-yaml</artifactId>
+              <version>2.23.1</version>
+            </dependency>
+          </dependencies>
+        </plugin>
+        <!-- hkdfguard-native-interop compiles hkdfguard-test-support's sources into its tests. -->
         <plugin>
           <groupId>org.codehaus.mojo</groupId>
           <artifactId>build-helper-maven-plugin</artifactId>
           <version>3.9.0</version>
+          <dependencies>
+            <dependency>
+              <groupId>org.codehaus.plexus</groupId>
+              <artifactId>plexus-utils</artifactId>
+              <version>${plexus-utils4.version}</version>
+            </dependency>
+          </dependencies>
         </plugin>
         <!-- The release workflow stamps the tag's version into every POM with versions:set. By
              default that also resets project.build.outputTimestamp to the current time, so the
@@ -452,6 +530,9 @@
                   <version>[3.9,)</version>
                 </requireMavenVersion>
                 <dependencyConvergence/>
+                <!-- No plugin without a fixed version, nor LATEST, RELEASE or a snapshot: see
+                     pluginManagement. -->
+                <requirePluginVersions/>
                 <!-- Every third-party version is exact: no ranges, LATEST/RELEASE or snapshots,
                      so a build is reproducible and a new release (of BouncyCastle, say) only
                      arrives as a reviewed Dependabot pull request. This project's own modules
@@ -473,8 +554,8 @@
         <executions>
           <!-- The shipped libraries build warning-free and stay that way. Excluded: automatic-
                module warnings (OpenTelemetry's jars are automatic modules) and the module lint,
-               whose only finding is the terminal digits in names kept identical to the .NET
-               assemblies (aesgcm256, v1). -->
+               which on a clean build flags hkdfguard-remote-common's qualified exports to the
+               modules that use it ("module not found"), since those are built after it. -->
           <execution>
             <id>default-compile</id>
             <configuration>
@@ -534,47 +615,55 @@
       </build>
     </profile>
 
-    <!-- Signs every artifact and publishes to Maven Central through the Central Portal. Run only by
-         .github/workflows/release.yml, together with dist. The signing key and passphrase come from
-         the MAVEN_GPG_KEY and MAVEN_GPG_PASSPHRASE environment variables (BouncyCastle signer, so no
-         gpg install or agent is needed); the Portal token from the "central" server in settings.xml. -->
+    <!-- Gathers every artifact into the bundle Maven Central takes
+         (target/central-publishing/central-bundle.zip), unsigned. Run only by
+         .github/workflows/release.yml, together with dist. No Maven plugin signs anything and no
+         Maven process holds the signing key or the Portal token: the workflow first checks, in
+         a job that runs no Maven, that the bundle holds exactly the files that were tested, then
+         signs them with gpg and uploads the bundle in another that runs none. -->
     <profile>
       <id>release</id>
       <build>
         <plugins>
           <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-gpg-plugin</artifactId>
-            <executions>
-              <execution>
-                <id>sign-artifacts</id>
-                <phase>verify</phase>
-                <goals>
-                  <goal>sign</goal>
-                </goals>
-                <configuration>
-                  <signer>bc</signer>
-                  <bestPractices>true</bestPractices>
-                </configuration>
-              </execution>
-            </executions>
-          </plugin>
-          <plugin>
             <groupId>org.sonatype.central</groupId>
             <artifactId>central-publishing-maven-plugin</artifactId>
             <extensions>true</extensions>
             <configuration>
-              <publishingServerId>central</publishingServerId>
-              <!-- Publishing to Central is permanent: a version can never be replaced or deleted.
-                   The release workflow's "release" environment is where a human approves it. -->
-              <autoPublish>true</autoPublish>
-              <waitUntil>published</waitUntil>
-              <deploymentName>hkdfguard-java ${project.version}</deploymentName>
+              <!-- Build the bundle and stop: "mvn deploy" uploads nothing. Publishing to Central
+                   is permanent - a version can never be replaced or deleted - so the release
+                   workflow uploads the bundle itself, after checking it, in its "release"
+                   environment, which is where a human approves it. -->
+              <skipUpload>true</skipUpload>
               <!-- Test-only, never published (it also sets skipPublishing itself). -->
               <excludeArtifacts>
                 <excludeArtifact>hkdfguard-test-support</excludeArtifact>
                 <excludeArtifact>hkdfguard-integration-hashicorpvault-generator</excludeArtifact>
               </excludeArtifacts>
+            </configuration>
+          </plugin>
+          <!-- A CycloneDX SBOM for each module, of what it runs with (compile and runtime scope),
+               attached as <artifactId>-<version>-cyclonedx.json so it is in the bundle, signed and
+               published with the jar. Made from the POMs alone: nothing is downloaded or run. -->
+          <plugin>
+            <groupId>org.cyclonedx</groupId>
+            <artifactId>cyclonedx-maven-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>sbom</id>
+                <phase>package</phase>
+                <goals>
+                  <goal>makeBom</goal>
+                </goals>
+              </execution>
+            </executions>
+            <configuration>
+              <outputFormat>json</outputFormat>
+              <outputName>${project.artifactId}-${project.version}-cyclonedx</outputName>
+              <includeTestScope>false</includeTestScope>
+              <includeProvidedScope>false</includeProvidedScope>
+              <includeSystemScope>false</includeSystemScope>
+              <skipNotDeployed>true</skipNotDeployed>
             </configuration>
           </plugin>
         </plugins>

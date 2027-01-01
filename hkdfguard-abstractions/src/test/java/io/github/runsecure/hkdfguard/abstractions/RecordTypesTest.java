@@ -35,8 +35,6 @@ class RecordTypesTest {
 
     @Test
     void sharedLimits_MatchTheOtherPorts() {
-        assertEquals(3, RefreshFailurePolicy.DEFAULT_MAX_REFRESH_FAILURES);
-        assertEquals(512, WrappedKeyLimits.MAX_BYTES);
         assertEquals("HkdfGuard.Cache:", ProtectedCacheBase.AAD_PREFIX);
         assertEquals("HkdfGuard.EncryptedConfiguration", ProtectedConfigurationPurpose.PREFIX);
     }

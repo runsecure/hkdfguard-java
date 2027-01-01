@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.interceptor.Context;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
@@ -45,6 +46,11 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
     @Override
     protected SecretPipelineWriter createWriter(PipelineDataProtector protector, List<String> secretNames) {
         return new AwsSecretsManagerSecretPipelineWriterImpl(client, protector, secretNames);
+    }
+
+    @Override
+    protected SecretPipelineWriter createPartialWriter(PipelineDataProtector protector, List<String> secretNames) {
+        return new AwsSecretsManagerSecretPipelineWriterImpl(client, protector, secretNames, true);
     }
 
     @Override
@@ -101,6 +107,26 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
         }
     }
 
+    // The endpoint as endpointOverride sets it. http is for a local stand-in only, by its IP address:
+    // where "localhost" goes is decided by whatever resolves names.
+    @ParameterizedTest
+    @CsvSource({"http://secretsmanager.example.com,false", "http://localhost:4566,false", "http://10.0.0.5:4566,false",
+            "http://127.0.0.1:4566,true", "https://secretsmanager.example.com,true"})
+    void anUnencryptedEndpoint_IsRefusedBeforeAnythingIsSent_UnlessLoopback(String endpoint, boolean allowed) {
+        aws.setString("item", "s3cret");
+        try (var remote = SecretsManagerAsyncClient.builder().region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .credentialsProvider(software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider.create()).httpClient(aws)
+                .endpointOverride(java.net.URI.create(endpoint)).build();
+                var writer = new AwsSecretsManagerSecretPipelineWriterImpl(remote, protector, List.of("item"))) {
+            if (allowed) {
+                pull(writer);
+            } else {
+                assertPullFails(IllegalStateException.class, writer);
+                assertTrue(aws.gets.isEmpty());
+            }
+        }
+    }
+
     @Test
     void theApplicationsClient_IsLeftAsItIs() {
         aws.setString("item", "s3cret");
@@ -143,7 +169,9 @@ class AwsSecretsManagerSecretPipelineWriterImplTest extends SecretPipelineWriter
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"{\"SecretString\":\"x\" ", "[\"SecretString\"]", "", "{\"SecretString\":\"a\",\"SecretString\":\"b\"}"})
+    @ValueSource(strings = {"{\"SecretString\":\"x\" ", "[\"SecretString\"]", "", "{\"SecretString\":\"a\",\"SecretString\":\"b\"}",
+            // Security review I-09: nothing may follow the object, as the Vault writer and the caches require.
+            "{\"Name\":\"item\",\"SecretString\":\"x\"} {}", "{\"Name\":\"item\",\"SecretString\":\"x\"}x"})
     void aResponseThatIsntSecretsManagersJson_IsRefused(String body) {
         aws.rawBody = body.getBytes(StandardCharsets.UTF_8);
         try (var writer = createWriter("item")) {

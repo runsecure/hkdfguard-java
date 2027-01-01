@@ -25,6 +25,11 @@ public class ConfigurationItemReaderImpl implements ConfigurationItemReader {
     private static final Charset UTF_32BE = Charset.forName("UTF-32BE");
     private static final Charset UTF_32LE = Charset.forName("UTF-32LE");
 
+    /** The longest stream {@link #readKeys(InputStream, Charset)} reads: 16 MiB. */
+    public static final int MAX_STREAM_LENGTH = 16 * 1024 * 1024;
+
+    private static final int INITIAL_BUFFER_LENGTH = 8 * 1024;
+
     private final ConfigurationItemTokenBase token;
     private volatile List<String> keys = List.of();
 
@@ -42,19 +47,17 @@ public class ConfigurationItemReaderImpl implements ConfigurationItemReader {
     }
 
     /**
-     * {@inheritDoc}
+     * {@inheritDoc} At most {@link #MAX_STREAM_LENGTH} bytes are read, into arrays of this reader's
+     * own that are zeroed afterwards - unlike InputStream.readAllBytes, which has no limit and
+     * leaves copies of its own.
      *
-     * @throws NullPointerException stream is null
+     * @throws NullPointerException     stream is null
+     * @throws IllegalArgumentException the stream holds more than {@link #MAX_STREAM_LENGTH} bytes
      */
     @Override
     public List<String> readKeys(InputStream stream, Charset encoding) {
         Objects.requireNonNull(stream, "stream");
-        byte[] bytes;
-        try {
-            bytes = stream.readAllBytes();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        var bytes = readBounded(stream);
 
         char[] chars = null;
         try {
@@ -87,6 +90,35 @@ public class ConfigurationItemReaderImpl implements ConfigurationItemReader {
         } finally {
             Text.zero(bytes);
             Text.zero(chars);
+        }
+    }
+
+    // The whole stream, up to MAX_STREAM_LENGTH, in an array of its exact length; every larger
+    // array it passed through is zeroed.
+    private static byte[] readBounded(InputStream stream) {
+        var buffer = new byte[INITIAL_BUFFER_LENGTH];
+        var length = 0;
+        try {
+            while (true) {
+                if (length == buffer.length) {
+                    if (buffer.length > MAX_STREAM_LENGTH)
+                        throw new IllegalArgumentException("The stream holds more than " + MAX_STREAM_LENGTH + " bytes.");
+                    var larger = java.util.Arrays.copyOf(buffer, Math.min(buffer.length * 2, MAX_STREAM_LENGTH + 1));
+                    Text.zero(buffer);
+                    buffer = larger;
+                }
+                var read = stream.read(buffer, length, buffer.length - length);
+                if (read < 0)
+                    break;
+                length += read;
+            }
+            if (length > MAX_STREAM_LENGTH)
+                throw new IllegalArgumentException("The stream holds more than " + MAX_STREAM_LENGTH + " bytes.");
+            return java.util.Arrays.copyOf(buffer, length);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            Text.zero(buffer);
         }
     }
 

@@ -104,6 +104,22 @@ class VaultReplicationTest {
         assertEquals(List.of(encode("v1:c:1:0:")), copy.snapshot());
     }
 
+    // A state is replayed on every later request: one that isn't a state - here one java.net.http
+    // won't send - would fail them all before they went out, and never be replaced.
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"not base64!", "line\u0001break", "djE6Yzox"})
+    void theCache_IgnoresWhatIsntAState(String state) {
+        var cache = new VaultReplication.StateCache(List.of());
+        cache.record(HttpHeaders.of(Map.of("X-Vault-Index", List.of(encode("v1:c:1:0:"))), (a, b) -> true));
+
+        cache.record(HttpHeaders.of(Map.of("X-Vault-Index", List.of(state)), (a, b) -> true));
+
+        assertEquals(List.of(encode("v1:c:1:0:")), cache.snapshot());
+        var builder = HttpRequest.newBuilder(URI.create("http://localhost/"));
+        for (var kept : cache.snapshot())
+            builder.header("X-Vault-Index", kept);
+    }
+
     private static String encode(String s) {
         return Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.UTF_8));
     }

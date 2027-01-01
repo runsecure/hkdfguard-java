@@ -1,6 +1,10 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -42,8 +46,11 @@ import org.slf4j.LoggerFactory;
  * becomes a String. Request and response bodies are held in arrays that are zeroed after use; what a
  * generated model holds, though, is ordinary Strings.
  * <p>
- * Defaults are stricter than vault-client-go's: Vault's address must be https except on loopback,
- * and redirects - which would carry the token wherever they point - fail with
+ * Defaults are stricter than vault-client-go's: Vault's address must be https (http is an option, on
+ * a loopback IP address with {@link VaultClientOptions#allowLoopbackHttp()} or anywhere with
+ * {@link VaultClientOptions#allowUnencryptedHttp()}), a typed method's path parameter or mount path
+ * can't hold a "." or ".." segment, a response is read into at most {@link JsonValue#MAX_VALUES} JSON
+ * values, and redirects - which would carry the token wherever they point - fail with
  * {@link VaultRedirectException} unless {@link VaultClientOptions#followRedirects()} is set.
  * Failures are retried as vault-client-go retries them ({@link VaultRetryOptions}).
  * <p>
@@ -71,8 +78,26 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     // A token lookup answers with the token itself as data.id - one the caller already holds (its
     // own, or the one it sent). Left out unread, so it never becomes a String; the token auth method
     // is always mounted at auth/token.
-    private static final java.util.Set<String> TOKEN_LOOKUP_PATHS = java.util.Set.of("/v1/auth/token/lookup", "/v1/auth/token/lookup-self");
+    private static final java.util.Set<String> TOKEN_LOOKUP_SUFFIXES = java.util.Set.of("/auth/token/lookup", "/auth/token/lookup-self");
     private static final java.util.Set<String> TOKEN_LOOKUP_OMITTED = java.util.Set.of("id");
+
+    /**
+     * Whether a request to path is a token lookup, however the path is written: with a namespace
+     * before auth/ (/v1/team-a/auth/token/lookup-self), or with '/'s after it, as Vault accepts
+     * both. Matched by how the path ends, since a namespace can't be told from any other prefix; so
+     * the {@code id} member is also left out of data read from any other path that ends the same
+     * way - a KV version 1 secret stored at .../auth/token/lookup, say.
+     */
+    static boolean isTokenLookup(String path) {
+        var end = path.length();
+        while (end > 0 && path.charAt(end - 1) == '/')
+            end--;
+        for (var suffix : TOKEN_LOOKUP_SUFFIXES) {
+            if (end >= suffix.length() && path.startsWith("/v1/") && path.regionMatches(end - suffix.length(), suffix, 0, suffix.length()))
+                return true;
+        }
+        return false;
+    }
 
     /**
      * The largest response body read, in bytes: 32 MiB, Vault's own default limit on a request. A
@@ -85,6 +110,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     private final Logger logger;
     private final HttpClient http;
     private final boolean ownsHttp;
+    private final boolean isCopy;
     private final AtomicBoolean closed;
     private final String baseAddress;
     private final VaultRetryOptions.RetryPolicy checkRetry;
@@ -119,8 +145,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * @param logger         where retries and followed redirects are logged (paths only, never a
      *                       query); null for the class's own SLF4J logger
      * @throws NullPointerException     tokenProtector is null
-     * @throws IllegalArgumentException the address isn't https (or http on loopback, or with
-     *                                  allowUnencryptedHttp), or holds credentials, a query or a
+     * @throws IllegalArgumentException the address isn't https (or http allowed by allowLoopbackHttp
+     *                                  or allowUnencryptedHttp), or holds credentials, a query or a
      *                                  fragment; a redirect origin isn't an https (or permitted http)
      *                                  origin; the namespace can't be sent; the request timeout or a
      *                                  retry wait is negative; the HttpClient follows redirects, or is
@@ -139,7 +165,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             checkRedirectOrigin(origin, options);
         var ns = options.namespace();
         if (ns != null && !ns.isEmpty() && !isValidNamespace(ns))
-            throw new IllegalArgumentException("The namespace '" + ns + "' contains non-printable characters.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(ns) + "' contains non-printable characters.");
         var supplied = options.httpClient();
         if (supplied != null && VaultHttp.followsRedirects(supplied))
             throw new IllegalArgumentException("The HttpClient follows redirects, which would send the Vault token wherever they point. "
@@ -149,6 +175,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         this.options = options;
         this.logger = logger != null ? logger : LoggerFactory.getLogger(VaultClient.class);
         this.ownsHttp = supplied == null;
+        this.isCopy = false;
         this.closed = new AtomicBoolean();
         var retry = options.retry();
         this.checkRetry = retry.checkRetry() != null ? retry.checkRetry() : VaultRetryOptions::defaultRetryPolicy;
@@ -164,6 +191,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         logger = original.logger;
         http = original.http;
         ownsHttp = false;
+        isCopy = true;
         closed = original.closed;
         baseAddress = original.baseAddress;
         checkRetry = original.checkRetry;
@@ -187,23 +215,38 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     }
 
     /**
-     * Releases the client's connections by closing its own HttpClient, which waits for requests in
-     * flight; a supplied HttpClient is left open. A copy's close does nothing. A request started
-     * afterwards fails with IllegalStateException.
+     * Closes the client: a request started afterwards, through it or any of its copies, fails with
+     * IllegalStateException. Its own HttpClient is shut down, waiting up to
+     * {@link #CLOSE_TIMEOUT} for requests in flight and then cancelling them; an HttpClient the
+     * options supplied is left open, since its owner closes it. A copy's close does nothing: the
+     * client it was copied from owns the connections.
      */
     @Override
     public void close() {
-        if (!ownsHttp)
+        if (isCopy)
             return;
         closed.set(true);
-        http.close();
+        if (!ownsHttp)
+            return;
+        http.shutdown();
+        try {
+            if (!http.awaitTermination(CLOSE_TIMEOUT))
+                http.shutdownNow();
+        } catch (InterruptedException e) {
+            http.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
+
+    /** How long {@link #close} waits for requests in flight before cancelling them. */
+    public static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
 
     /**
      * token, protected by the client's token protector: for {@link #setToken(VaultTokenProvider)} or
      * {@link VaultRequestOptions#token()}. token is read-only, so it isn't cleared here: pass a
      * {@code CharBuffer.wrap(char[])} to keep the token out of String, and clear the array once this
-     * returns.
+     * returns. With a ring that retires keys, call {@link StaticVaultToken#keepCurrent} on the result, or
+     * it stops decrypting when the key it was protected under retires.
      *
      * @throws IllegalArgumentException token is empty, or isn't printable ASCII without spaces
      */
@@ -240,7 +283,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     public void setNamespace(String ns) {
         Objects.requireNonNull(ns, "ns");
         if (!ns.isEmpty() && !isValidNamespace(ns))
-            throw new IllegalArgumentException("The namespace '" + ns + "' contains non-printable characters.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(ns) + "' contains non-printable characters.");
         update(m -> m.withNamespace(ns.isEmpty() ? null : ns));
     }
 
@@ -391,8 +434,10 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(path, "path");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
+        // Checked here, so a path the client refuses throws, as for the other methods.
+        var v1Path = v1Path(path);
         return run(() -> {
-            var sent = sendCore("GET", v1Path(path), null, 0, query, modifiers, Long.MAX_VALUE, false);
+            var sent = sendCore("GET", v1Path, null, 0, query, modifiers, Long.MAX_VALUE, false);
             return new VaultRawResponse(sent.response().statusCode(), sent.response().headers(), sent.response().body());
         });
     }
@@ -423,7 +468,8 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(body, "body");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
-        return run(() -> send("POST", v1Path(path), body, body.length, query, modifiers, JsonValue::readJsonMap));
+        var v1Path = v1Path(path);
+        return run(() -> send("POST", v1Path, body, body.length, query, modifiers, JsonValue::readJsonMap));
     }
 
     /**
@@ -440,10 +486,12 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         Objects.requireNonNull(body, "body");
         var modifiers = this.modifiers.merge(options);
         var query = queryParameters(options);
+        // Checked before the stream is read, so a path the client refuses throws at once.
+        var v1Path = v1Path(path);
         return run(() -> {
             try (var buffer = new SecureBuffer()) {
                 buffer.readFrom(body);
-                return send("POST", v1Path(path), buffer.array(), buffer.length(), query, modifiers, JsonValue::readJsonMap);
+                return send("POST", v1Path, buffer.array(), buffer.length(), query, modifiers, JsonValue::readJsonMap);
             }
         });
     }
@@ -520,8 +568,85 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         return start == end ? defaultMountPath : mountPath.substring(start, end);
     }
 
-    /** value as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded as UTF-8, '/' included. */
+    /**
+     * {@link #mountPathOr} for a secrets engine, whose requests go to /v1/{mount path}/...: refused
+     * if any segment of the mount path is sys, auth or identity (see
+     * {@link VaultHttp#checkSecretsMountPath}), unless the request's options allow such a segment
+     * after the first ({@link VaultRequestOptions#allowReservedMountSegments()}). A mount path
+     * there would turn a method for one engine's secrets into a way to call Vault's own APIs - a KV
+     * read with the mount path "sys", or "admin/sys" in namespace admin, reads Vault's configuration.
+     *
+     * @throws IllegalArgumentException the mount path holds sys, auth or identity where it may not
+     */
+    static String secretsMountPathOr(VaultRequestOptions options, String defaultMountPath) {
+        var mountPath = mountPathOr(options, defaultMountPath);
+        VaultHttp.checkSecretsMountPath(mountPath, options != null && options.allowReservedMountSegments());
+        return mountPath;
+    }
+
+    /**
+     * {@link #escapePathSegment} for a parameter that goes straight after a secrets engine's mount
+     * path (a KV version 1 path): refused too if any segment of it is sys, auth or identity, unless
+     * options allow reserved mount segments ({@link VaultHttp#checkSecretPathAfterMount}).
+     *
+     * @throws IllegalArgumentException value is empty, or has a "." or ".." segment, or a
+     *                                  reserved segment where it may not
+     */
+    static String escapeSecretPath(String value, VaultRequestOptions options) {
+        VaultHttp.checkSecretPathAfterMount(value, options != null && options.allowReservedMountSegments());
+        return escapePathSegment(value);
+    }
+
+    /**
+     * {@link #escapeSecretPath}, but "" is allowed: for the folder a list operation lists.
+     *
+     * @throws IllegalArgumentException value has a "." or ".." segment, or a reserved segment
+     *                                  where it may not
+     */
+    static String escapeSecretPathOrEmpty(String value, VaultRequestOptions options) {
+        VaultHttp.checkSecretPathAfterMount(value, options != null && options.allowReservedMountSegments());
+        return escapePathSegmentOrEmpty(value);
+    }
+
+    /**
+     * value as one path segment: everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded
+     * as UTF-8, '/' included. Refused if value is empty: the request would go to the path one level
+     * up, which is another endpoint (a key's name left empty turns reading that key into listing
+     * every key). Refused too if value, read as a '/'-separated path (as a mount path is), has
+     * a "." or ".." segment: '.' isn't encoded, and a server or proxy that resolves dot segments -
+     * some do so even after decoding %2F - would send the request to another path than the one named.
+     *
+     * @throws IllegalArgumentException value is empty, or has a "." or ".." segment
+     */
     static String escapePathSegment(String value) {
+        if (value.isEmpty())
+            throw new IllegalArgumentException("A path parameter is empty, which would send the request to another path than the one meant.");
+        return escapePathSegmentOrEmpty(value);
+    }
+
+    /**
+     * {@link #escapePathSegment}, but "" is allowed: for the folder a list operation lists, where
+     * "" is the engine's root.
+     *
+     * @throws IllegalArgumentException value has a "." or ".." segment
+     */
+    static String escapePathSegmentOrEmpty(String value) {
+        var start = 0;
+        while (true) {
+            var end = value.indexOf('/', start);
+            var length = (end < 0 ? value.length() : end) - start;
+            if ((length == 1 || length == 2) && value.charAt(start) == '.' && value.charAt(start + length - 1) == '.')
+                throw new IllegalArgumentException("The path parameter " + VaultResponseException.quote(value, 256)
+                        + " has a \".\" or \"..\" segment, which could lead the request to another path.");
+            if (end < 0)
+                break;
+            start = end + 1;
+        }
+        return escape(value);
+    }
+
+    // value with everything but A-Z, a-z, 0-9, '-', '_', '.' and '~' percent-encoded as UTF-8.
+    private static String escape(String value) {
         var bytes = value.getBytes(StandardCharsets.UTF_8);
         var escaped = new StringBuilder(bytes.length);
         for (var b : bytes) {
@@ -601,6 +726,9 @@ public final class VaultClient implements VaultApis, AutoCloseable {
      * @throws IllegalArgumentException path holds a "." or ".." segment, '?', '#', '%', '\', a
      *                                  space or a control character
      */
+    // ASCII characters java.net.URI refuses in a path.
+    private static final String NOT_IN_A_URL = "\"<>[]^`{|}";
+
     static String v1Path(String path) {
         checkGenericPath(path);
         if (path.startsWith("/v1/"))
@@ -613,14 +741,19 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     }
 
     // A path sent as given must name what it says: no segment that walks elsewhere, nothing that
-    // starts a query or fragment, no encoding that could hide either.
+    // starts a query or fragment, no encoding that could hide either. Nor anything a URL can't hold
+    // unescaped, so the request fails here, at once, and not later with a message quoting the URL.
     private static void checkGenericPath(String path) {
         for (var i = 0; i < path.length(); i++) {
             var c = path.charAt(i);
-            if (c == '?' || c == '#' || c == '%' || c == '\\' || c <= ' ' || c == 0x7F)
+            // Formatting characters too - bidirectional overrides, zero-width characters - which
+            // would make the path read differently in a message or a log than it is.
+            var spaceOrControl = c <= ' ' || c == 0x7F || Character.isSpaceChar(c) || Character.isISOControl(c)
+                    || Character.getType(c) == Character.FORMAT;
+            if (c == '?' || c == '#' || c == '%' || c == '\\' || spaceOrControl || NOT_IN_A_URL.indexOf(c) >= 0)
                 throw new IllegalArgumentException("The Vault path '" + VaultResponseException.quote(path, 256)
-                        + "' holds '" + (c <= ' ' || c == 0x7F ? "a space or control character" : String.valueOf(c))
-                        + "', which would change what the request reaches.");
+                        + "' holds '" + (spaceOrControl ? "a space, control or formatting character" : String.valueOf(c))
+                        + "', which would change what the request reaches, or can't be sent unescaped.");
         }
         var start = 0;
         while (start <= path.length()) {
@@ -668,7 +801,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var timeout = options.requestTimeout();
         var hasDeadline = !timeout.isZero();
         var deadline = hasDeadline ? System.nanoTime() + VaultHttp.saturatedNanos(timeout) : Long.MAX_VALUE;
-        var timedOut = "Vault didn't answer " + method + " " + path + " within " + timeout + ".";
+        var timedOut = "Vault didn't answer " + method + " '" + VaultResponseException.quote(path, 256) + "' within " + timeout + ".";
 
         var sent = sendCore(method, path, body, bodyLength, query, modifiers, deadline, hasDeadline);
         var response = sent.response();
@@ -676,9 +809,11 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             var expired = new AtomicBoolean();
             var watchdog = hasDeadline ? VaultHttp.watchDeadline(deadline, stream, expired) : null;
             try {
-                if (!content.readFrom(stream, MAX_RESPONSE_LENGTH))
-                    throw new VaultRequestException("Vault's response to " + method + " " + path + " is over " + MAX_RESPONSE_LENGTH
-                            + " bytes, so it wasn't read.", response.statusCode());
+                if (!content.readFrom(stream, MAX_RESPONSE_LENGTH)) {
+                    // The client's own words, nothing Vault sent: logged as they are.
+                    var tooLong = "Vault's response to " + method + " '" + VaultResponseException.quote(path, 256) + "' is over " + MAX_RESPONSE_LENGTH + " bytes, so it wasn't read.";
+                    throw new VaultRequestException(tooLong, tooLong, response.statusCode());
+                }
             } catch (IOException e) {
                 if (expired.get())
                     throw new DeadlineExceeded(timedOut);
@@ -693,10 +828,10 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             // isn't Vault's answer: a failure, not a success with an empty or foreign body.
             var status = response.statusCode();
             if ((status < 200 || status > 299) && !path.equals(HEALTH_PATH))
-                throw VaultResponseException.create(status, content.array(), content.length(), sent.request().method(), sent.request().uri());
+                throw VaultResponseException.create(status, content.array(), content.length(), sent.request().method(), forException(sent.request().uri()));
 
             return VaultResponseReader.read(content.array(), content.length(), tokenProtector, reader,
-                    TOKEN_LOOKUP_PATHS.contains(path) ? TOKEN_LOOKUP_OMITTED : java.util.Set.of());
+                    isTokenLookup(path) ? TOKEN_LOOKUP_OMITTED : java.util.Set.of());
         }
     }
 
@@ -711,8 +846,15 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         if (closed.get())
             throw new IllegalStateException("This Vault client has been closed.");
 
-        var uri = URI.create(baseAddress + path + queryString(query));
-        var timedOut = "Vault didn't answer " + method + " " + path + " within " + options.requestTimeout() + ".";
+        URI uri;
+        try {
+            uri = URI.create(baseAddress + path + queryString(query));
+        } catch (IllegalArgumentException e) {
+            // Its message quotes the whole URL, query values included: neither it nor e is kept.
+            throw new IllegalArgumentException("The request to Vault path '" + VaultResponseException.quote(path, 256)
+                    + "' isn't a valid URL: a path segment or query parameter holds a character that can't be sent.");
+        }
+        var timedOut = "Vault didn't answer " + method + " '" + VaultResponseException.quote(path, 256) + "' within " + options.requestTimeout() + ".";
 
         var limiter = options.rateLimiter();
         if (limiter != null && !limiter.acquire(hasDeadline ? deadline - System.nanoTime() : Long.MAX_VALUE))
@@ -752,8 +894,14 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             }
 
             redirects--;
-            logger.atInfo().addKeyValue("hkdfguard.event_id", 2)
-                    .log("Vault redirected {} {} to {}; following it.", method, path, withoutQuery(target));
+            // Paths, which can name secrets, only while sensitive logging is on; else the method
+            // and where the redirect goes.
+            if (HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+                logger.atInfo().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 2).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "FollowingRedirect")
+                        .log("Vault redirected {} '{}' to {}; following it.", method, VaultResponseException.quote(path, 256), withoutQuery(target));
+            else
+                logger.atInfo().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 2).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "FollowingRedirect")
+                        .log("Vault redirected {} to {}; following it.", method, origin(target));
             VaultHttp.closeQuietly(response.body());
             uri = target;
         }
@@ -774,22 +922,22 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             location = null;
         }
         if (location == null)
-            throw new VaultRedirectException(status, "could not read the redirect location", null, request.method(), from);
+            throw new VaultRedirectException(status, "could not read the redirect location", null, request.method(), forException(from));
 
         if (!options.followRedirects())
-            throw new VaultRedirectException(status, "redirects are disabled", location, request.method(), from);
+            throw new VaultRedirectException(status, "redirects are disabled", forException(location), request.method(), forException(from));
         if (redirects <= 0)
-            throw new VaultRedirectException(status, "at most one redirect is allowed", location, request.method(), from);
+            throw new VaultRedirectException(status, "at most one redirect is allowed", forException(location), request.method(), forException(from));
 
         var scheme = location.getScheme() == null ? "" : location.getScheme().toLowerCase(Locale.ROOT);
         if (from.getScheme().equalsIgnoreCase("https") && !scheme.equals("https"))
-            throw new VaultRedirectException(status, "the redirect would cause a protocol downgrade", location, request.method(), from);
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(location.getHost()) || options.allowUnencryptedHttp())))
-            throw new VaultRedirectException(status, "the redirect would send the token over unencrypted http", location, request.method(), from);
+            throw new VaultRedirectException(status, "the redirect would cause a protocol downgrade", forException(location), request.method(), forException(from));
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(location.getHost(), options)))
+            throw new VaultRedirectException(status, "the redirect would send the token over unencrypted http", forException(location), request.method(), forException(from));
         var target = location;
         if (!sameOrigin(from, location) && options.redirectOrigins().stream().noneMatch(origin -> sameOrigin(origin, target)))
             throw new VaultRedirectException(status, "the redirect would send the token to another origin, which redirectOrigins doesn't list",
-                    location, request.method(), from);
+                    forException(location), request.method(), forException(from));
 
         return location;
     }
@@ -812,10 +960,15 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     private static void checkRedirectOrigin(URI origin, VaultClientOptions options) {
         var scheme = origin.getScheme() == null ? "" : origin.getScheme().toLowerCase(Locale.ROOT);
         if (!origin.isAbsolute() || origin.isOpaque() || origin.getHost() == null || origin.getRawUserInfo() != null)
-            throw new IllegalArgumentException("The redirect origin '" + origin + "' isn't scheme://host[:port], e.g. https://vault-2.example.com:8200.");
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(origin.getHost()) || options.allowUnencryptedHttp())))
-            throw new IllegalArgumentException("The redirect origin '" + origin + "' must be https; http is allowed only on a loopback address, or with"
-                    + " allowUnencryptedHttp, since a redirect carries the token.");
+            throw new IllegalArgumentException("The redirect origin " + VaultHttp.shown(origin) + " isn't scheme://host[:port], e.g. https://vault-2.example.com:8200.");
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(origin.getHost(), options)))
+            throw new IllegalArgumentException("The redirect origin " + VaultHttp.shown(origin) + " must be https; http is allowed only with allowLoopbackHttp on"
+                    + " a loopback IP address, or with allowUnencryptedHttp, since a redirect carries the token.");
+    }
+
+    // Whether the options allow plain http to host: anywhere, or on a loopback IP literal.
+    private static boolean httpAllowed(String host, VaultClientOptions options) {
+        return options.allowUnencryptedHttp() || (options.allowLoopbackHttp() && VaultHttp.isLoopback(host));
     }
 
     // One request, sent until it succeeds, fails in a way not worth retrying, or runs out of retries.
@@ -823,6 +976,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             List<String> states, String protectedToken, long deadline, boolean hasDeadline, String timedOut)
             throws IOException, InterruptedException {
         var retry = options.retry();
+        var replayable = retry.replayWrites() && !isSingleUse(path);
         for (var attempt = 0; ; attempt++) {
             var builder = createRequest(method, uri, body, bodyLength, modifiers, states, deadline, hasDeadline, timedOut);
             for (var callback : modifiers.requestCallbacks())
@@ -839,12 +993,13 @@ public final class VaultClient implements VaultApis, AutoCloseable {
                 // A send that was interrupted fails as an IOException, the interrupt status set.
                 if (Thread.currentThread().isInterrupted())
                     throw new InterruptedException();
-                if (attempt >= retry.retryMax() || !mayResend(method, e) || !checkRetry.shouldRetry(0, e))
+                if (attempt >= retry.retryMax() || !(replayable || mayResend(method, e)) || !checkRetry.shouldRetry(0, e))
                     throw e;
                 failure = e;
             }
 
-            if (failure == null && (attempt >= retry.retryMax() || !checkRetry.shouldRetry(response.statusCode(), null)))
+            if (failure == null && (attempt >= retry.retryMax() || !(replayable || mayResend(method, response.statusCode()))
+                    || !checkRetry.shouldRetry(response.statusCode(), null)))
                 return new Sent(described, response);
 
             var status = response == null ? 0 : response.statusCode();
@@ -856,10 +1011,30 @@ public final class VaultClient implements VaultApis, AutoCloseable {
             if (hasDeadline && VaultHttp.saturatedNanos(delay) >= deadline - System.nanoTime())
                 throw new DeadlineExceeded(timedOut);
 
-            logger.atWarn().addKeyValue("hkdfguard.event_id", 1).log("Vault request {} {} failed ({}); retry {} of {} in {}.", method, path,
-                    failure != null ? failure.toString() : status + VaultHttp.reasonPhrase(status), attempt + 1, retry.retryMax(), delay);
+            var sensitive = HkdfGuardTelemetry.isAnySensitiveLoggingEnabled();
+            var reason = failure == null ? status + VaultHttp.reasonPhrase(status)
+                    // A transport failure's message can name hosts, addresses and proxies: only
+                    // with sensitive logging on, as for every other logged exception.
+                    // Vault's own text, in any exception, never: withoutRemoteErrorText.
+                    : sensitive ? shownWithSensitiveLogging(failure) : RedactedException.describe(failure);
+            // The path, which can name a secret, only while sensitive logging is on.
+            if (sensitive)
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 1).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "Retrying")
+                        .log("Vault request {} '{}' failed ({}); retry {} of {} in {}.", method, VaultResponseException.quote(path, 256),
+                        reason, attempt + 1, retry.retryMax(), delay);
+            else
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 1).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "Retrying")
+                        .log("Vault request {} failed ({}); retry {} of {} in {}.", method,
+                        reason, attempt + 1, retry.retryMax(), delay);
             Thread.sleep(delay);
         }
+    }
+
+    // failure as the retry warning shows it while sensitive logging is on: "type: message", with any
+    // text Vault sent left out.
+    private static String shownWithSensitiveLogging(Throwable failure) {
+        var shown = RedactedException.withoutRemoteErrorText(failure);
+        return shown == failure ? failure.toString() : shown.getMessage();
     }
 
     // Whether a request that failed with e may be sent again. GET, HEAD, DELETE and LIST change
@@ -867,10 +1042,31 @@ public final class VaultClient implements VaultApis, AutoCloseable {
     // a token created, a secret written - before the connection failed, so it is sent again only
     // when it certainly never left: the connection was refused or never made.
     static boolean mayResend(String method, IOException e) {
+        return !isWrite(method) || e instanceof java.net.ConnectException || e instanceof java.net.http.HttpConnectTimeoutException;
+    }
+
+    // Whether a request answered statusCode may be sent again: a write only on an answer that means
+    // Vault turned it away before acting on it - a replication state it hadn't reached yet, or a rate
+    // limit. After a 5xx, a proxy's 502 or 503 among them, it may have been made.
+    static boolean mayResend(String method, int statusCode) {
+        return !isWrite(method) || statusCode == 412 || statusCode == 429;
+    }
+
+    private static boolean isWrite(String method) {
         return switch (method) {
-            case "GET", "HEAD", "DELETE", "LIST" -> true;
-            default -> e instanceof java.net.ConnectException || e instanceof java.net.http.HttpConnectTimeoutException;
+            case "GET", "HEAD", "DELETE", "LIST" -> false;
+            default -> true;
         };
+    }
+
+    // Whether path (under /v1/) uses up the token it is sent with - sys/wrapping/unwrap or rewrap - as
+    // Vault reads it: percent-decoded, with empty segments ignored, under any namespace given in it.
+    static boolean isSingleUse(String path) {
+        var decoded = java.net.URLDecoder.decode(path.replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8);
+        var segments = java.util.Arrays.stream(decoded.split("/")).filter(s -> !s.isEmpty()).toList();
+        var count = segments.size();
+        return count >= 4 && segments.getFirst().equals("v1") && segments.get(count - 3).equals("sys") && segments.get(count - 2).equals("wrapping")
+                && (segments.getLast().equals("unwrap") || segments.getLast().equals("rewrap"));
     }
 
     // Sends the request with the token, if any, in its header (VaultHttp.withToken).
@@ -941,7 +1137,7 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         for (var parameter : sorted) {
             if (result.length() > 1)
                 result.append('&');
-            result.append(escapePathSegment(parameter.getKey())).append('=').append(escapePathSegment(parameter.getValue()));
+            result.append(escape(parameter.getKey())).append('=').append(escape(parameter.getValue()));
         }
         return result.toString();
     }
@@ -953,21 +1149,78 @@ public final class VaultClient implements VaultApis, AutoCloseable {
         var address = options.address();
         var scheme = address.getScheme() == null ? "" : address.getScheme().toLowerCase(Locale.ROOT);
         if (scheme.equals("unix"))
-            throw new IllegalArgumentException("Vault's address '" + address + "' is a unix socket, which java.net.http can't connect to: "
-                    + "reach Vault (or its agent) over https, or http on loopback.");
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " is a unix socket, which java.net.http can't connect to: "
+                    + "reach Vault (or its agent) over https, or http on loopback with allowLoopbackHttp.");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
-        if (!scheme.equals("https") && !(scheme.equals("http") && (VaultHttp.isLoopback(address.getHost()) || options.allowUnencryptedHttp())))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only on a loopback address "
-                    + "(a local Vault Agent or dev server), or with allowUnencryptedHttp, since every request carries a token.");
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " isn't absolute, e.g. https://vault.example.com:8200.");
+        if (!scheme.equals("https") && !(scheme.equals("http") && httpAllowed(address.getHost(), options)))
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " must be https; http is allowed only with allowLoopbackHttp "
+                    + "on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), or with allowUnencryptedHttp, "
+                    + "since every request carries a token.");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
+            throw new IllegalArgumentException("Vault's address " + VaultHttp.shown(address) + " must not hold credentials, a query or a fragment.");
 
         return scheme + "://" + address.getRawAuthority() + VaultHttp.trimTrailingSlashes(address.getRawPath());
     }
 
+    // The query parameters whose values say nothing but which page or version was asked for.
+    private static final java.util.Set<String> SHOWN_QUERY_VALUES = java.util.Set.of("list", "version");
+
+    /**
+     * uri as an exception may carry it: the value of every query parameter but "list" and "version"
+     * replaced by "REDACTED". A query can hold a credential - an OIDC callback's code and state do -
+     * and an exception is logged, and travels, further than a request does. Null for null.
+     */
+    static URI forException(URI uri) {
+        if (uri != null && uri.getRawUserInfo() != null)
+            uri = withoutUserInfo(uri);
+        var query = uri == null ? null : uri.getRawQuery();
+        if (query == null || query.isEmpty())
+            return uri;
+
+        var shown = new StringBuilder();
+        for (var parameter : query.split("&", -1)) {
+            if (!shown.isEmpty())
+                shown.append('&');
+            var equals = parameter.indexOf('=');
+            var name = equals < 0 ? parameter : parameter.substring(0, equals);
+            shown.append(name);
+            if (equals >= 0)
+                shown.append('=').append(SHOWN_QUERY_VALUES.contains(name) ? parameter.substring(equals + 1) : "REDACTED");
+        }
+        var text = uri.toString();
+        var start = text.indexOf('?');
+        var fragment = text.indexOf('#', start);
+        try {
+            return URI.create(text.substring(0, start + 1) + shown + (fragment < 0 ? "" : text.substring(fragment)));
+        } catch (IllegalArgumentException e) {
+            // Not a URI once rewritten (it was one before): show no query at all.
+            return URI.create(text.substring(0, start));
+        }
+    }
+
+    // uri's authority without its user info, which a redirect's Location can hold: a password there
+    // must not reach a log or an exception.
+    private static String hostAndPort(URI uri) {
+        var authority = uri.getRawAuthority();
+        return authority == null ? "" : authority.substring(authority.lastIndexOf('@') + 1);
+    }
+
+    // uri, which has user info, without it.
+    private static URI withoutUserInfo(URI uri) {
+        var text = uri.toString();
+        var authority = uri.getRawAuthority();
+        var start = text.indexOf("//") + 2;
+        return URI.create(text.substring(0, start) + hostAndPort(uri) + text.substring(start + authority.length()));
+    }
+
+    // uri's scheme, host and port: where it goes, without the path.
+    private static String origin(URI uri) {
+        return uri.getScheme() + "://" + hostAndPort(uri);
+    }
+
     private static String withoutQuery(URI uri) {
-        return uri.getScheme() + "://" + uri.getRawAuthority() + (uri.getRawPath() == null ? "" : uri.getRawPath());
+        return uri.getScheme() + "://" + hostAndPort(uri) + (uri.getRawPath() == null ? "" : uri.getRawPath());
     }
 
     private static CancellationException cancelled() {

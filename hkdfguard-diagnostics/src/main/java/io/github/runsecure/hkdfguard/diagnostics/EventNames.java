@@ -15,13 +15,6 @@ public final class EventNames {
      */
     public static final String ENCRYPTION_BUDGET_WARNING = "hkdfguard.encryption_budget_warning";
 
-    /**
-     * Raised on the background-refresh span whose failure reached the configured consecutive-
-     * failure limit: the provider has closed its sessions (zeroing the DEK) and suspended
-     * encrypt/decrypt until a refresh succeeds. Carries {@link AttributeNames#CONSECUTIVE_FAILURES}.
-     */
-    public static final String KEY_ACCESS_SUSPENDED = "hkdfguard.key_access_suspended";
-
     private EventNames() {
     }
 }

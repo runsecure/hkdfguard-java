@@ -18,4 +18,9 @@ public class AuthenticationTagMismatchException extends CryptographicException {
     public AuthenticationTagMismatchException(Throwable cause) {
         super("The computed authentication tag did not match the input authentication tag.", cause);
     }
+
+    /** With a message saying what the mismatch may mean, such as the key's algorithm. */
+    public AuthenticationTagMismatchException(String message, Throwable cause) {
+        super(message, cause);
+    }
 }

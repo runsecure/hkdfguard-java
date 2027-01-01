@@ -47,7 +47,7 @@ class HashiCorpVaultIntegrationTest {
         var token = StaticVaultToken.protect(protector, HashiCorpVaultTestEnvironment.token());
         client = trustingTheConfiguredCa();
         cache = new HashiCorpVaultSecretCacheImpl(HashiCorpVaultTestEnvironment.address(), token, protector, ring,
-                HashiCorpVaultSecretCacheOptions.builder().httpClient(client).build(), null);
+                HashiCorpVaultSecretCacheOptions.builder().allowLoopbackHttp(true).httpClient(client).build(), null);
     }
 
     @AfterEach

@@ -26,6 +26,7 @@ public abstract class VaultConnectionOptions {
     private final Duration retryDelay;
     private final HttpClient httpClient;
     private final boolean allowRedirects;
+    private final boolean allowLoopbackHttp;
     private final VaultTlsOptions tls;
 
     /** Takes the connection values from {@code builder}. */
@@ -36,6 +37,7 @@ public abstract class VaultConnectionOptions {
         retryDelay = builder.retryDelay;
         httpClient = builder.httpClient;
         allowRedirects = builder.allowRedirects;
+        allowLoopbackHttp = builder.allowLoopbackHttp;
         tls = builder.tls;
     }
 
@@ -48,6 +50,7 @@ public abstract class VaultConnectionOptions {
                 .retryDelay(retryDelay)
                 .httpClient(httpClient)
                 .allowRedirects(allowRedirects)
+                .allowLoopbackHttp(allowLoopbackHttp)
                 .tls(tls);
     }
 
@@ -114,6 +117,18 @@ public abstract class VaultConnectionOptions {
     }
 
     /**
+     * Accepts an http address on a loopback IP address - 127.0.0.1 or [::1], say: a local Vault Agent
+     * or dev server. Default false, so the address must be https: over http the token and every
+     * secret or key are readable by whatever else can listen on, or capture, the machine's loopback
+     * interface, and nothing shows that the listening process is Vault. A name is never accepted,
+     * "localhost" included: what it resolves to is decided by the hosts file and resolver when the
+     * connection is made. http anywhere else is always refused.
+     */
+    public boolean allowLoopbackHttp() {
+        return allowLoopbackHttp;
+    }
+
+    /**
      * Which CA certificates Vault's certificate must chain to, and which client certificate the
      * Vault client's own HttpClient presents to a Vault requiring mutual TLS (see
      * {@link VaultTlsOptions}). Read when that client is created. Null (the default) for the JDK's
@@ -136,6 +151,7 @@ public abstract class VaultConnectionOptions {
         private Duration retryDelay = Duration.ofMillis(200);
         private HttpClient httpClient;
         private boolean allowRedirects;
+        private boolean allowLoopbackHttp;
         private VaultTlsOptions tls;
 
         /** A builder holding the defaults. */
@@ -186,6 +202,12 @@ public abstract class VaultConnectionOptions {
         /** See {@link VaultConnectionOptions#allowRedirects()}. */
         public B allowRedirects(boolean allowRedirects) {
             this.allowRedirects = allowRedirects;
+            return self();
+        }
+
+        /** See {@link VaultConnectionOptions#allowLoopbackHttp()}. */
+        public B allowLoopbackHttp(boolean allowLoopbackHttp) {
+            this.allowLoopbackHttp = allowLoopbackHttp;
             return self();
         }
 

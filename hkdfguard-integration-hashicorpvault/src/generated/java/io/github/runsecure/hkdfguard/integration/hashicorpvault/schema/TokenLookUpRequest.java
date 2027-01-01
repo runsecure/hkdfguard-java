@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#tokenLookUpAsync}. */
 public final class TokenLookUpRequest implements VaultModel {
-    private String token;
+    private char[] token;
 
     /** An empty model: set what it should hold. */
     public TokenLookUpRequest() {
@@ -18,20 +18,35 @@ public final class TokenLookUpRequest implements VaultModel {
     /**
      * Token to lookup
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getToken() {
+    public char[] getToken() {
         return token;
     }
 
     /**
      * Token to lookup
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public TokenLookUpRequest setToken(char[] value) {
+        this.token = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setToken(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public TokenLookUpRequest setToken(String value) {
-        this.token = value;
+        this.token = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -54,7 +69,7 @@ public final class TokenLookUpRequest implements VaultModel {
     public static TokenLookUpRequest fromJson(JsonValue json) {
         json.requireObject("TokenLookUpRequest");
         var model = new TokenLookUpRequest();
-        model.token = json.member("token").readString();
+        model.token = json.member("token").readChars();
         return model;
     }
 }

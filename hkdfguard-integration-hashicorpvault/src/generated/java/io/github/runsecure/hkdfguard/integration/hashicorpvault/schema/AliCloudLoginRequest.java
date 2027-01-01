@@ -9,7 +9,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#aliCloudLoginAsync}. */
 public final class AliCloudLoginRequest implements VaultModel {
-    private String identityRequestHeaders;
+    private char[] identityRequestHeaders;
     private String identityRequestUrl;
     private String role;
 
@@ -20,20 +20,35 @@ public final class AliCloudLoginRequest implements VaultModel {
     /**
      * The request headers. This must include the headers over which AliCloud has included a signature.
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getIdentityRequestHeaders() {
+    public char[] getIdentityRequestHeaders() {
         return identityRequestHeaders;
     }
 
     /**
      * The request headers. This must include the headers over which AliCloud has included a signature.
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AliCloudLoginRequest setIdentityRequestHeaders(char[] value) {
+        this.identityRequestHeaders = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setIdentityRequestHeaders(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AliCloudLoginRequest setIdentityRequestHeaders(String value) {
-        this.identityRequestHeaders = value;
+        this.identityRequestHeaders = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -102,7 +117,7 @@ public final class AliCloudLoginRequest implements VaultModel {
     public static AliCloudLoginRequest fromJson(JsonValue json) {
         json.requireObject("AliCloudLoginRequest");
         var model = new AliCloudLoginRequest();
-        model.identityRequestHeaders = json.member("identity_request_headers").readString();
+        model.identityRequestHeaders = json.member("identity_request_headers").readChars();
         model.identityRequestUrl = json.member("identity_request_url").readString();
         model.role = json.member("role").readString();
         return model;

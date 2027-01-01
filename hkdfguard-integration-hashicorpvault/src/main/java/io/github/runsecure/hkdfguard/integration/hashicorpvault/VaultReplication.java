@@ -108,14 +108,28 @@ public final class VaultReplication {
             this.states = states;
         }
 
-        /** Merges the state headers carry, if any, into those seen. */
+        /**
+         * Merges the state headers carry, if any, into those seen. A state that isn't one
+         * ({@link VaultReplicationState#parse}) is ignored: replayed on every later request, a value
+         * java.net.http refuses to send would fail each of them before it went out, and never be
+         * replaced. A state that parses is base64, so always one it sends.
+         */
         void record(HttpHeaders headers) {
             var state = headers.firstValue(INDEX_HEADER).orElse("");
-            if (state.isEmpty())
+            if (state.isEmpty() || !isReplicationState(state))
                 return;
 
             synchronized (this) {
                 states = mergeReplicationStates(states, state);
+            }
+        }
+
+        private static boolean isReplicationState(String state) {
+            try {
+                VaultReplicationState.parse(state);
+                return true;
+            } catch (IllegalArgumentException e) {
+                return false;
             }
         }
 

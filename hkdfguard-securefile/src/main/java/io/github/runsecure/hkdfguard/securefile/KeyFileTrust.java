@@ -5,20 +5,23 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Who, besides the operating system's administrators, {@link TrustedKeyFile} trusts to have
- * written a key file it reads. A key file and every folder above it must be owned by a trusted
- * principal, and no one else may write, replace, rename or re-permission any of them: whoever can
- * replace a key file - and can also wrap under the KEK, as anyone allowed to encrypt with a
- * network KMS key can - chooses the DEK new data is encrypted under.
+ Who, besides the operating system's administrators, {@link TrustedFile} trusts to have written a
+ * file it reads: a secrets file ({@code enc::v<n>::} values for FilePerSecretCacheImpl or
+ * JsonSecretsFileReadOnlyCacheImpl), a certificate, or a protected configuration file. The file and
+ * every folder above it must be owned by a trusted principal, and no one else may write, replace,
+ * rename or re-permission any of them: whoever can replace such a file chooses what the application
+ * reads.
+ * <p>
+ * <b>Not for key files.</b> Despite its name, this is never applied to a key file: only the native
+ * library reads one, on every open and refresh, with its own ownership, permission, directory and
+ * key file root checks (hkdfguard-dotnet docs/specs/native-integration-v1.md D13). No Java check
+ * runs beside it.
  * <p>
  * Always trusted: SYSTEM, Administrators and TrustedInstaller on Windows; root on Linux and
  * macOS. {@link #ADMINISTRATORS_ONLY} trusts no one else, which is the default. Add the account or
- * group your deployment writes key files as - never the account the application runs as, unless it
- * is a developer machine: an application that can rewrite its own key files can be made to roll
- * back to an older one.
- * <p>
- * {@link TrustedFile} holds secret files, certificates and any other file it reads to the same
- * rules, with the same trust.
+ * group your deployment writes these files as - never the account the application runs as, unless
+ * it is a developer machine: an application that can rewrite its own secrets files can be made to
+ * roll back to older ones.
  * <p>
  * Immutable: each {@code with...} method returns a copy with that list replaced.
  * <pre>{@code

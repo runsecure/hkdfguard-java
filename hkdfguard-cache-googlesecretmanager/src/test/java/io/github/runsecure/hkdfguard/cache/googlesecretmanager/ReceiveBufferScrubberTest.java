@@ -77,6 +77,47 @@ class ReceiveBufferScrubberTest {
     }
 
     @Test
+    void aStreamReportingMoreThanTheLimit_IsRefused_BeforeABufferIsAllocatedForIt() {
+        var stream = new RecordingStream(new byte[ReceiveBufferScrubber.MAX_MESSAGE_LENGTH + 1], true);
+
+        var e = assertThrows(StatusRuntimeException.class, () -> intercepted(ACCESS).parseResponse(stream));
+
+        assertEquals(Status.Code.RESOURCE_EXHAUSTED, e.getStatus().getCode());
+        assertTrue(stream.buffers.isEmpty());
+    }
+
+    @Test
+    void aStreamReportingExactlyTheLimit_IsRead() {
+        // One field of an unknown number, its value filling the rest of the message: parsed and dropped.
+        var message = new byte[ReceiveBufferScrubber.MAX_MESSAGE_LENGTH];
+        var valueLength = message.length - 5;
+        message[0] = (byte) 0x7A; // field 15, length-delimited
+        message[1] = (byte) (valueLength & 0x7F | 0x80);
+        message[2] = (byte) (valueLength >>> 7 & 0x7F | 0x80);
+        message[3] = (byte) (valueLength >>> 14 & 0x7F | 0x80);
+        message[4] = (byte) (valueLength >>> 21);
+        var stream = new RecordingStream(message, true);
+
+        intercepted(ACCESS).parseResponse(stream);
+
+        assertEquals(1, stream.buffers.size());
+        assertEquals(ReceiveBufferScrubber.MAX_MESSAGE_LENGTH, stream.buffers.get(0).length);
+    }
+
+    @Test
+    void aStreamNotReportingItsLength_IsRefusedOnceItPassesTheLimit_EveryBufferZeroed() {
+        var data = new byte[ReceiveBufferScrubber.MAX_MESSAGE_LENGTH + 1];
+        java.util.Arrays.fill(data, (byte) 7);
+        var stream = new RecordingStream(data, false);
+
+        var e = assertThrows(StatusRuntimeException.class, () -> intercepted(ACCESS).parseResponse(stream));
+
+        assertEquals(Status.Code.RESOURCE_EXHAUSTED, e.getStatus().getCode());
+        assertTrue(stream.buffers.stream().allMatch(b -> b.length <= ReceiveBufferScrubber.MAX_MESSAGE_LENGTH));
+        stream.buffers.forEach(ReceiveBufferScrubberTest::assertZeroed);
+    }
+
+    @Test
     void theParsedPayload_IsACopy_UntouchedByZeroingTheBuffer() {
         var expected = response(64);
         var parsed = intercepted(ACCESS).parseResponse(new RecordingStream(expected.toByteArray(), true));

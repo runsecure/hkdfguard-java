@@ -7,7 +7,7 @@
   <parent>
     <groupId>io.github.runsecure</groupId>
     <artifactId>hkdfguard-parent</artifactId>
-    <version>0.9.1</version>
+    <version>0.9.2</version>
   </parent>
 
   <artifactId>hkdfguard-spring-boot-starter</artifactId>
@@ -38,15 +38,26 @@
     </dependency>
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-cryptoprovider-aesgcm256</artifactId>
+      <artifactId>hkdfguard-cryptoprovider-managed</artifactId>
     </dependency>
-    <!-- Runtime only: the native wrapper needs Java 25, and this starter targets Java 21 like the
-         rest of the core. It is created by name, and only when its class loads, so a Java 21
-         application declares its own KeyWrapper bean instead. -->
+    <!-- Not hkdfguard-native at compile scope: it needs Java 25, and this starter targets Java 21
+         like the rest of the core. Its NativeCryptoProviderFactory is created by name when the
+         application adds it; without it the managed factory is used, which can't open key files.
+         The tests have it, so the lookup is tested against the real class and its constructor
+         (which loads no native library). -->
     <dependency>
       <groupId>io.github.runsecure</groupId>
-      <artifactId>hkdfguard-keywrapping-v1</artifactId>
-      <scope>runtime</scope>
+      <artifactId>hkdfguard-native</artifactId>
+      <scope>test</scope>
+    </dependency>
+
+    <!-- NativeTestEnvironment, for the health check over the real native library. -->
+    <dependency>
+      <groupId>io.github.runsecure</groupId>
+      <artifactId>hkdfguard-test-support</artifactId>
+      <!-- Versioned here: the parent POM is published, and this module never is. -->
+      <version>${project.version}</version>
+      <scope>test</scope>
     </dependency>
 
     <dependency>
@@ -75,6 +86,13 @@
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-test</artifactId>
+      <version>${spring-boot.version}</version>
+      <scope>test</scope>
+    </dependency>
+    <!-- The heapdump endpoint check runs against Actuator's own auto-configuration. -->
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-actuator-autoconfigure</artifactId>
       <version>${spring-boot.version}</version>
       <scope>test</scope>
     </dependency>

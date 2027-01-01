@@ -3,15 +3,16 @@ package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataProtector;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
+import io.github.runsecure.hkdfguard.remote.LoopbackHost;
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardLog;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.net.InetAddress;
 import java.net.URI;
-import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -39,7 +40,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import javax.net.ssl.SSLParameters;
@@ -70,7 +70,6 @@ public final class VaultHttp {
     /** The header a request's token goes in. */
     public static final String TOKEN_HEADER = "X-Vault-Token";
 
-    private static final Pattern IPV4_LITERAL = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
 
     private VaultHttp() {
     }
@@ -82,22 +81,56 @@ public final class VaultHttp {
      * reverse proxy).
      *
      * @throws NullPointerException     address is null
-     * @throws IllegalArgumentException address isn't absolute, isn't https (or http on loopback), or
-     *                                  holds credentials, a query or a fragment
+     * @throws IllegalArgumentException address isn't absolute, isn't https, or holds credentials, a
+     *                                  query or a fragment
      */
     public static String apiBase(URI address, String carried) {
+        return apiBase(address, carried, false);
+    }
+
+    /**
+     * As {@link #apiBase(URI, String)}, but with allowLoopbackHttp also accepting http to a loopback
+     * IP address (127.0.0.0/8 or ::1, written as a literal): a local Vault Agent or dev server. A
+     * name, "localhost" included, is never accepted: what it resolves to is decided by the hosts file
+     * and resolver, when the connection is made, and nothing here could hold it to loopback.
+     *
+     * @throws NullPointerException     address is null
+     * @throws IllegalArgumentException address isn't absolute, isn't https (or http on a loopback IP
+     *                                  address, with allowLoopbackHttp), or holds credentials, a
+     *                                  query or a fragment
+     */
+    public static String apiBase(URI address, String carried, boolean allowLoopbackHttp) {
         Objects.requireNonNull(address, "address");
         if (!address.isAbsolute() || address.isOpaque() || address.getHost() == null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' isn't absolute, e.g. https://vault.example.com:8200.");
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " isn't absolute, e.g. https://vault.example.com:8200.");
 
         var scheme = address.getScheme().toLowerCase(Locale.ROOT);
-        if (!scheme.equals("https") && !(scheme.equals("http") && isLoopback(address.getHost())))
-            throw new IllegalArgumentException("Vault's address '" + address + "' must be https; http is allowed only on a loopback "
-                    + "address (a local Vault Agent or dev server), since every request carries " + carried + ".");
+        if (!scheme.equals("https") && !(scheme.equals("http") && allowLoopbackHttp && isLoopback(address.getHost())))
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " must be https; http is allowed only with "
+                    + "allowLoopbackHttp, on a loopback IP address such as 127.0.0.1 (a local Vault Agent or dev server), since "
+                    + "every request carries " + carried + ".");
         if (address.getRawUserInfo() != null || address.getRawQuery() != null || address.getRawFragment() != null)
-            throw new IllegalArgumentException("Vault's address '" + address + "' must not hold credentials, a query or a fragment.");
+            throw new IllegalArgumentException("Vault's address " + shown(address) + " must not hold credentials, a query or a fragment.");
 
         return scheme + "://" + address.getRawAuthority() + trimTrailingSlashes(address.getRawPath()) + "/v1/";
+    }
+
+    /**
+     * address as a message may quote it: its scheme, host and port alone, in quotes. Never its
+     * credentials, nor its path, query or fragment, any of which may hold one - a refused address
+     * such as https://user:password@vault:8200 must not put the password in a log. An address with
+     * no host to show is quoted only when nothing in it could be a credential.
+     */
+    static String shown(URI address) {
+        if (address.getScheme() != null && address.getHost() != null) {
+            var port = address.getPort();
+            return "'" + LogText.quote(address.getScheme().toLowerCase(Locale.ROOT) + "://" + address.getHost() + (port >= 0 ? ":" + port : ""), 300) + "'";
+        }
+
+        var text = address.toString();
+        return text.indexOf('@') < 0 && text.indexOf('?') < 0 && text.indexOf('#') < 0
+                ? "'" + LogText.quote(text, 300) + "'"
+                : "(not shown: it may hold credentials)";
     }
 
     /** path without the '/'s it ends in; "" for null. */
@@ -112,22 +145,13 @@ public final class VaultHttp {
     }
 
     /**
-     * Whether host is localhost, or an IP literal on the loopback network. Only literals are parsed,
-     * so no name is ever resolved.
+     * Whether host is an IP literal on the loopback network: 127.0.0.0/8, or ::1 in brackets as a URI
+     * writes it. Only literals are parsed, so no name is ever resolved - and none is loopback, not
+     * even "localhost": what a name resolves to is decided when the connection is made, by a hosts
+     * file and resolver this check has no say over.
      */
     static boolean isLoopback(String host) {
-        if (host == null)
-            return false;
-        if (host.equalsIgnoreCase("localhost"))
-            return true;
-        if (!host.startsWith("[") && !IPV4_LITERAL.matcher(host).matches())
-            return false;
-
-        try {
-            return InetAddress.getByName(host).isLoopbackAddress();
-        } catch (UnknownHostException e) {
-            return false;
-        }
+        return LoopbackHost.isLiteral(host);
     }
 
     /** Whether path is '/'-separated segments, each one {@link #isValidPathSegment}: a path that stays where it's put. */
@@ -191,8 +215,8 @@ public final class VaultHttp {
      * The client to send requests to Vault with: supplied when it isn't null, otherwise
      * {@link #newHttpClient()}'s, using tls's SSLContext when tls sets anything. Close the client
      * this creates when done. A client that skips certificate verification
-     * ({@link VaultTlsOptions#insecureSkipVerify()}, VAULT_SKIP_VERIFY) is logged as a warning each
-     * time one is created.
+     * ({@link VaultTlsOptions#insecureSkipVerify()}, VAULT_SKIP_VERIFY), or trusts CA certificates
+     * the environment named, is logged as a warning each time one is created.
      *
      * @param tls null, or empty, for the JDK's defaults
      * @throws IllegalArgumentException supplied and TLS options are both given - TLS options can't be
@@ -215,8 +239,14 @@ public final class VaultHttp {
         var builder = newHttpClientBuilder();
         if (hasTls) {
             if (tls.insecureSkipVerify())
-                logger.warn("TLS certificate verification is off for HashiCorp Vault (insecureSkipVerify, or VAULT_SKIP_VERIFY): anyone between"
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 3).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "CertificateVerificationSkipped")
+                        .log("TLS certificate verification is off for HashiCorp Vault (insecureSkipVerify, or VAULT_SKIP_VERIFY): anyone between"
                         + " this process and Vault can read every token and secret sent. Use it only against a throwaway dev server.");
+            var ca = tls.caFromEnvironment();
+            if (!ca.isEmpty()) // the variables' names, never their values
+                logger.atWarn().addKeyValue(HkdfGuardLog.EVENT_ID_KEY, 4).addKeyValue(HkdfGuardLog.EVENT_NAME_KEY, "CertificateAuthoritiesFromEnvironment")
+                        .log("The certificate authorities trusted to vouch for Vault come from the environment ({}), not from the operating system or"
+                        + " the application.", String.join(", ", ca));
             builder.sslContext(tls.createSslContext());
         }
         return builder.build();
@@ -246,16 +276,107 @@ public final class VaultHttp {
      *                                  delay isn't zero to {@link #MAX_RETRY_DELAY}
      */
     public static void checkSettings(String mountPath, String namespace, Duration timeout, int retryCount, Duration retryDelay) {
+        checkSettings(mountPath, false, namespace, timeout, retryCount, retryDelay);
+    }
+
+    /**
+     * {@link #checkSettings(String, String, Duration, int, Duration)}, with the mount path also
+     * checked by {@link #checkSecretsMountPath}.
+     *
+     * @param allowReservedNestedMountSegments see {@link #checkSecretsMountPath}
+     * @throws IllegalArgumentException as checkSettings, or the mount path holds sys, auth or
+     *                                  identity as a segment it may not
+     */
+    public static void checkSettings(String mountPath, boolean allowReservedNestedMountSegments, String namespace, Duration timeout,
+            int retryCount, Duration retryDelay) {
         if (!isValidPath(mountPath))
-            throw new IllegalArgumentException("The mount path '" + mountPath + "' isn't a Vault path.");
+            throw new IllegalArgumentException("The mount path '" + LogText.quote(mountPath) + "' isn't a Vault path.");
+        checkSecretsMountPath(mountPath, allowReservedNestedMountSegments);
         if (namespace != null && !isValidPath(namespace))
-            throw new IllegalArgumentException("The namespace '" + namespace + "' isn't a Vault path.");
+            throw new IllegalArgumentException("The namespace '" + LogText.quote(namespace) + "' isn't a Vault path.");
         if (timeout.isNegative() || timeout.isZero())
             throw new IllegalArgumentException("The timeout must be positive; it is " + timeout + ".");
         if (retryCount < MIN_RETRY_COUNT || retryCount > MAX_RETRY_COUNT)
             throw new IllegalArgumentException("The retry count must be " + MIN_RETRY_COUNT + "-" + MAX_RETRY_COUNT + "; it is " + retryCount + ".");
         if (retryDelay.isNegative() || retryDelay.compareTo(MAX_RETRY_DELAY) > 0)
             throw new IllegalArgumentException("The retry delay must be zero to " + MAX_RETRY_DELAY + "; it is " + retryDelay + ".");
+    }
+
+    // What Vault itself serves directly under /v1/, and under each namespace's path: never where a
+    // secrets engine is mounted.
+    private static final java.util.Set<String> RESERVED_MOUNT_SEGMENTS = java.util.Set.of("sys", "auth", "identity");
+
+    /**
+     * Refuses a secrets engine's mount path that holds sys, auth or identity as one of its
+     * '/'-separated segments (compared ignoring ASCII case). Those are Vault's own APIs - at the top
+     * level, and under every namespace, since Vault Enterprise and HCP Vault take a namespace as a
+     * path prefix: a KV read with the mount path "admin/sys" calls namespace admin's sys API. A
+     * mount path often comes from configuration; this keeps what it can reach to secrets engines.
+     * It doesn't stop one engine's method being sent to another engine (a KV read against a
+     * database mount): mount paths are still trusted configuration.
+     *
+     * @param mountPath                        the mount path; leading and trailing '/' are ignored
+     * @param allowReservedNestedMountSegments allow sys, auth and identity after the first segment,
+     *                                         for a secrets engine that really is mounted at such a
+     *                                         path (e.g. "team/sys") and not in a namespace of that
+     *                                         name; the first segment is refused regardless
+     * @throws IllegalArgumentException the mount path holds one of them where it may not
+     */
+    public static void checkSecretsMountPath(String mountPath, boolean allowReservedNestedMountSegments) {
+        Objects.requireNonNull(mountPath, "mountPath");
+        var first = true;
+        for (var segment : mountPath.split("/")) {
+            if (segment.isEmpty())
+                continue;
+            if (isReservedMountSegment(segment) && (first || !allowReservedNestedMountSegments))
+                throw new IllegalArgumentException("The mount path " + VaultResponseException.quote(mountPath, 256) + " has the segment '"
+                        + segment + "', which is Vault's own API" + (first ? "" : " under a namespace") + " and never where a secrets engine "
+                        + "is mounted" + (first ? "." : "; allow reserved nested mount segments if an engine really is mounted there."));
+            first = false;
+        }
+    }
+
+    /**
+     * Whether path - a secret's path that goes straight after a secrets engine's mount path, as a
+     * KV version 1 path does - may be sent. Not if any of its '/'-separated segments is sys, auth or
+     * identity (compared ignoring ASCII case), unless allowReservedNestedMountSegments. When the
+     * mount path is really a namespace (Vault Enterprise and HCP take one as a path prefix), the
+     * mount path "admin" and the path "sys/policies/acl/x" call namespace admin's sys API, whatever
+     * the mount guard ({@link #checkSecretsMountPath}) made of "admin"; and as namespaces nest,
+     * "team/sys/policies/acl/x" calls that of namespace admin/team. Vault decodes an escaped '/'
+     * first, so escaping the path doesn't help.
+     *
+     * @param path                             the secret's path
+     * @param allowReservedNestedMountSegments as for {@link #checkSecretsMountPath}: the mount path
+     *                                         really is a secrets engine, whose secrets' paths may
+     *                                         hold sys, auth or identity
+     */
+    public static boolean isAllowedSecretPathAfterMount(String path, boolean allowReservedNestedMountSegments) {
+        Objects.requireNonNull(path, "path");
+        if (allowReservedNestedMountSegments)
+            return true;
+        for (var segment : path.split("/")) {
+            if (isReservedMountSegment(segment))
+                return false;
+        }
+        return true;
+    }
+
+    private static boolean isReservedMountSegment(String segment) {
+        return RESERVED_MOUNT_SEGMENTS.contains(segment.toLowerCase(java.util.Locale.ROOT)) && segment.chars().allMatch(c -> c < 0x80);
+    }
+
+    /**
+     * Refuses path unless {@link #isAllowedSecretPathAfterMount} allows it.
+     *
+     * @throws IllegalArgumentException a segment of path is sys, auth or identity, and that isn't
+     *                                  allowed
+     */
+    public static void checkSecretPathAfterMount(String path, boolean allowReservedNestedMountSegments) {
+        if (!isAllowedSecretPathAfterMount(path, allowReservedNestedMountSegments))
+            throw new IllegalArgumentException("The path " + VaultResponseException.quote(path, 256) + " has a segment that is Vault's own API"
+                    + " (sys, auth or identity), which it calls if what comes before it is a namespace; allow reserved nested mount segments"
+                    + " if the mount path really is a secrets engine.");
     }
 
     /** Whether http follows redirects itself, which would send the token wherever they point. */
@@ -324,9 +445,13 @@ public final class VaultHttp {
         }
     }
 
+    // One message for both causes: the protector fails alike for a value it can't authenticate and one
+    // whose key version the ring doesn't hold, so which it was isn't known here.
     private static IllegalStateException notProtected() {
-        return new IllegalStateException("The Vault token provider returned a token that isn't protected by the token protector it was given: "
-                + "hand over tokenProtector.encrypt(token), never the token itself.");
+        return new IllegalStateException("The Vault token provider returned a token the token protector it was given can't decrypt. Either it isn't "
+                + "protected by that protector - hand over tokenProtector.encrypt(token), never the token itself - or it was protected under a key "
+                + "version the key ring no longer holds: retired since, or from another ring. Protect it with StaticVaultToken.protect("
+                + "tokenProtector, keyRing, token), or call keepCurrent, so it is encrypted again as the ring rotates.");
     }
 
     /**
@@ -514,7 +639,7 @@ public final class VaultHttp {
             Thread.currentThread().interrupt();
             throw interrupted.get();
         } catch (ExecutionException e) {
-            var cause = KeyWrapperFutures.unwrap(e);
+            var cause = FutureUtility.unwrap(e);
             if (cause instanceof RuntimeException runtime)
                 throw runtime;
             if (cause instanceof Error error)
@@ -585,9 +710,12 @@ public final class VaultHttp {
 
     /**
      * The errors Vault listed in an error response body[0, length): its "errors" array, a string as
-     * its text and anything else as its JSON text; empty if the body is a JSON object without
-     * errors; null if it isn't Vault's JSON - a proxy's page, say. An error response holds no
-     * secret, so its errors may become Strings.
+     * its text and anything else as its JSON text. A body without "errors" is Vault's only as the
+     * answer for a KV version 2 secret whose latest version is deleted, with an object at
+     * data.metadata: it has none, so the list is empty. Null for anything else, which isn't Vault's
+     * answer - a proxy's page, {} or {"message":"not found"}, say - so that a 404 means a missing
+     * secret only when Vault says so. An error response holds no secret, so its errors may become
+     * Strings.
      */
     public static List<String> readErrors(byte[] body, int length) {
         var reader = new JsonReader(body, length);
@@ -595,7 +723,7 @@ public final class VaultHttp {
             if (!reader.read() || reader.token() != Token.START_OBJECT)
                 return null;
 
-            List<String> found = List.of();
+            List<String> found = null;
             while (reader.read() && reader.token() == Token.PROPERTY_NAME) {
                 var isErrors = reader.valueTextEquals("errors");
                 reader.read();
@@ -620,7 +748,9 @@ public final class VaultHttp {
             }
 
             // Anything after the object makes it not JSON.
-            return reader.read() ? null : found;
+            if (reader.read())
+                return null;
+            return found == null && JsonReader.hasObject(body, length, List.of("data", "metadata")) ? List.of() : found;
         } catch (JsonReader.Malformed e) {
             return null;
         }

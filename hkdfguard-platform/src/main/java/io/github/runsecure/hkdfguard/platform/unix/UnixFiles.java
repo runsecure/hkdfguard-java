@@ -20,6 +20,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -44,6 +46,9 @@ import java.util.Locale;
  * the ACL or the owner - by the uid or gid its GUID maps to (mbr_uuid_to_id), or as
  * {@link UnixAclWriter.Kind#UNKNOWN} when it maps to neither. Deny entries are ignored: they can only
  * take rights away.
+ * <p>
+ * So is the filesystem it is on (statfs; on Linux, for FUSE, /proc/self/mountinfo too), since a network
+ * or FUSE filesystem shows whatever owner and permissions its server chooses.
  */
 @SuppressWarnings("restricted") // Native access is this class's purpose; the module requires --enable-native-access.
 public final class UnixFiles {
@@ -58,10 +63,16 @@ public final class UnixFiles {
     private static final int STATX_MODE = 0x2;
     private static final int STATX_UID = 0x8;
     private static final int STATX_GID = 0x10;
-    private static final int STATX_REQUIRED = STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID;
+    private static final int STATX_INO = 0x100;
+    private static final int STATX_REQUIRED = STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID | STATX_INO;
+    private static final int AT_EMPTY_PATH = 0x1000;
 
     // macOS arm64 struct stat: st_mode u16 @4, st_uid u32 @16, st_gid u32 @20; 144 bytes.
     private static final int STAT_BUFFER_SIZE = 256;
+
+    // struct statfs is 120 bytes on 64-bit Linux and 2168 on macOS. Linux: f_type is a long @0, of which
+    // the kernel sets 32 bits. macOS arm64: f_owner u32 @56, f_flags u32 @64, f_fstypename char[16] @72.
+    private static final int STATFS_BUFFER_SIZE = 4096;
 
     private static final int FILE_TYPE_MASK = 0xF000; // S_IFMT
     private static final int REGULAR_FILE = 0x8000;   // S_IFREG
@@ -73,6 +84,24 @@ public final class UnixFiles {
     private static final int EACCES = 13;
     private static final int ENOTDIR = 20;
     private static final int EINVAL = 22;
+    private static final int EINTR = 4;
+    private static final int LINUX_ELOOP = 40;
+    private static final int MAC_OS_ELOOP = 62;
+
+    // open(2) flags: read only, never through a symbolic link, never inherited by a child, and never
+    // waiting (a FIFO put where the file was checked).
+    private static final int LINUX_O_NONBLOCK = 0x800;
+    private static final int LINUX_O_CLOEXEC = 0x80000;
+    // O_NOFOLLOW differs by architecture: 0400000 octal in asm-generic/fcntl.h (x86-64), 0100000
+    // octal in arch/arm64/include/uapi/asm/fcntl.h.
+    private static final int LINUX_X64_O_NOFOLLOW = 0x20000;
+    private static final int LINUX_ARM64_O_NOFOLLOW = 0x8000;
+    private static final int MAC_OS_O_NONBLOCK = 0x4;
+    private static final int MAC_OS_O_NOFOLLOW = 0x100;
+    private static final int MAC_OS_O_CLOEXEC = 0x1000000;
+
+    // The native buffer a file is read through, zeroed after every read and on close.
+    private static final int READ_BUFFER_SIZE = 64 * 1024;
 
     // Linux: no such attribute, and a filesystem without attributes (ENOTSUP is EOPNOTSUPP there).
     private static final int LINUX_ENODATA = 61;
@@ -127,18 +156,36 @@ public final class UnixFiles {
         return NativeCalls.bind(library, "C library", name, descriptor, CAPTURE_ERRNO);
     }
 
+    // open(const char *path, int flags, ...) is variadic: bound as such, passing no mode, so the
+    // call follows the variadic convention on every ABI (Apple's arm64 one differs for variadics).
+    private static MethodHandle bindOpen(SymbolLookup library) {
+        return NativeCalls.bind(library, "C library", "open", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT), CAPTURE_ERRNO,
+                Linker.Option.firstVariadicArg(2));
+    }
+
     private static final class Linux {
         static final SymbolLookup LIBRARY = LINKER.defaultLookup();
         static final MethodHandle STATX = bind(LIBRARY, "statx", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
+        static final MethodHandle STATFS = bind(LIBRARY, "statfs", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle LGETXATTR = bind(LIBRARY, "lgetxattr", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, ADDRESS, JAVA_LONG));
+        static final MethodHandle OPEN = bindOpen(LIBRARY);
+        static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
+        static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle GETEUID = NativeCalls.bind(LIBRARY, "C library", "geteuid", FunctionDescriptor.of(JAVA_INT));
     }
 
     private static final class MacOs {
         // By name: system libraries live in the dyld shared cache, not as files on disk.
         static final SymbolLookup LIBRARY = SymbolLookup.libraryLookup(MAC_OS_LIB_SYSTEM, Arena.global());
+        static final MethodHandle STATFS = bind(LIBRARY, "statfs", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle LSTAT = bind(LIBRARY, "lstat", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
         static final MethodHandle READLINK = bind(LIBRARY, "readlink", FunctionDescriptor.of(JAVA_LONG, ADDRESS, ADDRESS, JAVA_LONG));
+        static final MethodHandle OPEN = bindOpen(LIBRARY);
+        static final MethodHandle FSTAT = bind(LIBRARY, "fstat", FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS));
+        static final MethodHandle READ = bind(LIBRARY, "read", FunctionDescriptor.of(JAVA_LONG, JAVA_INT, ADDRESS, JAVA_LONG));
+        static final MethodHandle CLOSE = bind(LIBRARY, "close", FunctionDescriptor.of(JAVA_INT, JAVA_INT));
+        static final MethodHandle GETEUID = NativeCalls.bind(LIBRARY, "C library", "geteuid", FunctionDescriptor.of(JAVA_INT));
     }
 
     // The macOS ACL calls, bound only when an ACL is read. Every one but acl_get_link_np reports
@@ -175,6 +222,15 @@ public final class UnixFiles {
         return NativeCalls.rethrow(t, "A system call failed.");
     }
 
+    /** {@return the user id this process acts as: geteuid} */
+    public static long effectiveUserId() {
+        try {
+            return Integer.toUnsignedLong(isLinux() ? (int) Linux.GETEUID.invokeExact() : (int) MacOs.GETEUID.invokeExact());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     /**
      * Describes the path itself, never what a symbolic link points to.
      *
@@ -187,7 +243,7 @@ public final class UnixFiles {
         var status = new UnixFileStatus[1];
         var errno = status(path, status);
         return switch (errno) {
-            case 0 -> withAcl(path, status[0]);
+            case 0 -> withFilesystem(path, withAcl(path, status[0]));
             case ENOENT, ENOTDIR -> null;
             case EACCES -> throw new AccessDeniedException(path, null, "This account may not look up '" + path + "' (EACCES).");
             default -> throw new IOException("Could not look up '" + path + "' (errno " + errno + ").");
@@ -258,6 +314,8 @@ public final class UnixFiles {
         int mode;
         int uid;
         int gid;
+        long inode;
+        long device;
         try (var arena = Arena.ofConfined()) {
             var capture = arena.allocate(CAPTURE_LAYOUT);
             var buffer = arena.allocate(STATX_BUFFER_SIZE, 8);
@@ -269,15 +327,22 @@ public final class UnixFiles {
             uid = buffer.get(JAVA_INT, 20);
             gid = buffer.get(JAVA_INT, 24);
             mode = Short.toUnsignedInt(buffer.get(JAVA_SHORT, 28));
+            inode = buffer.get(JAVA_LONG, 32);
+            device = linuxDevice(buffer);
         } catch (Throwable t) {
             throw rethrow(t);
         }
 
         if ((mask & STATX_REQUIRED) != STATX_REQUIRED)
-            throw new IOException("statx('" + path + "') did not report the file's type, mode and owner.");
+            throw new IOException("statx('" + path + "') did not report the file's type, mode, owner and inode.");
 
-        result[0] = decode(mode, uid, gid);
+        result[0] = decode(mode, uid, gid, device, inode);
         return 0;
+    }
+
+    // statx's stx_dev_major and stx_dev_minor, as one number.
+    private static long linuxDevice(MemorySegment statx) {
+        return (Integer.toUnsignedLong(statx.get(JAVA_INT, 136)) << 32) | Integer.toUnsignedLong(statx.get(JAVA_INT, 140));
     }
 
     private static int macOsStatus(String path, UnixFileStatus[] result) {
@@ -288,7 +353,7 @@ public final class UnixFiles {
             if ((int) MacOs.LSTAT.invokeExact(capture, arena.allocateFrom(path), buffer) != 0)
                 return (int) ERRNO.get(capture, 0L);
 
-            result[0] = decode(Short.toUnsignedInt(buffer.get(JAVA_SHORT, 4)), buffer.get(JAVA_INT, 16), buffer.get(JAVA_INT, 20));
+            result[0] = macOsDecode(buffer);
             return 0;
         } catch (Throwable t) {
             throw rethrow(t);
@@ -301,6 +366,45 @@ public final class UnixFiles {
             return status;
         var writers = isLinux() ? linuxAclWriters(path) : macOsAclWriters(path);
         return writers.isEmpty() ? status : status.withAclWriters(writers);
+    }
+
+    // The status with the filesystem it is on; a symbolic link's as it is, since statfs would follow it.
+    private static UnixFileStatus withFilesystem(String path, UnixFileStatus status) throws IOException {
+        if (status.type() == UnixFileType.SYMBOLIC_LINK)
+            return status;
+
+        int errno;
+        UnixFilesystem filesystem = null;
+        try (var arena = Arena.ofConfined()) {
+            var capture = arena.allocate(CAPTURE_LAYOUT);
+            var buffer = arena.allocate(STATFS_BUFFER_SIZE, 8);
+            var name = arena.allocateFrom(path);
+            var statfs = isLinux() ? Linux.STATFS : MacOs.STATFS;
+            do {
+                errno = (int) statfs.invokeExact(capture, name, buffer) == 0 ? 0 : (int) ERRNO.get(capture, 0L);
+            } while (errno == EINTR);
+            if (errno == 0)
+                filesystem = isLinux() ? UnixFilesystem.fromLinux((int) buffer.get(JAVA_LONG, 0), () -> fuseMountUser(status.device()))
+                        : UnixFilesystem.fromMacOs(buffer.get(JAVA_INT, 64), buffer.getString(72), Integer.toUnsignedLong(buffer.get(JAVA_INT, 56)));
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+
+        if (filesystem == null)
+            throw new IOException("Could not examine the filesystem '" + path + "' is on (errno " + errno + ").");
+        return status.withFilesystem(filesystem);
+    }
+
+    // The uid that mounted the FUSE filesystem with this device (linuxDevice's form), or null if that
+    // can't be found - no /proc - which the checks refuse.
+    private static Long fuseMountUser(long device) {
+        try {
+            // ISO 8859-1: a mount point's name may be any bytes, and what is looked for is ASCII.
+            var mountinfo = Files.readString(Path.of("/proc/self/mountinfo"), StandardCharsets.ISO_8859_1);
+            return UnixFilesystem.fuseMountUser(mountinfo, device >>> 32, device & 0xFFFFFFFFL);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static List<UnixAclWriter> linuxAclWriters(String path) throws IOException {
@@ -441,12 +545,214 @@ public final class UnixFiles {
 
     /** A status from {@code st_mode} and the raw (unsigned) uid and gid. */
     static UnixFileStatus decode(int mode, int uid, int gid) {
+        return decode(mode, uid, gid, 0, 0);
+    }
+
+    private static UnixFileStatus decode(int mode, int uid, int gid, long device, long inode) {
         var type = switch (mode & FILE_TYPE_MASK) {
             case REGULAR_FILE -> UnixFileType.REGULAR_FILE;
             case DIRECTORY -> UnixFileType.DIRECTORY;
             case SYMBOLIC_LINK -> UnixFileType.SYMBOLIC_LINK;
             default -> UnixFileType.OTHER;
         };
-        return new UnixFileStatus(Integer.toUnsignedLong(uid), Integer.toUnsignedLong(gid), mode & PERMISSION_MASK, type);
+        return new UnixFileStatus(Integer.toUnsignedLong(uid), Integer.toUnsignedLong(gid), mode & PERMISSION_MASK, type, List.of(), device, inode);
+    }
+
+    // arm64 macOS's struct stat: st_dev (int32) at 0, st_mode (u16) at 4, st_ino (u64) at 8,
+    // st_uid at 16 and st_gid at 20.
+    private static UnixFileStatus macOsDecode(MemorySegment stat) {
+        return decode(Short.toUnsignedInt(stat.get(JAVA_SHORT, 4)), stat.get(JAVA_INT, 16), stat.get(JAVA_INT, 20),
+                Integer.toUnsignedLong(stat.get(JAVA_INT, 0)), stat.get(JAVA_LONG, 8));
+    }
+
+    /**
+     * Opens the file at {@code path} for reading: read only, never through a symbolic link at its
+     * last component (O_NOFOLLOW), not inherited by a child process (O_CLOEXEC), and without waiting
+     * on a FIFO (O_NONBLOCK). The path is encoded as UTF-8, as {@link #statusOrNull} encodes it, so
+     * both name the same entry whatever the locale.
+     *
+     * @throws java.nio.file.NoSuchFileException nothing is there (ENOENT, ENOTDIR)
+     * @throws AccessDeniedException             this account may not read it (EACCES), or it is a symbolic link (ELOOP)
+     * @throws IOException                       open failed for any other reason
+     * @throws UnsupportedOperationException     macOS on an Intel processor, or Linux on a processor
+     *                                           other than x86-64 or arm64
+     */
+    public static OpenFile open(String path) throws IOException {
+        MethodHandle open;
+        int flags;
+        int eloop;
+        if (isLinux()) {
+            open = Linux.OPEN;
+            flags = linuxNoFollow() | LINUX_O_NONBLOCK | LINUX_O_CLOEXEC;
+            eloop = LINUX_ELOOP;
+        } else {
+            requireAppleSilicon();
+            open = MacOs.OPEN;
+            flags = MAC_OS_O_NOFOLLOW | MAC_OS_O_NONBLOCK | MAC_OS_O_CLOEXEC;
+            eloop = MAC_OS_ELOOP;
+        }
+
+        int fd;
+        int errno;
+        try (var arena = Arena.ofConfined()) {
+            var capture = arena.allocate(CAPTURE_LAYOUT);
+            do {
+                fd = (int) open.invokeExact(capture, arena.allocateFrom(path), flags);
+                errno = fd < 0 ? (int) ERRNO.get(capture, 0L) : 0;
+            } while (fd < 0 && errno == EINTR);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+
+        if (fd < 0) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                throw new java.nio.file.NoSuchFileException(path, null, "'" + path + "' was not found when opened.");
+            if (errno == EACCES)
+                throw new AccessDeniedException(path, null, "This account may not read '" + path + "' (EACCES).");
+            if (errno == eloop)
+                throw new AccessDeniedException(path, null, "'" + path + "' was a symbolic link when opened, not the file that was checked.");
+            throw new IOException("Could not open '" + path + "' (errno " + errno + ").");
+        }
+        try {
+            return new OpenFile(fd, path);
+        } catch (Throwable t) {
+            // Its read buffer couldn't be allocated: the descriptor isn't left open.
+            closeDescriptor(fd);
+            throw t;
+        }
+    }
+
+    // close(2), its result unchecked: a failed close of a file only read loses nothing, and the
+    // descriptor is released either way.
+    private static void closeDescriptor(int fd) {
+        try (var local = Arena.ofConfined()) {
+            var capture = local.allocate(CAPTURE_LAYOUT);
+            var ignored = (int) (isLinux() ? Linux.CLOSE : MacOs.CLOSE).invokeExact(capture, fd);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static int linuxNoFollow() {
+        return switch (System.getProperty("os.arch", "")) {
+            case "amd64", "x86_64" -> LINUX_X64_O_NOFOLLOW;
+            case "aarch64", "arm64" -> LINUX_ARM64_O_NOFOLLOW;
+            default -> throw new UnsupportedOperationException("Trusted files are opened on x86-64 and arm64 Linux only; this process is "
+                    + System.getProperty("os.arch") + ".");
+        };
+    }
+
+    /**
+     * A file {@link #open} opened: what its descriptor says it is, and its contents, read through a
+     * native buffer that is zeroed after every read and when the file is closed. Not thread-safe.
+     */
+    public static final class OpenFile implements java.io.Closeable {
+        private final int fd;
+        private final String path;
+        private final Arena arena;
+        private final MemorySegment buffer;
+        private boolean closed;
+
+        private OpenFile(int fd, String path) {
+            this.fd = fd;
+            this.path = path;
+            var arena = Arena.ofShared();
+            try {
+                this.buffer = arena.allocate(READ_BUFFER_SIZE);
+            } catch (Throwable t) {
+                arena.close();
+                throw t;
+            }
+            this.arena = arena;
+        }
+
+        /**
+         * fstat of the open descriptor: the owner, group, permissions, type, device and inode of the
+         * file that is open, whatever is at its path now. No ACL writers.
+         *
+         * @throws IOException fstat failed
+         */
+        public UnixFileStatus status() throws IOException {
+            requireOpen();
+            try (var local = Arena.ofConfined()) {
+                var capture = local.allocate(CAPTURE_LAYOUT);
+                if (isLinux()) {
+                    var statx = local.allocate(STATX_BUFFER_SIZE, 8);
+                    var rc = (int) Linux.STATX.invokeExact(capture, fd, local.allocateFrom(""), AT_EMPTY_PATH, STATX_REQUIRED, statx);
+                    if (rc != 0)
+                        throw new IOException("statx of the open '" + path + "' failed (errno " + (int) ERRNO.get(capture, 0L) + ").");
+                    if ((statx.get(JAVA_INT, 0) & STATX_REQUIRED) != STATX_REQUIRED)
+                        throw new IOException("statx of the open '" + path + "' did not report the file's type, mode, owner and inode.");
+                    return decode(Short.toUnsignedInt(statx.get(JAVA_SHORT, 28)), statx.get(JAVA_INT, 20), statx.get(JAVA_INT, 24),
+                            linuxDevice(statx), statx.get(JAVA_LONG, 32));
+                }
+                var stat = local.allocate(STAT_BUFFER_SIZE, 8);
+                if ((int) MacOs.FSTAT.invokeExact(capture, fd, stat) != 0)
+                    throw new IOException("fstat of the open '" + path + "' failed (errno " + (int) ERRNO.get(capture, 0L) + ").");
+                return macOsDecode(stat);
+            } catch (IOException e) {
+                throw e;
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+        }
+
+        /**
+         * Reads up to length bytes into destination at offset.
+         *
+         * @return how many were read; -1 at the end of the file (or for a length of 0, 0)
+         * @throws IOException read failed
+         */
+        public int read(byte[] destination, int offset, int length) throws IOException {
+            java.util.Objects.checkFromIndexSize(offset, length, destination.length);
+            requireOpen();
+            if (length == 0)
+                return 0;
+
+            var wanted = Math.min(length, READ_BUFFER_SIZE);
+            long count;
+            int errno;
+            try (var local = Arena.ofConfined()) {
+                var capture = local.allocate(CAPTURE_LAYOUT);
+                var read = isLinux() ? Linux.READ : MacOs.READ;
+                do {
+                    count = (long) read.invokeExact(capture, fd, buffer, (long) wanted);
+                    errno = count < 0 ? (int) ERRNO.get(capture, 0L) : 0;
+                } while (count < 0 && errno == EINTR);
+            } catch (Throwable t) {
+                throw rethrow(t);
+            }
+            if (count < 0)
+                throw new IOException("Could not read '" + path + "' (errno " + errno + ").");
+            if (count == 0)
+                return -1;
+
+            try {
+                MemorySegment.copy(buffer, JAVA_BYTE, 0, destination, offset, (int) count);
+            } finally {
+                buffer.asSlice(0, count).fill((byte) 0);
+            }
+            return (int) count;
+        }
+
+        /** Zeroes the buffer and closes the descriptor. Safe to call more than once. */
+        @Override
+        public void close() throws IOException {
+            if (closed)
+                return;
+            closed = true;
+            try {
+                buffer.fill((byte) 0);
+                arena.close();
+            } finally {
+                // Whatever happened to the buffer, the descriptor is closed.
+                closeDescriptor(fd);
+            }
+        }
+
+        private void requireOpen() throws IOException {
+            if (closed)
+                throw new IOException("'" + path + "' has been closed.");
+        }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -81,10 +82,15 @@ public final class CertificateOptionsValidator {
                         + platform.description() + ".");
         }
 
+        var pinned = options.getThumbprint() != null;
+        if (pinned && Thumbprints.normalize(options.getThumbprint()) == null)
+            failures.add("Thumbprint must be a certificate's SHA-1 (40 hex digits) or SHA-256 (64 hex digits) thumbprint, not '"
+                    + quoted(options.getThumbprint()) + "'.");
+
         if (options.getWindows() != null)
-            validateWindows(options.getWindows(), failures);
+            validateWindows(options.getWindows(), pinned, failures);
         if (options.getMacOS() != null)
-            validateMacOS(options.getMacOS(), options.isRequirePrivateKey(), failures);
+            validateMacOS(options.getMacOS(), pinned, options.isRequirePrivateKey(), failures);
         if (options.getLinux() != null)
             validateLinux(options.getLinux(), options.isRequirePrivateKey(), failures);
         if (options.getFile() != null)
@@ -109,16 +115,16 @@ public final class CertificateOptionsValidator {
         return options;
     }
 
-    private void validateWindows(CertificateStoreOptions store, List<String> failures) {
-        validateStore("Windows", store, failures);
+    private void validateWindows(CertificateStoreOptions store, boolean pinned, List<String> failures) {
+        validateStore("Windows", store, pinned, failures);
         if (platform == Platform.WINDOWS && store.getStoreLocation() != null && store.getStoreName() != null
                 && StoreTypes.windows(store.getStoreLocation(), store.getStoreName()) == null)
             failures.add("Windows.StoreName must be My or Root on Java, not " + StoreTypes.display(store.getStoreName())
                     + ": the JDK's SunMSCAPI provider opens only the My and Root stores (its Windows-MY-* and Windows-ROOT-* KeyStores).");
     }
 
-    private void validateMacOS(CertificateStoreOptions store, boolean requirePrivateKey, List<String> failures) {
-        validateStore("MacOS", store, failures);
+    private void validateMacOS(CertificateStoreOptions store, boolean pinned, boolean requirePrivateKey, List<String> failures) {
+        validateStore("MacOS", store, pinned, failures);
         if (platform != Platform.MACOS)
             return;
         if (store.getStoreLocation() != null && store.getStoreName() != null && StoreTypes.macOS(store.getStoreLocation(), store.getStoreName()) == null)
@@ -130,29 +136,31 @@ public final class CertificateOptionsValidator {
                     + "exporting it from the keychain into the process. Set RequirePrivateKey to false to load the certificate alone, or use a File source.");
     }
 
-    private static void validateStore(String source, CertificateStoreOptions store, List<String> failures) {
+    private static void validateStore(String source, CertificateStoreOptions store, boolean pinned, List<String> failures) {
         if (store.getStoreLocation() == null)
             failures.add(source + ".StoreLocation must be CurrentUser or LocalMachine, not null.");
         if (store.getStoreName() == null)
             failures.add(source + ".StoreName must be a store's name - My, Root, CertificateAuthority, TrustedPeople... - not null.");
 
         var subject = store.getSubject();
+        if (subject == null && pinned)
+            return;
         if (subject == null || subject.isBlank()) {
-            failures.add(source + ".Subject is required: the certificate's subject distinguished name, e.g. \"CN=api.example.com\".");
+            failures.add(source + ".Subject is required unless Thumbprint is set: the certificate's subject distinguished name, e.g. \"CN=api.example.com\".");
             return;
         }
 
         try {
             new X500Principal(subject);
         } catch (IllegalArgumentException e) {
-            failures.add(source + ".Subject must be a distinguished name, e.g. \"CN=api.example.com, O=Contoso\", not '" + subject + "'.");
+            failures.add(source + ".Subject must be a distinguished name, e.g. \"CN=api.example.com, O=Contoso\", not '" + quoted(subject) + "'.");
         }
     }
 
     private void validateLinux(LinuxOpenSslProviderOptions linux, boolean requirePrivateKey, List<String> failures) {
         var provider = linux.getProvider();
         if (provider == null || provider.isEmpty() || !provider.chars().allMatch(c -> isAsciiLetterOrDigit(c) || c == '-' || c == '_'))
-            failures.add("Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '" + provider + "'.");
+            failures.add("Linux.Provider must be an OpenSSL provider's name - \"tpm2\" or \"pkcs11\" - not '" + quoted(provider) + "'.");
         if (requirePrivateKey && (linux.getKeyUri() == null || linux.getKeyUri().isBlank()))
             failures.add("Linux.KeyUri is required: the key as the provider names it, e.g. \"handle:0x81000001\".");
         validatePath("Linux.CertificateFile", linux.getCertificateFile(), failures);
@@ -182,7 +190,7 @@ public final class CertificateOptionsValidator {
         if (path == null || path.isBlank())
             failures.add(what + " is required.");
         else if (!isAbsolute(path))
-            failures.add(what + " must be an absolute path, not '" + path + "'.");
+            failures.add(what + " must be an absolute path, not '" + quoted(path) + "'.");
     }
 
     /** Whether path is fully qualified on this operating system: "C:\x" or "\\server\share" on Windows, "/x" elsewhere. */
@@ -196,5 +204,10 @@ public final class CertificateOptionsValidator {
 
     private static boolean isAsciiLetterOrDigit(int c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }

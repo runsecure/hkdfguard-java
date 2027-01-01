@@ -10,7 +10,7 @@ import io.github.runsecure.hkdfguard.integration.hashicorpvault.VaultModel;
 /** The request body of {@link io.github.runsecure.hkdfguard.integration.hashicorpvault.AuthApi#appRoleLoginAsync}. */
 public final class AppRoleLoginRequest implements VaultModel {
     private String roleId;
-    private String secretId;
+    private char[] secretId;
 
     /** An empty model: set what it should hold. */
     public AppRoleLoginRequest() {
@@ -41,9 +41,9 @@ public final class AppRoleLoginRequest implements VaultModel {
      * <p>
      * Vault's default: "".
      *
-     * @return the value; null for none
+     * @return the value - the array this model holds, not a copy; null for none
      */
-    public String getSecretId() {
+    public char[] getSecretId() {
         return secretId;
     }
 
@@ -51,12 +51,27 @@ public final class AppRoleLoginRequest implements VaultModel {
      * SecretID belong to the App role
      * <p>
      * Vault's default: "".
+     * <p>
+     * A secret, so held as characters: the model keeps this array, not a copy. It is written
+     * into the request when the method that sends this model is called; zero it after that.
+     *
+     * @param value the value; null for none
+     * @return this model
+     */
+    public AppRoleLoginRequest setSecretId(char[] value) {
+        this.secretId = value;
+        return this;
+    }
+
+    /**
+     * As {@link #setSecretId(char[])}, from a String - which, unlike a char[], stays in
+     * memory until it is garbage collected. Prefer the char[] when the secret isn't a String already.
      *
      * @param value the value; null for none
      * @return this model
      */
     public AppRoleLoginRequest setSecretId(String value) {
-        this.secretId = value;
+        this.secretId = value == null ? null : value.toCharArray();
         return this;
     }
 
@@ -82,7 +97,7 @@ public final class AppRoleLoginRequest implements VaultModel {
         json.requireObject("AppRoleLoginRequest");
         var model = new AppRoleLoginRequest();
         model.roleId = json.member("role_id").readString();
-        model.secretId = json.member("secret_id").readString();
+        model.secretId = json.member("secret_id").readChars();
         return model;
     }
 }

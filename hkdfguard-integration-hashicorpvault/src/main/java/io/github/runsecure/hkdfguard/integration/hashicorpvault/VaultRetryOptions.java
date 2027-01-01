@@ -11,9 +11,8 @@ import javax.net.ssl.SSLPeerUnverifiedException;
  * When and how often a {@link VaultClient} retries a failed request: vault-client-go's
  * RetryConfiguration (its go-retryablehttp client). Retries happen within the request's timeout,
  * and the request is sent whole each time - its body is held in memory for that. Unlike
- * go-retryablehttp, a POST, PUT or PATCH that failed without an answer is sent again only when the
- * connection was refused or never made: once sent, Vault may have applied it, and a second token or
- * write would follow. Immutable: build one with {@link #builder()}.
+ * go-retryablehttp, a POST, PUT or PATCH that Vault may have acted on isn't sent again, since a second
+ * token or write could follow: see {@link #replayWrites()}. Immutable: build one with {@link #builder()}.
  */
 public final class VaultRetryOptions {
     /** Whether to retry an attempt. */
@@ -43,6 +42,7 @@ public final class VaultRetryOptions {
     private final int retryMax;
     private final RetryPolicy checkRetry;
     private final Backoff backoff;
+    private final boolean replayWrites;
 
     private VaultRetryOptions(Builder builder) {
         retryWaitMin = builder.retryWaitMin;
@@ -50,6 +50,7 @@ public final class VaultRetryOptions {
         retryMax = builder.retryMax;
         checkRetry = builder.checkRetry;
         backoff = builder.backoff;
+        replayWrites = builder.replayWrites;
     }
 
     /** A builder holding the defaults. */
@@ -59,7 +60,8 @@ public final class VaultRetryOptions {
 
     /** A builder holding these options, to change some of them. */
     public Builder toBuilder() {
-        return new Builder().retryWaitMin(retryWaitMin).retryWaitMax(retryWaitMax).retryMax(retryMax).checkRetry(checkRetry).backoff(backoff);
+        return new Builder().retryWaitMin(retryWaitMin).retryWaitMax(retryWaitMax).retryMax(retryMax).checkRetry(checkRetry).backoff(backoff)
+                .replayWrites(replayWrites);
     }
 
     /** The least time to wait before a retry - VAULT_RETRY_WAIT_MIN. Default 1 second. */
@@ -85,6 +87,18 @@ public final class VaultRetryOptions {
     /** How long to wait before a retry; null for {@link #linearJitterBackoff}. */
     public Backoff backoff() {
         return backoff;
+    }
+
+    /**
+     * Whether a write (POST, PUT or PATCH) that Vault may have acted on is sent again: after a 5xx, or
+     * a connection lost once it was made. False by default, unlike vault-client-go, since a write sent
+     * twice may be made twice - a second token, secret ID or version. A write whose connection was
+     * never made, or that Vault answered 412 or 429, is retried either way; sys/wrapping/unwrap and
+     * rewrap, which use up their token, are never sent again after anything else.
+     * {@link #checkRetry()} is asked only about what this allows.
+     */
+    public boolean replayWrites() {
+        return replayWrites;
     }
 
     /**
@@ -128,6 +142,7 @@ public final class VaultRetryOptions {
         private int retryMax = 2;
         private RetryPolicy checkRetry;
         private Backoff backoff;
+        private boolean replayWrites;
 
         private Builder() {
         }
@@ -159,6 +174,12 @@ public final class VaultRetryOptions {
         /** See {@link VaultRetryOptions#backoff()}; null for the default. */
         public Builder backoff(Backoff backoff) {
             this.backoff = backoff;
+            return this;
+        }
+
+        /** See {@link VaultRetryOptions#replayWrites()}. */
+        public Builder replayWrites(boolean replayWrites) {
+            this.replayWrites = replayWrites;
             return this;
         }
 

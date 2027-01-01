@@ -1,10 +1,13 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.remote.JsonReader;
 import io.github.runsecure.hkdfguard.remote.JsonReader.Token;
 import java.io.Serial;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -27,7 +30,10 @@ public final class VaultResponseException extends VaultRequestException {
     private final URI requestUri;
 
     VaultResponseException(String message, int statusCode, List<String> errors, byte[] rawResponseBytes, String requestMethod, URI requestUri) {
-        super(message, statusCode);
+        // Logged in place of the message: the request and the status, without Vault's errors or
+        // the body (a proxy's page, say).
+        super(message, statusCode + VaultHttp.reasonPhrase(statusCode) + " for " + requestMethod + " " + requestUri
+                + " (the response's text isn't logged).", statusCode);
         this.errors = errors.toArray(String[]::new);
         this.rawResponseBytes = rawResponseBytes;
         this.requestMethod = requestMethod;
@@ -40,8 +46,12 @@ public final class VaultResponseException extends VaultRequestException {
     }
 
     /**
-     * A copy of the whole response body, when it held no errors to list; null otherwise. The message
-     * quotes only its first 256 characters, control characters replaced.
+     * A copy of the whole response body, when it held no errors to list and isn't a Vault response
+     * carrying {@code data}, {@code auth} or {@code wrap_info}; null otherwise. A refused transit
+     * batch, say, answers with an error status and the envelope, whose batch_results hold the
+     * plaintexts of the items that succeeded, so such a body isn't kept. The message shows a body
+     * only while sensitive logging is on: a JSON body with every value replaced by {@value #REDACTED},
+     * any other body's first 256 characters with control characters replaced.
      */
     public byte[] rawResponseBytes() {
         return rawResponseBytes == null ? null : rawResponseBytes.clone();
@@ -52,22 +62,102 @@ public final class VaultResponseException extends VaultRequestException {
         return requestMethod;
     }
 
-    /** The URI of the request Vault refused. */
+    /** The URI of the request Vault refused. Of its query, only the values of {@code list} and {@code version} are kept; every other reads REDACTED, since a query can hold a credential. */
     public URI requestUri() {
         return requestUri;
     }
 
-    // The errors body[0, length) lists, as {"errors":[...]} or {"error":"..."}; failing those, the body itself.
+    // The errors body[0, length) lists, as {"errors":[...]} or {"error":"..."}; failing those, the
+    // body's length - and, with sensitive logging on, the body redacted.
     static VaultResponseException create(int status, byte[] body, int length, String method, URI uri) {
         var reason = VaultHttp.reasonPhrase(status);
         var errors = readErrors(body, length);
         if (errors != null && !errors.isEmpty())
             return new VaultResponseException(status + reason + ": " + quote(String.join(", ", errors), MAX_QUOTED_ERRORS_LENGTH), status, errors,
                     null, method, uri);
+        if (length == 0)
+            return new VaultResponseException(status + reason, status, List.of(), null, method, uri);
 
-        var raw = length == 0 ? null : Arrays.copyOf(body, length);
-        var message = raw == null ? status + reason : status + reason + ": " + excerpt(raw);
+        var redacted = redactedJson(body, length);
+        String message;
+        if (!HkdfGuardTelemetry.isAnySensitiveLoggingEnabled())
+            message = status + reason + ": a body of " + length + " bytes, shown (redacted) only with sensitive logging on";
+        else if (redacted != null)
+            message = status + reason + ": " + redacted.text();
+        else
+            message = status + reason + ": " + excerpt(Arrays.copyOf(body, length));
+        var raw = redacted != null && redacted.carriesVaultData() ? null : Arrays.copyOf(body, length);
         return new VaultResponseException(message, status, List.of(), raw, method, uri);
+    }
+
+    /** What every value of a JSON body shown in the message reads as. */
+    static final String REDACTED = "REDACTED";
+
+    /** The longest redacted JSON body shown in the message, in characters. */
+    static final int MAX_REDACTED_LENGTH = 1024;
+
+    // A JSON body as shown: its structure and property names, every string, number and boolean
+    // replaced by REDACTED; and whether it is a Vault response carrying data, auth or wrap_info.
+    private record RedactedJson(String text, boolean carriesVaultData) {
+    }
+
+    private static boolean isVaultDataProperty(String name) {
+        return "data".equals(name) || "auth".equals(name) || "wrap_info".equals(name);
+    }
+
+    // body[0, length) redacted, or null if it isn't JSON.
+    private static RedactedJson redactedJson(byte[] body, int length) {
+        try {
+            var reader = new JsonReader(body, length);
+            var out = new StringBuilder();
+            // For each open object or array: whether nothing has been written in it yet.
+            var empty = new ArrayDeque<Boolean>();
+            var carriesVaultData = false;
+            var afterName = false;
+            var lastName = (String) null;
+            while (reader.read()) {
+                var token = reader.token();
+                if (token == Token.END_OBJECT || token == Token.END_ARRAY) {
+                    empty.pop();
+                    out.append(token == Token.END_OBJECT ? '}' : ']');
+                    continue;
+                }
+                if (afterName) {
+                    // A property's value: at the top level, data, auth or wrap_info that isn't null.
+                    if (empty.size() == 1 && token != Token.NULL && isVaultDataProperty(lastName))
+                        carriesVaultData = true;
+                    afterName = false;
+                } else if (!empty.isEmpty()) {
+                    if (!empty.pop())
+                        out.append(',');
+                    empty.push(false);
+                }
+                switch (token) {
+                    case START_OBJECT -> {
+                        out.append('{');
+                        empty.push(true);
+                    }
+                    case START_ARRAY -> {
+                        out.append('[');
+                        empty.push(true);
+                    }
+                    case PROPERTY_NAME -> {
+                        lastName = reader.getString();
+                        // Only the names are Vault's text, so only they are quoted (LogText.quote);
+                        // the structure around them is this method's own.
+                        out.append('"').append(LogText.quote(lastName)).append("\":");
+                        afterName = true;
+                    }
+                    case NULL -> out.append("null");
+                    default -> out.append(REDACTED);
+                }
+            }
+            var text = out.length() <= MAX_REDACTED_LENGTH ? out.toString()
+                    : out.substring(0, MAX_REDACTED_LENGTH) + "... (" + length + " bytes)";
+            return new RedactedJson(text, carriesVaultData);
+        } catch (JsonReader.Malformed e) {
+            return null;
+        }
     }
 
     /** The longest part of a body without errors quoted in the message, in characters. */
@@ -80,26 +170,16 @@ public final class VaultResponseException extends VaultRequestException {
     // whole body stays in rawResponseBytes.
     private static String excerpt(byte[] raw) {
         var text = new String(raw, 0, Math.min(raw.length, MAX_QUOTED_LENGTH * 4), StandardCharsets.UTF_8);
-        var quoted = sanitized(text, MAX_QUOTED_LENGTH);
-        return text.length() > MAX_QUOTED_LENGTH || raw.length > MAX_QUOTED_LENGTH * 4 ? quoted + "... (" + raw.length + " bytes)" : quoted;
+        if (text.length() <= MAX_QUOTED_LENGTH && raw.length <= MAX_QUOTED_LENGTH * 4)
+            return LogText.quote(text, MAX_QUOTED_LENGTH);
+        // Cut: said in bytes, the body's own length, rather than the decoded excerpt's characters.
+        return LogText.quote(text.substring(0, Math.min(text.length(), MAX_QUOTED_LENGTH)), MAX_QUOTED_LENGTH) + "... (" + raw.length + " bytes)";
     }
 
-    // text for a message: at most maxLength characters, and marked when cut.
+    // text for a message: at most maxLength characters, marked when cut, with every character that
+    // could forge or hide a log line replaced (LogText.quote).
     static String quote(String text, int maxLength) {
-        var quoted = sanitized(text, maxLength);
-        return text.length() > maxLength ? quoted + "... (" + text.length() + " characters)" : quoted;
-    }
-
-    // text's first maxLength characters, with control characters - which could forge log lines -
-    // replaced by spaces.
-    private static String sanitized(String text, int maxLength) {
-        var length = Math.min(text.length(), maxLength);
-        var quoted = new StringBuilder(length);
-        for (var i = 0; i < length; i++) {
-            var c = text.charAt(i);
-            quoted.append(Character.isISOControl(c) ? ' ' : c);
-        }
-        return quoted.toString();
+        return LogText.quote(text, maxLength);
     }
 
     private static List<String> readErrors(byte[] body, int length) {

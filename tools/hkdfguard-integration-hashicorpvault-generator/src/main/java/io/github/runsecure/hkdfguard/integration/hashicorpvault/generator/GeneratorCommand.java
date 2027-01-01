@@ -5,6 +5,7 @@ import java.io.PrintStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
@@ -15,7 +16,8 @@ import java.util.List;
  * repository root - the directory holding hkdfguard-java's parent pom.xml, at or above the current
  * one - and the settings to generator.json beside the spec, if there is one (see
  * {@link VaultClientGenerator}). Files are only rewritten when they change, and .java files under
- * the output that the spec no longer produces are deleted. Run it from hkdfguard-java with the JDK's
+ * the output that the spec no longer produces are deleted - only those the generator wrote, which
+ * start with its header; any other .java file is left, and reported. Run it from hkdfguard-java with the JDK's
  * source launcher:
  *
  * <pre>
@@ -46,6 +48,14 @@ public final class GeneratorCommand {
      * @throws IllegalArgumentException the spec or settings are refused by the generator
      * @throws UncheckedIOException     a file can't be read or written
      */
+    // Whether path starts with the generator's header, so is one it wrote.
+    private static boolean isGenerated(Path path) throws IOException {
+        var marker = VaultClientGenerator.GENERATED_MARKER.getBytes(StandardCharsets.UTF_8);
+        try (var in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            return java.util.Arrays.equals(in.readNBytes(marker.length), marker);
+        }
+    }
+
     public static int run(List<String> args, Path currentDirectory, PrintStream output, PrintStream error) {
         Path spec = null;
         Path settings = null;
@@ -118,12 +128,16 @@ public final class GeneratorCommand {
             if (Files.isDirectory(outputDirectory)) {
                 List<Path> stale;
                 try (var walk = Files.walk(outputDirectory)) {
-                    stale = walk.filter(p -> p.getFileName().toString().endsWith(".java") && Files.isRegularFile(p))
+                    stale = walk.filter(p -> p.getFileName().toString().endsWith(".java") && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
                             .map(Path::normalize)
                             .filter(p -> !expected.contains(p))
                             .toList();
                 }
                 for (var path : stale) {
+                    if (!isGenerated(path)) {
+                        error.println("Left " + path + ": not one the generator wrote.");
+                        continue;
+                    }
                     Files.delete(path);
                     deleted++;
                 }

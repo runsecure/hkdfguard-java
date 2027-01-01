@@ -15,6 +15,12 @@ final class FakePasswords implements ProtectedReadOnlyCache {
     int reads;
     int asyncReads;
 
+    /** When set, the length every secret is claimed to have, whatever it holds. */
+    Integer claimedLength;
+
+    /** When set, a secret is removed after its length is read and before its value is. */
+    boolean removedBeforeDecrypt;
+
     /** When set, decryptAsync returns this future instead, filling the buffer only when the test says. */
     CompletableFuture<Integer> pendingDecrypt;
 
@@ -32,6 +38,8 @@ final class FakePasswords implements ProtectedReadOnlyCache {
     public int decrypt(String name, char[] result) {
         reads++;
         buffers.add(result);
+        if (removedBeforeDecrypt)
+            values.remove(name);
         var value = values.get(name);
         if (value == null)
             return 0;
@@ -42,7 +50,7 @@ final class FakePasswords implements ProtectedReadOnlyCache {
     @Override
     public OptionalInt findMaxDecryptedLength(String name) {
         var value = values.get(name);
-        return value == null ? OptionalInt.empty() : OptionalInt.of(value.length());
+        return value == null ? OptionalInt.empty() : OptionalInt.of(claimedLength != null ? claimedLength : value.length());
     }
 
     @Override

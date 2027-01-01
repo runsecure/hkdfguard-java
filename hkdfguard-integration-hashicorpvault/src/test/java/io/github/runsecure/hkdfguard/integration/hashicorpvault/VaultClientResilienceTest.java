@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLHandshakeException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -32,7 +34,8 @@ class VaultClientResilienceTest {
     @ParameterizedTest
     @ValueSource(ints = {500, 502, 503, 429, 412})
     void aRetryableStatus_IsRetried_EachAttemptWithTheTokenAndBody(int status) {
-        try (var t = TestClient.create()) {
+        try (var t = TestClient.create(o -> o.retry(VaultRetryOptions.builder().retryWaitMin(Duration.ZERO).retryWaitMax(Duration.ZERO)
+                .replayWrites(true).build()))) {
             t.vault().then(status, "{\"errors\":[\"busy\"]}");
 
             await(t.client().writeAsync("a", Map.of("k", "v")));
@@ -114,6 +117,30 @@ class VaultClientResilienceTest {
         assertTrue(VaultClient.mayResend("POST", new java.net.http.HttpConnectTimeoutException("timed out")));
     }
 
+    @ParameterizedTest
+    @CsvSource({"412,3", "429,3", "500,1", "502,1", "503,1"})
+    void aWrite_IsRetried_OnlyOnAStatusVaultAnswersBeforeActing(int status, int sent) {
+        try (var t = TestClient.create()) {
+            t.vault().respond = r -> new FakeVault.Answer(status, "");
+
+            assertFailsWith(VaultResponseException.class, t.client().writeAsync("auth/token/create", Map.of()));
+            assertEquals(sent, t.vault().requests().size());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"a,3", "sys/wrapping/unwrap,1", "ns1/sys/wrapping/rewrap,1"})
+    void replayWrites_SendsAWriteAgain_ButNeverAnUnwrap(String path, int sent) {
+        var retry = VaultRetryOptions.builder().retryWaitMin(Duration.ZERO).retryWaitMax(Duration.ZERO).replayWrites(true).build();
+        assertTrue(retry.toBuilder().build().replayWrites());
+        try (var t = TestClient.create(o -> o.retry(retry))) {
+            t.vault().respond = r -> new FakeVault.Answer(503, "");
+
+            assertFailsWith(VaultResponseException.class, t.client().writeAsync(path, Map.of()));
+            assertEquals(sent, t.vault().requests().size());
+        }
+    }
+
     @Test
     void noAnswerThenAnAnswer_Succeeds() {
         try (var t = TestClient.create()) {
@@ -164,21 +191,43 @@ class VaultClientResilienceTest {
     }
 
     @Test
-    void retries_AreLogged_WithoutTheQuery() {
+    void retries_AreLogged_WithoutThePath_OrWithItButNeverTheQuery_WithSensitiveLogging() {
+        for (var sensitive : new boolean[] {false, true}) {
+            var logger = new RecordingLogger();
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+            try (var t = TestClient.create(null, true, logger)) {
+                t.vault().then(503, "");
+
+                await(t.client().readAsync("auth/x/login", VaultRequestOptions.builder().queryParameter("secret_id", "hush").build()));
+
+                var entry = logger.entries().getFirst();
+                assertEquals(Level.WARN, entry.level());
+                assertEquals(1, entry.eventId());
+                assertEquals(sensitive, entry.message().contains("GET '/v1/auth/x/login'"), entry.message());
+                assertEquals(sensitive, entry.message().contains("auth/x"), entry.message());
+                assertTrue(entry.message().contains("Vault request GET"), entry.message());
+                assertTrue(entry.message().contains("503 Service Unavailable"), entry.message());
+                assertTrue(entry.message().contains("retry 1 of 2"), entry.message());
+                assertFalse(entry.message().contains("hush"));
+                assertFalse(entry.message().contains(FakeVault.TOKEN));
+            } finally {
+                HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            }
+        }
+    }
+
+    /** Security review I-10: a transport failure is logged by type, as every other exception is. */
+    @Test
+    void aRetriedTransportFailure_IsLoggedByTypeOnly() {
         var logger = new RecordingLogger();
         try (var t = TestClient.create(null, true, logger)) {
-            t.vault().then(503, "");
+            // A DELETE: java.net.http resends a dropped GET itself, so the client never sees it fail.
+            t.vault().then(r -> FakeVault.Answer.DROP).then(204, "");
 
-            await(t.client().readAsync("auth/x/login", VaultRequestOptions.builder().queryParameter("secret_id", "hush").build()));
+            await(t.client().deleteAsync("a"));
 
-            var entry = logger.entries().getFirst();
-            assertEquals(Level.WARN, entry.level());
-            assertEquals(1, entry.eventId());
-            assertTrue(entry.message().contains("GET /v1/auth/x/login"), entry.message());
-            assertTrue(entry.message().contains("503 Service Unavailable"), entry.message());
-            assertTrue(entry.message().contains("retry 1 of 2"), entry.message());
-            assertFalse(entry.message().contains("hush"));
-            assertFalse(entry.message().contains(FakeVault.TOKEN));
+            var message = logger.entries().getFirst().message();
+            assertTrue(Pattern.compile("failed \\([\\w.$]+(, caused by [\\w.$]+)*\\);").matcher(message).find(), message);
         }
     }
 
@@ -243,6 +292,27 @@ class VaultClientResilienceTest {
     }
 
     @Test
+    void aFollowedRedirect_IsLogged_WithItsPathsOnlyWithSensitiveLogging() {
+        for (var sensitive : new boolean[] {false, true}) {
+            var logger = new RecordingLogger();
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(sensitive);
+            try (var t = TestClient.create(o -> o.followRedirects(true), true, logger)) {
+                t.vault().then(307, "", "Location", "payments-db");
+
+                await(t.client().readAsync("secret/data/orders-db"));
+
+                var entry = logger.entries().stream().filter(e -> Integer.valueOf(2).equals(e.eventId())).findFirst().orElseThrow();
+                assertTrue(entry.message().startsWith("Vault redirected GET "), entry.message());
+                assertTrue(entry.message().contains("http://127.0.0.1:"), entry.message());
+                assertEquals(sensitive, entry.message().contains("orders-db"), entry.message());
+                assertEquals(sensitive, entry.message().contains("payments-db"), entry.message());
+            } finally {
+                HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
+            }
+        }
+    }
+
+    @Test
     void aRelativeRedirect_IsResolvedAgainstTheRequest() {
         try (var t = TestClient.create(o -> o.followRedirects(true))) {
             t.vault().then(307, "", "Location", "b");
@@ -265,19 +335,26 @@ class VaultClientResilienceTest {
         }
     }
 
-    // A proxy's page: quoted in the message only in part, on one line; whole in rawResponseBytes.
+    // A proxy's page: with sensitive logging, quoted in the message only in part, on one line;
+    // without, only its length. Whole in rawResponseBytes either way.
     @Test
     void aLongErrorBody_IsQuotedInPart_OnOneLine() {
         var page = "<html>\r\nInjected: line\n" + "x".repeat(10_000) + "</html>";
         try (var t = TestClient.create()) {
             t.vault().then(400, page);
-
             var e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
+            assertEquals("400 Bad Request: a body of " + page.length() + " bytes, shown (redacted) only with sensitive logging on", e.getMessage());
+            assertEquals(page, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
 
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(true);
+            t.vault().then(400, page);
+            e = assertFailsWith(VaultResponseException.class, t.client().readAsync("a"));
             assertTrue(e.getMessage().length() < 400, e.getMessage());
             assertFalse(e.getMessage().contains("\n") || e.getMessage().contains("\r"), e.getMessage());
             assertTrue(e.getMessage().endsWith("(" + page.length() + " bytes)"), e.getMessage());
             assertEquals(page, new String(e.rawResponseBytes(), StandardCharsets.UTF_8));
+        } finally {
+            HkdfGuardTelemetry.ROOT.setSensitiveLoggingEnabled(false);
         }
     }
 
@@ -333,6 +410,26 @@ class VaultClientResilienceTest {
         }
     }
 
+    // The user info a Location holds is neither logged nor kept on the exception.
+    @Test
+    void aRedirectsUserInfo_IsNeverLogged_NorInAnException() {
+        var logger = new RecordingLogger();
+        try (var t = TestClient.create(o -> o.followRedirects(true), true, logger)) {
+            var withUser = t.vault().address().toString().replace("://", "://admin:S3cret@");
+            t.vault().then(307, "", "Location", withUser + "/v1/b");
+            await(t.client().readAsync("a"));
+            var entry = logger.entries().stream().filter(l -> Integer.valueOf(2).equals(l.eventId())).findFirst().orElseThrow();
+            assertTrue(entry.message().contains("http://127.0.0.1:"), entry.message());
+            assertFalse(entry.message().contains("S3cret"), entry.message());
+        }
+        try (var t = TestClient.create(o -> o.followRedirects(false))) {
+            t.vault().then(307, "", "Location", "https://admin:S3cret@vault.example:8200/v1/b?x=1");
+            var e = assertFailsWith(VaultRedirectException.class, t.client().readAsync("a"));
+            assertEquals("vault.example:8200", e.redirectLocation().getRawAuthority());
+            assertFalse(e.toString().contains("S3cret"), e.toString());
+        }
+    }
+
     @Test
     void aRedirectToAnUnlistedOrigin_Fails_WithoutSendingTheToken() {
         try (var other = new FakeVault(); var listed = new FakeVault();
@@ -379,7 +476,7 @@ class VaultClientResilienceTest {
             var started = System.nanoTime();
             var e = assertFailsWith(TimeoutException.class, t.client().readAsync("a"));
 
-            assertTrue(e.getMessage().contains("GET /v1/a"), e.getMessage());
+            assertTrue(e.getMessage().contains("GET '/v1/a'"), e.getMessage());
             assertTrue(Duration.ofNanos(System.nanoTime() - started).compareTo(Duration.ofSeconds(2)) < 0);
         }
     }

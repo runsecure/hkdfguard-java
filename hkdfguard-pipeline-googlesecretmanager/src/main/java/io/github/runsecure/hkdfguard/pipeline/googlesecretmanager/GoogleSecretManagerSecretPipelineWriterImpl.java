@@ -16,9 +16,10 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import io.github.runsecure.hkdfguard.abstractions.ArrayUtility;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapperFutures;
-import io.github.runsecure.hkdfguard.abstractions.PipelineDataProtector;
+import io.github.runsecure.hkdfguard.abstractions.FutureUtility;
+import io.github.runsecure.hkdfguard.abstractions.PipelineValueEncryptor;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import io.github.runsecure.hkdfguard.pipeline.SecretPipelineWriterBase;
 import io.github.runsecure.hkdfguard.pipeline.SecretRequest;
 import io.grpc.ManagedChannelBuilder;
@@ -34,17 +35,21 @@ import java.util.zip.CRC32C;
 
 /**
  * The end of a provisioning pipeline: pulls a fixed list of secrets from one Google Cloud project's
- * Secret Manager, encrypts each with a {@link PipelineDataProtector} as soon as it is read, and
+ * Secret Manager, encrypts each with a {@link PipelineValueEncryptor} as soon as it is read, and
  * writes them out as one file per secret - the folder layout FilePerSecretCacheImpl reads at runtime.
  * It is independent of hkdfguard-cache-googlesecretmanager's runtime cache, and of any key ring, with
  * its own client. Naming, encrypting, keeping and writing are {@link SecretPipelineWriterBase}'s.
  * <pre>{@code
- * try (var protector = new AesGcmPipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3);
+ * try (var protector = new PipelineDataProtectorImpl(new DefaultFormatProviderImpl(), 3,
+ *             AeadAlgorithm.AES_256_GCM); // or AeadAlgorithm.CHACHA20_POLY1305
  *         var writer = GoogleSecretManagerSecretPipelineWriterImpl.create("my-project", protector,
  *                 List.of("db-login#username", "db-login#password", "api-key"))) {
  *     writer.pullSecretsAsync().join();
  *     writer.writeProtectedSecretFiles(Path.of("C:\\HkdfGuardSecrets\\myapp"));
- *     // Then hand protector.getKeyAsBase64() to the wrap tool, and register the key at version 3.
+ *     // Then pipe the DEK to hkdfguard - wrap --dek-stdin on the host, or seal-dek --dek-stdin here
+ *     // for signed delivery - with protector.writeDekAsync(stdin).join(), and deploy the host's
+ *     // key file entry with it: version 3, the key file's path, and protector.getAlgorithm().
+ *     // The DEK goes nowhere else: never to a secret store, a pipeline variable, an artifact or a log.
  * }
  * }</pre>
  * <p>
@@ -60,8 +65,9 @@ import java.util.zip.CRC32C;
  * failure (permission denied, a disabled or destroyed latest version, Google unreachable, no
  * credentials) fails the pull as the client's {@link ApiException}.
  * <p>
- * A payload whose CRC32C doesn't match the checksum Google returns, or a response naming a
- * different secret, is refused with a {@link CryptographicException}. The payload is encrypted
+ * A payload whose CRC32C doesn't match the checksum Google returns, or that comes without one, or a
+ * response naming a different secret, is refused with a {@link CryptographicException}; a response
+ * message over 1 MiB is refused before it is read. The payload is encrypted
  * straight from the {@link ByteString} gRPC parsed it into, which is then zeroed, refused or not; the
  * writer's client also parses each response from a buffer it zeroes afterwards (see
  * ReceiveBufferScrubber), as hkdfguard-cache-googlesecretmanager's does. What can't be zeroed is
@@ -77,6 +83,15 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     private final String projectId;
 
     /**
+     * As {@link #GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings, String, PipelineValueEncryptor, List, boolean)}, refusing to
+     * write what a pull found when it reported secrets missing.
+     */
+    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineValueEncryptor protector,
+            List<String> secretNames) throws IOException {
+        this(settings, projectId, protector, secretNames, false);
+    }
+
+    /**
      * A writer reading secrets through a new client, made from {@code settings} with the
      * ReceiveBufferScrubber added to its channel, which {@link #close} closes.
      *
@@ -89,6 +104,8 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @param protector   encrypts every value read. Owned by the caller: the writer never closes it.
      * @param secretNames the secrets to pull, each a secret ID with the key to read after '#' if any.
      *                    Copied: a later change to the list isn't seen.
+     * @param allowPartial whether what a pull found may be written when it reported secrets missing;
+     *                    a host given an incomplete set runs with some of its secrets missing
      * @throws NullPointerException     settings, projectId, protector or secretNames is null
      * @throws IllegalArgumentException projectId is empty, or holds anything but ASCII letters,
      *                                  digits, hyphens, dots and colons; or secretNames is empty, or
@@ -97,10 +114,12 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      *                                  two with the same file name, in any case; or the settings'
      *                                  transport isn't an InstantiatingGrpcChannelProvider
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
-    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineDataProtector protector,
-            List<String> secretNames) throws IOException {
-        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName);
+    public GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings settings, String projectId, PipelineValueEncryptor protector,
+            List<String> secretNames, boolean allowPartial) throws IOException {
+        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         Objects.requireNonNull(settings, "settings");
         this.projectId = checkProjectId(projectId);
         this.client = SecretManagerServiceClient.create(withScrubber(settings));
@@ -108,9 +127,9 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     }
 
     /** A writer over a client the caller built, and closes: the tests', with the ReceiveBufferScrubber already on its channel. */
-    GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceClient client, String projectId, PipelineDataProtector protector,
-            List<String> secretNames) {
-        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName);
+    GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceClient client, String projectId, PipelineValueEncryptor protector,
+            List<String> secretNames, boolean allowPartial) {
+        super(protector, secretNames, GoogleSecretManagerSecretPipelineWriterImpl::isValidSecretName, allowPartial);
         this.client = Objects.requireNonNull(client, "client");
         this.projectId = checkProjectId(projectId);
         this.ownsClient = false;
@@ -127,8 +146,10 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
      * @throws NullPointerException     projectId, protector or secretNames is null
      * @throws IllegalArgumentException as for the constructor
      * @throws IOException              the client could not be created, e.g. no credentials were found
+     * @throws IllegalStateException    the GOOGLE_SDK_JAVA_LOGGING environment variable is true, which would log
+     *                                  every response, secret payloads included
      */
-    public static GoogleSecretManagerSecretPipelineWriterImpl create(String projectId, PipelineDataProtector protector, List<String> secretNames)
+    public static GoogleSecretManagerSecretPipelineWriterImpl create(String projectId, PipelineValueEncryptor protector, List<String> secretNames)
             throws IOException {
         return new GoogleSecretManagerSecretPipelineWriterImpl(SecretManagerServiceSettings.newBuilder().build(), projectId, protector, secretNames);
     }
@@ -215,7 +236,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
 
             @Override
             public void onFailure(Throwable error) {
-                if (isNotFound(KeyWrapperFutures.unwrap(error)))
+                if (isNotFound(FutureUtility.unwrap(error)))
                     read.complete(null); // missing: nothing handed over
                 else
                     read.completeExceptionally(error);
@@ -233,6 +254,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     // applies after the interceptor provider's interceptors - leaving those, and any configurator
     // already set, as they were.
     private static SecretManagerServiceSettings withScrubber(SecretManagerServiceSettings settings) throws IOException {
+        GoogleSdkLogging.refuseIfEnabled();
         if (!(settings.getTransportChannelProvider() instanceof InstantiatingGrpcChannelProvider provider))
             throw new IllegalArgumentException("The settings' transport must be gRPC, through an InstantiatingGrpcChannelProvider, so the "
                     + "writer can zero the buffer each response is parsed from; got "
@@ -260,7 +282,7 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
         for (var i = 0; i < projectId.length(); i++) {
             var c = projectId.charAt(i);
             if (!isAsciiLetterOrDigit(c) && c != '-' && c != '.' && c != ':')
-                throw new IllegalArgumentException("'" + projectId + "' isn't a Google Cloud project ID or number.");
+                throw new IllegalArgumentException("'" + LogText.quote(projectId) + "' isn't a Google Cloud project ID or number.");
         }
         return projectId;
     }
@@ -300,13 +322,19 @@ public final class GoogleSecretManagerSecretPipelineWriterImpl extends SecretPip
     }
 
     // The response must be a version of the secret asked for (its project comes back as a number,
-    // so only the secret ID can be compared), and match its checksum when it has one.
+    // so only the secret ID can be compared), and its payload must match its checksum - which
+    // Secret Manager always sends, so a payload without one isn't trusted to be whole. A response
+    // with no payload at all has nothing to check, and hands nothing over.
     private static void checkResponse(AccessSecretVersionResponse response, String name, ByteString payload) {
         var reported = response.getName();
         if (!SecretVersionName.isParsableFrom(reported) || !name.equals(SecretVersionName.parse(reported).getSecret()))
-            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + reported + "'.");
+            throw new CryptographicException("Secret Manager answered a request for secret '" + name + "' with '" + LogText.quote(reported) + "'.");
 
-        if (response.getPayload().hasDataCrc32C() && response.getPayload().getDataCrc32C() != crc32c(payload))
+        if (!response.hasPayload())
+            return;
+        if (!response.getPayload().hasDataCrc32C())
+            throw new CryptographicException("The payload of secret '" + name + "' came without its CRC32C, so can't be checked.");
+        if (response.getPayload().getDataCrc32C() != crc32c(payload))
             throw new CryptographicException("The payload of secret '" + name + "' doesn't match its CRC32C: it was corrupted in transit.");
     }
 

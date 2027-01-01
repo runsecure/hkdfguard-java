@@ -7,18 +7,18 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import io.github.runsecure.hkdfguard.abstractions.AeadAlgorithm;
 import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.DataEncryptionKey;
-import io.github.runsecure.hkdfguard.abstractions.KeyTrackingValue;
-import io.github.runsecure.hkdfguard.abstractions.KeyWrapper;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedConfigurationPurpose;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
-import io.github.runsecure.hkdfguard.cryptoprovider.aesgcm256.AesGcmCryptoProviderImpl;
+import io.github.runsecure.hkdfguard.cryptoprovider.managed.InMemoryCryptoProvider;
 import io.github.runsecure.hkdfguard.dataencryptionkey.DataEncryptionKeyImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.KeyRingImpl;
 import io.github.runsecure.hkdfguard.dataencryptionkey.formatprovider.DefaultFormatProviderImpl;
 import io.github.runsecure.hkdfguard.diagnostics.HkdfGuardTelemetry;
+import io.github.runsecure.hkdfguard.diagnostics.RedactedException;
 import io.github.runsecure.hkdfguard.securefile.KeyFileTrust;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -76,7 +76,7 @@ class FilePerSecretCacheImplTest {
     }
 
     private static DataEncryptionKey newKey() {
-        return new DataEncryptionKeyImpl(await(AesGcmCryptoProviderImpl.createAsync(new FixedKeyWrapper(random(32)), "wrapped".getBytes(StandardCharsets.UTF_8), 60)));
+        return new DataEncryptionKeyImpl(InMemoryCryptoProvider.create(AeadAlgorithm.AES_256_GCM));
     }
 
     private KeyRingImpl newRing() {
@@ -358,6 +358,77 @@ class FilePerSecretCacheImplTest {
     }
 
     @Test
+    void namesThatDifferOnlyInAsciiCase_ShareOneBinding_AsOnEveryPort() throws IOException {
+        var ring = newRing();
+        write(ring, "db-password", "secret");
+        var value = Files.readAllBytes(folder().resolve("db-password"));
+        Files.delete(folder().resolve("db-password"));
+        // The same value under another ASCII-case spelling: on a case-sensitive file system this is
+        // another file, and it authenticates, since ProtectedConfigurationPurpose ignores ASCII case.
+        Files.write(folder().resolve("DB-Password"), value);
+        var cache = createCache(ring);
+
+        var result = new char[16];
+        assertEquals("secret", new String(result, 0, cache.decrypt("DB-Password", result)));
+
+        // Any other difference in the name is another binding.
+        Files.write(folder().resolve("db_password"), value);
+        assertThrows(CryptographicException.class, () -> cache.decrypt("db_password", new char[16]));
+    }
+
+    @Test
+    void filesWhoseNamesDifferOnlyInCase_AreRefused_WithoutNamingThem() throws IOException {
+        var ring = newRing();
+        write(ring, "db-password", "one");
+        org.junit.jupiter.api.Assumptions.assumeFalse(Files.exists(folder().resolve("DB-Password")), "The test folder's filesystem ignores case.");
+        write(ring, "DB-Password", "two");
+        write(ring, "other", "v");
+        var cache = createCache(ring);
+
+        for (var name : new String[] {"db-password", "DB-Password", "DB-PASSWORD"}) {
+            var e = assertThrows(InvalidSecretDataException.class, () -> decryptString(cache, name));
+            assertTrue(!e.getMessage().toLowerCase(java.util.Locale.ROOT).contains("db-password"), e.getMessage());
+        }
+        assertEquals("v", decryptString(cache, "other"));
+
+        Files.delete(folder().resolve("DB-Password"));
+        assertEquals("one", decryptString(cache, "db-password"));
+    }
+
+    /**
+     * Security review L-11: every spelling of a name is one cache entry, on every filesystem, so the
+     * file is read once - not once per spelling, which an attacker choosing names could multiply by
+     * 2^letters.
+     */
+    @Test
+    void everySpellingOfAName_FindsItsFile_AndSharesOneValue() throws IOException {
+        var ring = newRing();
+        write(ring, "Db-Password", "one");
+        var cache = createCache(ring);
+        // First by a spelling the folder doesn't hold, so it is found whatever the filesystem.
+        assertEquals("one", decryptString(cache, "DB-PASSWORD"));
+
+        // Another spelling that read the file again would see the change, or nothing.
+        write(ring, "Db-Password", "two");
+        for (var spelling : new String[] {"db-password", "Db-Password", "dB-pAsSwOrD"})
+            assertEquals("one", decryptString(cache, spelling), spelling);
+        Files.delete(folder().resolve("Db-Password"));
+        assertEquals("one", decryptString(cache, "db-Password"));
+        assertEquals(0, createCache(ring).decrypt("Db-Password", new byte[16]));
+    }
+
+    @Test
+    void onlyAsciiCaseIsIgnored() throws IOException {
+        var ring = newRing();
+        write(ring, "key", "value");
+        var cache = createCache(ring);
+        assertEquals("value", decryptString(cache, "KEY"));
+
+        // The Kelvin sign lower-cases to 'k', but isn't one to the binding.
+        assertEquals(0, cache.decrypt(Character.toString(0x212A) + "ey", new byte[16]));
+    }
+
+    @Test
     void aFileThatFailsAuthentication_IsntCached_SoAFixedFileIsReadNextTime() throws IOException {
         var ring = newRing();
         write(ring, "admin", "secret");
@@ -374,12 +445,14 @@ class FilePerSecretCacheImplTest {
         Assumptions.assumeFalse(dir.trust().unixUserIds().contains(0L), "Running as root, whose files are trusted.");
 
         var ring = newRing();
-        write(ring, "item", "value");
+        write(ring, "Item", "value");
         var untrusted = new FilePerSecretCacheImpl(folder(), KeyFileTrust.ADMINISTRATORS_ONLY, ring, new DefaultFormatProviderImpl());
 
         var ex = assertThrows(UncheckedIOException.class, () -> untrusted.decrypt("item", new byte[16]));
         assertInstanceOf(AccessDeniedException.class, ex.getCause());
         assertTrue(ex.getMessage().contains("not trusted"), ex.getMessage());
+        // The path opened: the file's own spelling, not the one asked for.
+        assertTrue(ex.getMessage().contains("Item"), ex.getMessage());
         var async = assertFailsWith(UncheckedIOException.class, untrusted.decryptAsync("item", new byte[16]));
         assertInstanceOf(AccessDeniedException.class, async.getCause());
         assertEquals("value", decryptString(createCache(ring), "item"));
@@ -402,7 +475,7 @@ class FilePerSecretCacheImplTest {
     @Test
     void aValueUnderAKeyVersionTheRingDoesntHold_Throws() throws IOException {
         var ring = newRing();
-        Files.writeString(folder().resolve("item"), new DefaultFormatProviderImpl().format(new KeyTrackingValue(7, random(40))));
+        Files.writeString(folder().resolve("item"), new DefaultFormatProviderImpl().format(7, Base64.getEncoder().encode(random(40))));
 
         var cache = createCache(ring);
         assertThrows(NoSuchElementException.class, () -> cache.decrypt("item", new byte[64]));
@@ -467,6 +540,25 @@ class FilePerSecretCacheImplTest {
     }
 
     @Test
+    void withSensitiveLogging_AFailedLoad_IsNeverLoggedAsCompleted() throws IOException {
+        var ring = newRing();
+        write(ring, "admin", "secret");
+        Files.copy(folder().resolve("admin"), folder().resolve("reader"));
+        var logger = new RecordingLogger();
+        var cache = new FilePerSecretCacheImpl(folder(), dir.trust(), ring, new DefaultFormatProviderImpl(), logger);
+        var original = HkdfGuardTelemetry.CACHE.isSensitiveLoggingEnabled();
+        HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(true);
+        try {
+            assertThrows(CryptographicException.class, () -> cache.decrypt("reader", new byte[16]));
+        } finally {
+            HkdfGuardTelemetry.CACHE.setSensitiveLoggingEnabled(original);
+        }
+
+        assertEquals(1, logger.entries().size());
+        assertEquals(Level.ERROR, logger.entries().getFirst().level());
+    }
+
+    @Test
     void aFailedLoad_IsLoggedAsAnError() throws IOException {
         var ring = newRing();
         write(ring, "admin", "secret");
@@ -479,7 +571,9 @@ class FilePerSecretCacheImplTest {
         var entries = logger.entries();
         assertEquals(1, entries.size());
         assertEquals(Level.ERROR, entries.getFirst().level());
-        assertInstanceOf(CryptographicException.class, entries.getFirst().exception());
+        // By its types alone: sensitive logging is off.
+        assertTrue(assertInstanceOf(RedactedException.class, entries.getFirst().exception()).getMessage()
+                .startsWith("io.github.runsecure.hkdfguard.abstractions.AuthenticationTagMismatchException"));
     }
 
     @Test
@@ -506,35 +600,5 @@ class FilePerSecretCacheImplTest {
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new byte[16]));
         assertThrows(NullPointerException.class, () -> cache.decrypt(null, new char[16]));
         assertThrows(NullPointerException.class, () -> cache.findMaxDecryptedLength(null));
-    }
-
-    /** A KeyWrapper that always reveals the same fixed key. */
-    private static final class FixedKeyWrapper implements KeyWrapper {
-        private final byte[] key;
-
-        FixedKeyWrapper(byte[] key) {
-            this.key = key;
-        }
-
-        @Override
-        public CompletableFuture<Integer> wrapAsync(byte[] plaintext, byte[] result) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> unwrapAsync(byte[] wrapped, byte[] result) {
-            System.arraycopy(key, 0, result, 0, key.length);
-            return CompletableFuture.completedFuture(key.length);
-        }
-
-        @Override
-        public CompletableFuture<byte[]> readKeyFileAsync(Path path) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CompletableFuture<Integer> generateAndWrapAsync(byte[] result) {
-            throw new UnsupportedOperationException();
-        }
     }
 }

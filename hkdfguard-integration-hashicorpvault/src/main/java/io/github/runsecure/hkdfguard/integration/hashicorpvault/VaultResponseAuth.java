@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.integration.hashicorpvault;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.List;
 import java.util.Map;
 
@@ -33,4 +34,14 @@ public record VaultResponseAuth(
         long leaseDuration,
         boolean renewable,
         VaultMfaRequirement mfaRequirement) {
+    /**
+     * The token's policies and lifetime, so it can be logged: not the token, its accessor, the
+     * entity id or the auth method's metadata, which identify it or the caller.
+     */
+    @Override
+    public String toString() {
+        return "VaultResponseAuth[clientToken=" + (clientToken == null ? "null" : "(not shown)") + ", policies=" + LogText.quote(policies == null ? null : String.valueOf(policies), LogText.MAX_QUOTED_PATH_LENGTH)
+                + ", orphan=" + orphan + ", leaseDuration=" + leaseDuration + ", renewable=" + renewable
+                + ", mfaRequired=" + (mfaRequirement != null) + "]";
+    }
 }

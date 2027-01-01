@@ -1,11 +1,19 @@
 package io.github.runsecure.hkdfguard.cache.azurekeyvault;
 
+import java.time.Duration;
+
+import com.azure.core.http.policy.RetryOptions;
+
+import com.azure.core.http.policy.FixedDelayOptions;
+
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.assertFailsWith;
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.Futures.await;
 import static io.github.runsecure.hkdfguard.cache.azurekeyvault.TestRings.text;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -20,7 +28,9 @@ import com.azure.core.http.policy.HttpResponseLoggingContext;
 import com.azure.core.util.logging.ClientLogger;
 import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.security.keyvault.secrets.SecretClientBuilder;
+import io.github.runsecure.hkdfguard.abstractions.CryptographicException;
 import io.github.runsecure.hkdfguard.abstractions.ProtectedReadOnlyCache;
+import io.github.runsecure.hkdfguard.cache.ErrorResponseBody;
 import io.github.runsecure.hkdfguard.cache.InvalidSecretDataException;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheCollectionImpl;
 import io.github.runsecure.hkdfguard.cache.ProtectedCacheImpl;
@@ -239,15 +249,20 @@ class AzureKeyVaultSecretCacheImplTest {
     }
 
     @Test
-    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainUntilItExists() {
+    void aMissingSecret_ReturnsZero_AndIsLookedUpAgainOnceTheMissIsForgotten() {
         var cache = create();
 
         assertEquals(0, cache.decrypt("later", new byte[16]));
         assertTrue(cache.findMaxDecryptedLength("later").isEmpty());
 
         vault.set("later", "now here");
+        // The miss is remembered, so the store isn't asked again until it is forgotten.
+        assertEquals(0, cache.decrypt("later", new byte[16]));
+        assertEquals(1, vault.gets.size());
+
+        assertFalse(cache.invalidate("later"));
         assertEquals("now here", decryptString(cache, "later"));
-        assertEquals(3, vault.gets.size());
+        assertEquals(2, vault.gets.size());
     }
 
     @Test
@@ -295,6 +310,118 @@ class AzureKeyVaultSecretCacheImplTest {
         vault.failWith = null;
         assertEquals("value", decryptString(cache, "item"));
         assertEquals(2, vault.gets.size());
+    }
+
+    @Test
+    void anErrorBodyThatIsNotKeyVaults_IsWithheld_BeforeSecretClientQuotesIt() {
+        var cache = create();
+        vault.notFoundBody = "<html>S3CRET" + "x".repeat(4 * ErrorResponseBody.MAX_BODY_LENGTH) + "</html>";
+
+        var thrown = assertThrows(HttpResponseException.class, () -> cache.decrypt("item", new byte[16]));
+
+        assertEquals(404, thrown.getResponse().getStatusCode());
+        assertTrue(thrown.getMessage().contains("ResponseWithheld"), thrown.getMessage());
+        assertFalse(thrown.getMessage().contains("S3CRET"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "<html><body><h1>404 Not Found</h1></body></html>",
+        "",
+        "{\"error\":{\"code\":\"ResourceNotFound\",\"message\":\"No such host.\"}}",
+        "{\"message\":\"SecretNotFound\"}"})
+    void a404ThatIsNotKeyVaults_Propagates_AndIsNotRememberedAsMissing(String body) {
+        var cache = create();
+        vault.set("item", "value");
+        vault.notFoundBody = body;
+
+        var thrown = assertThrows(HttpResponseException.class, () -> cache.decrypt("item", new byte[16]));
+        assertEquals(404, thrown.getResponse().getStatusCode());
+        assertFailsWith(HttpResponseException.class, cache.decryptAsync("item", new byte[16]));
+
+        vault.notFoundBody = null;
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(3, vault.gets.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "\"https://hkdfguard-test.vault.azure.net/secrets/other/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/secrets/item-2/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/keys/item/0123456789abcdef0123456789abcdef\"",
+        "\"https://hkdfguard-test.vault.azure.net/secrets\"",
+        "null"})
+    void aResponseForAnotherSecret_IsRefused_AndNothingIsCached(String id) {
+        var cache = create();
+        vault.set("item", "value");
+        vault.rawBody = "{\"value\":\"another secret's value\",\"id\":" + id + "}";
+
+        var e = assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[64]));
+        assertFalse(e.getMessage().contains("another secret's value"));
+        assertTrue(e.getMessage().contains("'item'"));
+
+        vault.rawBody = null;
+        assertEquals("value", decryptString(cache, "item"));
+        assertEquals(2, vault.gets.size());
+    }
+
+    @Test
+    void aResponseWithoutAnIdentifier_IsRefused() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"x\"}";
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
+        assertThrows(CryptographicException.class, () -> cache.findMaxDecryptedLength("item"));
+    }
+
+    @Test
+    void aResponseNamingTheSecretInAnotherCase_IsAccepted() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"value\",\"id\":\"https://hkdfguard-test.vault.azure.net/secrets/db-password/0123456789abcdef0123456789abcdef\"}";
+
+        assertEquals("value", decryptString(cache, "Db-Password"));
+    }
+
+    /** A cache whose client retries, as one built with the SDK's default retry options would. */
+    private AzureKeyVaultSecretCacheImpl createRetrying() {
+        return new AzureKeyVaultSecretCacheImpl(vault.builder().retryOptions(new RetryOptions(new FixedDelayOptions(3, Duration.ZERO))), ring);
+    }
+
+    /**
+     * Security review L-1: a 200 whose value is followed by junk is refused - after the value was
+     * handed over - and retried; Key Vault's 404 on the retry must leave the name missing, not cache
+     * the refused attempt's value under it.
+     */
+    @Test
+    void aRefusedAttempt_ThenKeyVaultsNotFound_CachesNothing() {
+        var cache = createRetrying();
+        vault.rawBody = "{\"value\":\"planted\",\"id\":\"" + SecretsHttpStub.VAULT + "/secrets/item/1\"} junk";
+        vault.onGet = () -> {
+            if (vault.gets.size() == 2)
+                vault.rawBody = null; // the retry: Key Vault's own SecretNotFound
+        };
+
+        assertEquals(0, cache.decrypt("item", new byte[64]));
+        assertEquals(2, vault.gets.size(), "the refused attempt wasn't retried, so this didn't test the retry");
+        assertTrue(cache.findMaxDecryptedLength("item").isEmpty());
+    }
+
+    /** A body that is refused on every attempt fails with the refusal, not with "a value has already been set". */
+    @Test
+    void aBodyRefusedOnEveryAttempt_FailsWithTheRefusal() {
+        var cache = createRetrying();
+        vault.rawBody = "{\"value\":\"one\",\"value\":\"two\",\"id\":\"" + SecretsHttpStub.VAULT + "/secrets/item/1\"}";
+
+        assertThrows(InvalidSecretDataException.class, () -> cache.decrypt("item", new byte[64]));
+    }
+
+    /** I-15: an identifier in another vault is refused, however the secret's name matches. */
+    @Test
+    void aResponseFromAnotherVault_IsRefused() {
+        var cache = create();
+        vault.rawBody = "{\"value\":\"value\",\"id\":\"https://another-vault.vault.azure.net/secrets/item/1\"}";
+
+        assertThrows(CryptographicException.class, () -> cache.decrypt("item", new byte[16]));
     }
 
     @Test
@@ -440,6 +567,57 @@ class AzureKeyVaultSecretCacheImplTest {
 
         // An invalid name never reaches the client, so this needs no network or credential.
         assertEquals(0, cache.decrypt("not:a:secret", new byte[16]));
+    }
+
+    // Hosts of their own: SecretClient keeps each host's last accepted challenge for the whole process.
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://management.azure.com\"", "scope=\"https://graph.microsoft.com/.default\"", "resource=\"https://azure.net.evil.example\"",
+            "resource=\"https://ault.azure.net\"", "resource=\"https://refused.vault.azure.net\"", "resource=\"vault.azure.net\"", "resource=\"not a uri\"",
+            "resource=\"https://vault.azure.net\", scope=\"https://management.azure.com/.default\""})
+    void aChallengeForAnotherResource_IsRefused_BeforeATokenIsRequested_EvenWithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var tokens = new AtomicInteger();
+        var builder = vault.builder().vaultUrl("https://refused.vault.azure.net").disableChallengeResourceVerification().credential(request -> {
+            tokens.incrementAndGet();
+            return SecretsHttpStub.CREDENTIAL.getToken(request);
+        });
+
+        var cache = new AzureKeyVaultSecretCacheImpl(builder, ring);
+        var e = assertThrows(CryptographicException.class, () -> decryptString(cache, "Item"));
+        assertTrue(e.getMessage().contains("asks for a token to"), e.getMessage());
+        assertEquals(0, tokens.get());
+        assertEquals(0, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"resource=\"https://vault.azure.net\"", "scope=\"https://VAULT.azure.net/.default\""})
+    void theVaultsOwnChallenge_IsAnswered_WithTheSdksCheckOff(String challenge) {
+        vault.challenge = challenge;
+        var builder = vault.builder().vaultUrl("https://accepted-" + challenge.charAt(0) + ".vault.azure.net").disableChallengeResourceVerification();
+
+        // Authorized, then answered 403: the stub holds another vault's secrets.
+        assertThrows(HttpResponseException.class, () -> decryptString(new AzureKeyVaultSecretCacheImpl(builder, ring), "Item"));
+        assertEquals(1, vault.authorized.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://x.vault.azure.net/", "https://user:hunter2@x.vault.azure.net/", "https://@x.vault.azure.net/", "https://x.vault.azure.net/hunter2",
+            "https://x.vault.azure.net//", "https://x.vault.azure.net/?sig=hunter2", "https://x.vault.azure.net?", "https://x.vault.azure.net/#hunter2",
+            "https://x.vault.azure.net/#", "https:///", "https://x.vault.azure.net/hunter2 {"})
+    void aVaultUrlThatIsMoreThanAVault_IsRefused_AndNotQuoted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        var e = assertThrows(IllegalArgumentException.class, () -> new AzureKeyVaultSecretCacheImpl(builder, ring));
+        assertFalse(e.toString().contains("hunter2"), e.toString());
+        assertNull(e.getCause());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://x.vault.azure.net", "https://x.vault.azure.net/", "HTTPS://X.vault.azure.net:443/"})
+    void aVaultsOwnUrl_IsAccepted(String vaultUrl) {
+        var builder = vault.builder().vaultUrl(vaultUrl);
+
+        assertDoesNotThrow(() -> new AzureKeyVaultSecretCacheImpl(builder, ring));
     }
 
     @Test

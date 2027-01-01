@@ -18,7 +18,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The Windows key-file location rules, checked against security descriptors written in SDDL and
- * against paths. TrustedKeyFileTest runs them against real files. Windows only: SIDs are read, and
+ * against paths. TrustedFileLocationTest runs them against real files. Windows only: SIDs are read, and
  * SDDL parsed, by Windows itself.
  */
 @EnabledOnOs(value = OS.WINDOWS, disabledReason = "Windows only.")

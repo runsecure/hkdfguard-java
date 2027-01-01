@@ -41,6 +41,8 @@ final class VaultResponseReader {
 
         try {
             var json = new JsonReader(body, length);
+            // One for the whole response, however many members its values are spread over.
+            var budget = new JsonValue.Budget();
             json.read();
             String requestId = null;
             String leaseId = null;
@@ -54,10 +56,10 @@ final class VaultResponseReader {
                 var name = json.getString();
                 json.read();
                 switch (name) {
-                    case "auth" -> auth = readAuth(json, tokenProtector);
-                    case "wrap_info" -> wrapInfo = readWrapInfo(json, tokenProtector);
+                    case "auth" -> auth = readAuth(json, tokenProtector, budget);
+                    case "wrap_info" -> wrapInfo = readWrapInfo(json, tokenProtector, budget);
                     default -> {
-                        var value = name.equals("data") ? JsonValue.read(json, omittedData) : JsonValue.read(json);
+                        var value = name.equals("data") ? JsonValue.read(json, omittedData, budget) : JsonValue.read(json, budget);
                         switch (name) {
                             case "request_id" -> requestId = value.readString();
                             case "lease_id" -> leaseId = value.readString();
@@ -100,13 +102,13 @@ final class VaultResponseReader {
         }
     }
 
-    private static VaultResponseAuth readAuth(JsonReader json, DataProtector tokenProtector) {
+    private static VaultResponseAuth readAuth(JsonReader json, DataProtector tokenProtector, JsonValue.Budget budget) {
         if (json.token() == Token.NULL)
             return null;
         if (json.token() != Token.START_OBJECT)
             throw new VaultJsonException("Expected a JSON object for auth.");
 
-        var members = readMembers(json, "client_token", tokenProtector);
+        var members = readMembers(json, "client_token", tokenProtector, budget);
         var m = members.values;
         return new VaultResponseAuth(members.token,
                 m.getOrDefault("accessor", JsonValue.NULL).readString(),
@@ -121,13 +123,13 @@ final class VaultResponseReader {
                 m.getOrDefault("mfa_requirement", JsonValue.NULL).readModel(VaultMfaRequirement::fromJson));
     }
 
-    private static VaultResponseWrapInfo readWrapInfo(JsonReader json, DataProtector tokenProtector) {
+    private static VaultResponseWrapInfo readWrapInfo(JsonReader json, DataProtector tokenProtector, JsonValue.Budget budget) {
         if (json.token() == Token.NULL)
             return null;
         if (json.token() != Token.START_OBJECT)
             throw new VaultJsonException("Expected a JSON object for wrap_info.");
 
-        var members = readMembers(json, "token", tokenProtector);
+        var members = readMembers(json, "token", tokenProtector, budget);
         var m = members.values;
         return new VaultResponseWrapInfo(members.token,
                 m.getOrDefault("accessor", JsonValue.NULL).readString(),
@@ -141,7 +143,7 @@ final class VaultResponseReader {
     }
 
     // The members of the object json has just started, the one named tokenName protected rather than read.
-    private static Members readMembers(JsonReader json, String tokenName, DataProtector tokenProtector) {
+    private static Members readMembers(JsonReader json, String tokenName, DataProtector tokenProtector, JsonValue.Budget budget) {
         StaticVaultToken token = null;
         var values = new HashMap<String, JsonValue>();
         while (json.read() && json.token() == Token.PROPERTY_NAME) {
@@ -151,7 +153,7 @@ final class VaultResponseReader {
             if (isToken)
                 token = protectToken(json, tokenProtector);
             else
-                values.put(name, JsonValue.read(json));
+                values.put(name, JsonValue.read(json, budget));
         }
         return new Members(token, values);
     }

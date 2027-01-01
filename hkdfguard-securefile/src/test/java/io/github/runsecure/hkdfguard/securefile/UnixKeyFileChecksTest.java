@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.runsecure.hkdfguard.platform.unix.UnixFileStatus;
 import io.github.runsecure.hkdfguard.platform.unix.UnixFileType;
+import io.github.runsecure.hkdfguard.platform.unix.UnixFilesystem;
 import io.github.runsecure.hkdfguard.platform.unix.UnixPathResolver;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
@@ -18,7 +19,7 @@ import java.util.List;
 
 /**
  * The Linux and macOS key-file location rules, checked against simulated filesystems so they run
- * on every platform. TrustedKeyFileTest runs them against the real filesystem.
+ * on every platform. TrustedFileLocationTest runs them against the real filesystem.
  */
 class UnixKeyFileChecksTest {
     private static final long ROOT = 0;
@@ -317,4 +318,107 @@ class UnixKeyFileChecksTest {
         assertEquals(KEY_FILE, fs.resolve(KEY_FILE, KeyFileTrust.ADMINISTRATORS_ONLY.withUnixGroupIds(ROOT)));
     }
 
+    // --- A folder written into -----------------------------------------------------------------
+
+    // /home/app/out, APP's from /home/app down, and /tmp, root's and sticky.
+    private static FileSystem writerFiles() {
+        return new FileSystem().dir("/").dir("/home").dir("/home/app", APP, MODE_755, APP).dir("/home/app/out", APP, MODE_755, APP)
+                .dir("/tmp", ROOT, MODE_1777, ROOT).dir("/tmp/out", APP, MODE_755, APP);
+    }
+
+    // P-9 (27 December 2026 review): a filesystem whose owners and permissions someone else chooses.
+
+    private static FileSystem on(String path, UnixFilesystem filesystem) {
+        var fs = standard().file(KEY_FILE);
+        fs.entries.computeIfPresent(path, (p, status) -> status.withFilesystem(filesystem));
+        return fs;
+    }
+
+    @Test
+    void anUnreliableFilesystem_IsRefused_ForTheFileAndEveryFolder() {
+        var refused = Map.of(
+                new UnixFilesystem(UnixFilesystem.Kind.NETWORK, "nfs", null), "network or host-shared filesystem (nfs)",
+                new UnixFilesystem(UnixFilesystem.Kind.OWNERS_IGNORED, "exfat", null), "ownership ignored",
+                new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", APP), "mounted by uid 1002",
+                new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", null), "mounted by an unknown account");
+        refused.forEach((filesystem, why) -> {
+            for (var path : List.of("/", "/etc/hkdfguard", KEY_FILE)) {
+                var e = assertThrows(AccessDeniedException.class, () -> on(path, filesystem).resolve(KEY_FILE, DEPLOYER_TRUST));
+                assertTrue(e.getMessage().contains("'" + path + "' is on a") && e.getMessage().contains(why), e.getMessage());
+            }
+        });
+    }
+
+    @Test
+    void aFilesystemRootOrATrustedUserMounted_IsAccepted() throws IOException {
+        for (var user : List.of(ROOT, DEPLOYER))
+            assertEquals(KEY_FILE, on(KEY_FILE, new UnixFilesystem(UnixFilesystem.Kind.USER_MOUNTED, "fuse", user)).resolve(KEY_FILE, DEPLOYER_TRUST));
+    }
+
+    @Test
+    void aFolderWrittenInto_MayBeOnANetworkFilesystem() throws IOException {
+        var fs = writerFiles();
+        fs.entries.replaceAll((p, status) -> status.withFilesystem(new UnixFilesystem(UnixFilesystem.Kind.NETWORK, "nfs", null)));
+        verifyFolder(fs, "/home/app/out");
+    }
+
+    private static void verifyFolder(FileSystem fs, String folder) throws IOException {
+        UnixKeyFileChecks.verifyPrivateFolder(folder, false, APP, fs.entries::get, fs.links::get);
+    }
+
+    private static void assertNotPrivate(FileSystem fs, String folder, String why) {
+        var ex = assertThrows(AccessDeniedException.class, () -> verifyFolder(fs, folder));
+        assertTrue(ex.getMessage().contains(why), ex.getMessage());
+    }
+
+    @Test
+    void aFolderOnlyTheWriterAndRootCanChange_IsPrivate() throws IOException {
+        var fs = writerFiles().link("/work", "/home/app");
+        for (var folder : List.of("/home/app/out", "/home", "/tmp/out", "/work/out"))
+            verifyFolder(fs, folder);
+    }
+
+    @Test
+    void aFolderSomeoneElseCouldChange_IsNotPrivate() {
+        assertNotPrivate(writerFiles().dir("/home/app/out", DEPLOYER, MODE_755, DEPLOYER), "/home/app/out", "uid " + DEPLOYER);
+        assertNotPrivate(writerFiles().dir("/home/app/out", APP, MODE_775, APP), "/home/app/out", "writable by group");
+        assertNotPrivate(writerFiles().dir("/home/app/out", APP, 0757, APP), "/home/app/out", "writable by every user");
+        assertNotPrivate(writerFiles(), "/tmp", "writable by every user");
+        assertNotPrivate(writerFiles().file("/home/app/file", APP, MODE_640, APP), "/home/app/file", "not a folder");
+
+        var granted = writerFiles();
+        granted.entries.put("/home/app/out", withAcl(granted.entries.get("/home/app/out"), new UnixAclWriter(UnixAclWriter.Kind.USER, DEPLOYER)));
+        assertNotPrivate(granted, "/home/app/out", "access control list");
+    }
+
+    @Test
+    void aFolderUnderOneSomeoneElseCouldChange_IsNotPrivate() {
+        assertNotPrivate(writerFiles().dir("/home/app", DEPLOYER, MODE_755, DEPLOYER), "/home/app/out", "'/home/app'");
+        assertNotPrivate(writerFiles().dir("/home/app", APP, MODE_775, APP), "/home/app/out", "'/home/app' is writable by group");
+        // Sticky, but its owner isn't root.
+        assertNotPrivate(writerFiles().dir("/home/app", APP, MODE_1777, APP), "/home/app/out", "'/home/app' is writable by every user");
+    }
+
+    @Test
+    void aLinkedFolder_IsNotPrivate_NorOneThroughAnothersLink() {
+        assertNotPrivate(writerFiles().link("/home/app/link", "/home/app/out", APP), "/home/app/link", "symbolic link");
+        assertNotPrivate(writerFiles().link("/tmp/link", "/home/app", DEPLOYER), "/tmp/link/out", "uid " + DEPLOYER);
+    }
+
+    // Where a new folder will be made: what may be above a private folder, and nothing else.
+    @Test
+    void aFolderToCreateIn_MayBeWhatIsAllowedAboveAPrivateOne() throws IOException {
+        var fs = writerFiles().link("/work", "/home/app").link("/tmp/planted", "/home/app", DEPLOYER)
+                .dir("/shared", ROOT, 0777, ROOT).dir("/theirs", DEPLOYER, MODE_755, DEPLOYER);
+        for (var folder : List.of("/home/app", "/home", "/tmp", "/work"))
+            UnixKeyFileChecks.verifyPrivateFolder(folder, true, APP, fs.entries::get, fs.links::get);
+        for (var folder : List.of("/tmp/planted", "/shared", "/theirs"))
+            assertThrows(AccessDeniedException.class,
+                    () -> UnixKeyFileChecks.verifyPrivateFolder(folder, true, APP, fs.entries::get, fs.links::get), folder);
+    }
+
+    @Test
+    void aMissingFolder_IsNotFound() {
+        assertThrows(NoSuchFileException.class, () -> verifyFolder(writerFiles(), "/home/app/none"));
+    }
 }

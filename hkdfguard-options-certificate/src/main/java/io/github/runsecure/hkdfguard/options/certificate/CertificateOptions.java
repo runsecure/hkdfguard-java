@@ -1,5 +1,6 @@
 package io.github.runsecure.hkdfguard.options.certificate;
 
+import io.github.runsecure.hkdfguard.diagnostics.LogText;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -18,17 +19,20 @@ import java.util.function.BiFunction;
  *
  * <pre>{@code
  * "Certificate": { "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My", "Subject": "CN=api.example.com" } }
+ * "Certificate": { "Thumbprint": "3A1F...C9", "Windows": { "StoreLocation": "LocalMachine", "StoreName": "My" } }
  * "Certificate": { "MacOS": { "StoreLocation": "CurrentUser", "Subject": "CN=api.example.com" }, "RequirePrivateKey": false }
  * "Certificate": { "File": { "Path": "/etc/myapp/tls.pfx", "PasswordSecretName": "tls-pfx-password" } }
  * }</pre>
  *
  * <p>A JavaBean, so a configuration binder can populate it directly - Spring's
  * {@code @ConfigurationProperties}, Jackson, MicroProfile Config. Without one, {@link #fromMap(Map)}
- * reads a parsed configuration section, the same JSON shape .NET's binder reads. Not thread-safe:
+ * reads a parsed configuration section, the same JSON shape .NET's binder reads, and refuses a key it
+ * doesn't know. A binder that drops unknown keys instead - Spring's, unless
+ * {@code ignoreUnknownFields} is false - removes the pin when "Thumbprint" is misspelled. Not thread-safe:
  * populate it, then share it only once it is no longer changed.
  */
 public final class CertificateOptions {
-    private static final List<String> FIELDS = List.of("windows", "macOS", "linux", "file", "requirePrivateKey");
+    private static final List<String> FIELDS = List.of("windows", "macOS", "linux", "file", "requirePrivateKey", "thumbprint");
     private static final List<String> STORE_FIELDS = List.of("storeLocation", "storeName", "subject");
     private static final List<String> LINUX_FIELDS = List.of("provider", "keyUri", "certificateFile");
     private static final List<String> FILE_FIELDS = List.of("path", "format", "keyPath", "passwordSecretName", "allowUnprotectedPrivateKey");
@@ -38,6 +42,7 @@ public final class CertificateOptions {
     private LinuxOpenSslProviderOptions linux;
     private CertificateFileOptions file;
     private boolean requirePrivateKey = true;
+    private String thumbprint;
 
     /** Options with no source set, requiring a private key. */
     public CertificateOptions() {
@@ -123,6 +128,33 @@ public final class CertificateOptions {
         this.requirePrivateKey = requirePrivateKey;
     }
 
+    /**
+     * Pins the one certificate to open, by its thumbprint: the SHA-1 (40 hex digits, as Windows and
+     * macOS show it) or SHA-256 (64 hex digits) hash of the certificate. Spaces, colons, hyphens and
+     * the invisible marks Windows' certificate dialog copies along are ignored, and so is case.
+     *
+     * <p>From a store, only the certificate with this thumbprint is chosen - and with
+     * {@link CertificateStoreOptions#getSubject() subject} set too, it must have that subject as
+     * well - so another certificate added to the store under the same subject, by whoever can write
+     * to it, is never picked. The price is renewal: a renewed certificate has a new thumbprint, so
+     * this must be changed with it. From a file or a Linux certificate file, the certificate read
+     * must have this thumbprint, so a replaced file is refused.
+     *
+     * @return the thumbprint, or {@code null} (the default) to pin nothing
+     */
+    public String getThumbprint() {
+        return thumbprint;
+    }
+
+    /**
+     * Sets the thumbprint of the one certificate to open.
+     *
+     * @param thumbprint the SHA-1 or SHA-256 thumbprint; {@code null} to pin nothing
+     */
+    public void setThumbprint(String thumbprint) {
+        this.thumbprint = thumbprint;
+    }
+
     // --- Reading configuration -------------------------------------------------------------------
 
     /**
@@ -153,6 +185,7 @@ public final class CertificateOptions {
         var require = reader.read("requirePrivateKey", CertificateOptions::bool);
         if (require != null)
             options.requirePrivateKey = require;
+        options.thumbprint = reader.read("thumbprint", CertificateOptions::string);
         return options;
     }
 
@@ -217,12 +250,12 @@ public final class CertificateOptions {
                 known.put(normalize(field), field);
             for (var entry : map.entrySet()) {
                 if (!(entry.getKey() instanceof String key))
-                    throw new IllegalArgumentException(where + " has a key that is not a string: " + entry.getKey() + ".");
+                    throw new IllegalArgumentException(where + " has a key that is not a string: " + quoted(entry.getKey()) + ".");
                 var name = known.get(normalize(key));
                 if (name == null)
-                    throw new IllegalArgumentException(where + " has an unknown key '" + key + "'. Known keys: " + String.join(", ", fields) + ".");
+                    throw new IllegalArgumentException(where + " has an unknown key '" + quoted(key) + "'. Known keys: " + String.join(", ", fields) + ".");
                 if (values.containsKey(name))
-                    throw new IllegalArgumentException(where + " gives '" + name + "' more than once.");
+                    throw new IllegalArgumentException(where + " gives '" + quoted(name) + "' more than once.");
                 values.put(name, entry.getValue());
             }
         }
@@ -267,12 +300,17 @@ public final class CertificateOptions {
     }
 
     private static String describe(Object value) {
-        return value instanceof String text ? "'" + text + "'" : value + " (" + typeName(value) + ")";
+        return value instanceof String text ? "'" + quoted(text) + "'" : quoted(value) + " (" + typeName(value) + ")";
     }
 
     @Override
     public String toString() {
         return "CertificateOptions[windows=" + windows + ", macOS=" + macOS + ", linux=" + linux + ", file=" + file + ", requirePrivateKey="
-                + requirePrivateKey + "]";
+                + requirePrivateKey + ", thumbprint=" + thumbprint + "]";
+    }
+
+    // Text from configuration, a file or a certificate, as a message may quote it (LogText.quote).
+    private static String quoted(Object value) {
+        return LogText.quote(String.valueOf(value), LogText.MAX_QUOTED_PATH_LENGTH);
     }
 }
